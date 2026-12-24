@@ -4,6 +4,7 @@
 //! only `PlatformError::Unsupported` so shared crates can still be checked.
 
 pub mod elevation;
+pub mod msi;
 pub mod process;
 pub mod registry;
 
@@ -13,6 +14,7 @@ pub use elevation::{
     read_elevation_request_in, read_elevation_response, remove_ipc_file, result_path_for,
     write_elevation_response,
 };
+pub use msi::{MsiProduct, MsiProductSource, WindowsMsiProducts};
 pub use process::{
     NoopProcessObserver, ProcessObserver, ProcessRunOutcome, ProcessRunner, ProcessSpec,
     TimeoutDecision, WindowsProcessRunner,
@@ -29,6 +31,10 @@ pub enum PlatformError {
     Unsupported,
     #[error("registry read failed for {key} (Windows error {code})")]
     Registry { key: String, code: u32 },
+    #[error("MSI {operation} failed (Windows error {code})")]
+    Msi { operation: &'static str, code: u32 },
+    #[error("MSI property {property} exceeds the supported size")]
+    MsiPropertyTooLarge { property: &'static str },
     #[error("process could not be started (Windows error {code})")]
     ProcessLaunch { code: u32 },
     #[error("the uninstaller requires administrator privileges")]

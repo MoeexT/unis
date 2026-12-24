@@ -14,7 +14,7 @@
 ## M1 列表与卸载
 
 - [x] 注册表枚举：HKLM/HKCU、64/32 位视图、WOW6432Node
-- [ ] MSI 产品枚举与去重
+- [x] MSI 产品枚举与去重
 - [ ] 列表、搜索、排序、图标与详情
 - [x] 卸载计划：解析 UninstallString / QuietUninstallString / MSI ProductCode
 - [x] 卸载执行：交互、静默、提权、退出码、超时、进度

@@ -69,6 +69,7 @@ typos
 只在一次性机器或 CI 上运行，且必须设 `UNIS_DISPOSABLE_MACHINE=1`：
 
 - 真实 MSI 的静默卸载与退出码（含 3010/1603）
+- 真实 MSI 产品只读枚举（`unis_platform::msi::system::tests::enumerates_real_msi_products`）
 - 真实 EXE 卸载器的交互/静默路径与 UAC 取消
 - 真实注册表 64/32 视图枚举与 HKLM/HKCU 卸载项读取
 - 真实文件删除（长路径、只读、junction/symlink 拒绝）与还原

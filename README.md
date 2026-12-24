@@ -2,7 +2,7 @@
 
 面向 Windows 10 / 11 的开源卸载工具，目标是在日常使用中替代 Uninstall Tool。
 
-> 状态：早期开发中。Windows 上可构建并运行最小 GPUI 窗口；`unis list --json` 已能列出已安装程序，`unis uninstall` 已支持计划预览与执行。其余功能仍在实现，行为与范围以 `docs/` 为准。
+> 状态：早期开发中。Windows 上可构建并运行最小 GPUI 窗口；`unis list --json` 已能合并注册表与 MSI 产品列出已安装程序，`unis uninstall` 已支持计划预览与执行。其余功能仍在实现，行为与范围以 `docs/` 为准。
 
 ## 计划中的能力
 

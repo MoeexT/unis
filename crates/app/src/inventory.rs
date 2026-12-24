@@ -1,31 +1,83 @@
 //! Turn raw platform entries into installed-application records.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet, btree_map::Entry};
 
 use unis_core::{
     AppSource, InstallScope, InstalledApp, RegistryHive, RegistryView, is_product_code,
 };
-use unis_platform::registry::{UninstallEntry, UninstallRegistry, WindowsRegistry};
+use unis_platform::{
+    MsiProduct, MsiProductSource, WindowsMsiProducts,
+    registry::{UninstallEntry, UninstallRegistry, WindowsRegistry},
+};
 
 use crate::AppError;
 
-/// Enumerate installed applications from the system registry.
+/// Enumerate installed applications from the registry and Windows Installer.
 pub fn list_installed() -> Result<Vec<InstalledApp>, AppError> {
-    list_installed_from(&WindowsRegistry)
+    list_installed_from(&WindowsRegistry, &WindowsMsiProducts)
 }
 
-/// Enumerate installed applications from an injected source.
+/// Enumerate installed applications from injected sources.
 pub fn list_installed_from(
-    source: &(impl UninstallRegistry + ?Sized),
+    registry: &(impl UninstallRegistry + ?Sized),
+    msi: &(impl MsiProductSource + ?Sized),
 ) -> Result<Vec<InstalledApp>, AppError> {
-    Ok(installed_apps_from_entries(
-        source.read_uninstall_entries()?,
-    ))
+    let entries = registry.read_uninstall_entries()?;
+    let msi_products = msi.read_msi_products()?;
+    Ok(installed_apps_from_sources(entries, msi_products))
 }
 
 /// Map raw registry entries to sorted, de-duplicated application records.
 pub fn installed_apps_from_entries(entries: Vec<UninstallEntry>) -> Vec<InstalledApp> {
-    let mut apps: Vec<InstalledApp> = entries.into_iter().filter_map(app_from_entry).collect();
+    installed_apps_from_sources(entries, Vec::new())
+}
+
+/// Merge registry entries and MSI products into sorted, de-duplicated records.
+pub fn installed_apps_from_sources(
+    entries: Vec<UninstallEntry>,
+    msi_products: Vec<MsiProduct>,
+) -> Vec<InstalledApp> {
+    let products = index_msi_products(msi_products);
+    let mut apps = Vec::with_capacity(entries.len().saturating_add(products.len()));
+
+    for entry in entries {
+        let product_code = registry_msi_product_code(&entry, &products);
+        let product = product_code
+            .as_deref()
+            .and_then(|code| products.get(&code.to_ascii_lowercase()));
+        let Some(mut app) = app_from_entry(entry, product_code) else {
+            continue;
+        };
+        if let Some(product) = product {
+            fill_missing_msi_metadata(&mut app, product);
+        }
+        apps.push(app);
+    }
+
+    let mut represented: HashSet<String> = apps
+        .iter()
+        .filter_map(|app| match &app.source {
+            AppSource::Msi { product_code } => Some(product_code.to_ascii_lowercase()),
+            AppSource::Registry { .. } => None,
+        })
+        .collect();
+    for (normalized_code, product) in &products {
+        if represented.contains(normalized_code) {
+            continue;
+        }
+        if let Some(app) = app_from_msi_product(product) {
+            represented.insert(normalized_code.clone());
+            apps.push(app);
+        }
+    }
+
+    apps.sort_by(|left, right| {
+        left.id.cmp(&right.id).then_with(|| {
+            install_scope_rank(left.install_scope).cmp(&install_scope_rank(right.install_scope))
+        })
+    });
+    let mut seen = HashSet::new();
+    apps.retain(|app| seen.insert(app.id.clone()));
     apps.sort_by(|left, right| {
         left.name
             .to_lowercase()
@@ -35,20 +87,51 @@ pub fn installed_apps_from_entries(entries: Vec<UninstallEntry>) -> Vec<Installe
                 install_scope_rank(left.install_scope).cmp(&install_scope_rank(right.install_scope))
             })
     });
-    let mut seen = HashSet::new();
-    apps.retain(|app| seen.insert(app.id.clone()));
     apps
 }
 
-fn app_from_entry(entry: UninstallEntry) -> Option<InstalledApp> {
+fn index_msi_products(products: Vec<MsiProduct>) -> BTreeMap<String, MsiProduct> {
+    let mut indexed = BTreeMap::new();
+    for mut product in products {
+        let code = product.product_code.trim().to_string();
+        if !is_product_code(&code) {
+            continue;
+        }
+        let normalized = code.to_ascii_lowercase();
+        product.product_code = code;
+        match indexed.entry(normalized) {
+            Entry::Vacant(entry) => {
+                entry.insert(product);
+            }
+            Entry::Occupied(mut entry) => {
+                if install_scope_rank(product.install_scope)
+                    < install_scope_rank(entry.get().install_scope)
+                {
+                    entry.insert(product);
+                }
+            }
+        }
+    }
+    indexed
+}
+
+fn registry_msi_product_code(
+    entry: &UninstallEntry,
+    products: &BTreeMap<String, MsiProduct>,
+) -> Option<String> {
+    let key = entry.key.trim();
+    (is_product_code(key)
+        && (entry.windows_installer || products.contains_key(&key.to_ascii_lowercase())))
+    .then(|| key.to_string())
+}
+
+fn app_from_entry(entry: UninstallEntry, msi_product_code: Option<String>) -> Option<InstalledApp> {
     let name = entry.display_name.trim();
     if name.is_empty() {
         return None;
     }
 
     let is_update = is_update(&entry);
-    let msi_product_code = (entry.windows_installer && is_product_code(&entry.key))
-        .then(|| entry.key.trim().to_string());
     let (id, source) = match msi_product_code {
         Some(product_code) => (
             format!("msi:{}", product_code.to_ascii_lowercase()),
@@ -85,6 +168,56 @@ fn app_from_entry(entry: UninstallEntry) -> Option<InstalledApp> {
         system_component: entry.system_component,
         is_update,
     })
+}
+
+fn app_from_msi_product(product: &MsiProduct) -> Option<InstalledApp> {
+    let name = product.display_name.trim();
+    let product_code = product.product_code.trim();
+    if name.is_empty() || !is_product_code(product_code) {
+        return None;
+    }
+    Some(InstalledApp {
+        id: format!("msi:{}", product_code.to_ascii_lowercase()),
+        name: name.to_string(),
+        version: non_empty(product.version.clone()),
+        publisher: non_empty(product.publisher.clone()),
+        install_location: non_empty(product.install_location.clone()).map(Into::into),
+        display_icon: non_empty(product.display_icon.clone()),
+        uninstall_string: None,
+        quiet_uninstall_string: None,
+        estimated_size_kb: None,
+        install_date: non_empty(product.install_date.clone()),
+        source: AppSource::Msi {
+            product_code: product_code.to_string(),
+        },
+        install_scope: product.install_scope,
+        system_component: false,
+        is_update: false,
+    })
+}
+
+fn fill_missing_msi_metadata(app: &mut InstalledApp, product: &MsiProduct) {
+    fill_missing_string(&mut app.version, product.version.as_deref());
+    fill_missing_string(&mut app.publisher, product.publisher.as_deref());
+    if app.install_location.is_none() {
+        app.install_location = product
+            .install_location
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(Into::into);
+    }
+    fill_missing_string(&mut app.display_icon, product.display_icon.as_deref());
+    fill_missing_string(&mut app.install_date, product.install_date.as_deref());
+}
+
+fn fill_missing_string(target: &mut Option<String>, candidate: Option<&str>) {
+    if target.is_none() {
+        *target = candidate
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+    }
 }
 
 fn install_scope(hive: RegistryHive) -> InstallScope {
@@ -137,7 +270,8 @@ fn view_slug(view: RegistryView) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use unis_platform::PlatformError;
+    use unis_core::{PlannedUninstallCommand, UninstallMode, UninstallPlan};
+    use unis_platform::{MsiProduct, MsiProductSource, PlatformError};
 
     use super::*;
 
@@ -145,6 +279,14 @@ mod tests {
 
     impl UninstallRegistry for FakeRegistry {
         fn read_uninstall_entries(&self) -> Result<Vec<UninstallEntry>, PlatformError> {
+            self.0.clone()
+        }
+    }
+
+    struct FakeMsiProducts(Result<Vec<MsiProduct>, PlatformError>);
+
+    impl MsiProductSource for FakeMsiProducts {
+        fn read_msi_products(&self) -> Result<Vec<MsiProduct>, PlatformError> {
             self.0.clone()
         }
     }
@@ -167,6 +309,19 @@ mod tests {
             parent_key_name: None,
             system_component: false,
             windows_installer: false,
+        }
+    }
+
+    fn msi_product(product_code: &str, name: &str, scope: InstallScope) -> MsiProduct {
+        MsiProduct {
+            product_code: product_code.to_string(),
+            display_name: name.to_string(),
+            version: None,
+            publisher: None,
+            install_location: None,
+            display_icon: None,
+            install_date: None,
+            install_scope: scope,
         }
     }
 
@@ -292,13 +447,15 @@ mod tests {
         let mut user = entry(guid, "Contoso MSI");
         user.windows_installer = true;
         user.hive = RegistryHive::CurrentUser;
-        let mut machine = entry(guid, "Contoso MSI");
+        user.display_name = "A Contoso MSI".to_string();
+        let mut machine = entry(guid, "Z Contoso MSI");
         machine.windows_installer = true;
 
         let apps = installed_apps_from_entries(vec![user, machine]);
 
         assert_eq!(apps.len(), 1);
         assert_eq!(apps[0].install_scope, InstallScope::Machine);
+        assert_eq!(apps[0].name, "Z Contoso MSI");
     }
 
     #[test]
@@ -315,7 +472,8 @@ mod tests {
     #[test]
     fn list_installed_from_propagates_platform_errors() {
         let source = FakeRegistry(Err(PlatformError::Unsupported));
-        let result = list_installed_from(&source);
+        let msi = FakeMsiProducts(Ok(Vec::new()));
+        let result = list_installed_from(&source, &msi);
         assert!(matches!(
             result,
             Err(AppError::Platform(PlatformError::Unsupported))
@@ -323,10 +481,138 @@ mod tests {
     }
 
     #[test]
+    fn list_installed_from_propagates_msi_errors() {
+        let registry = FakeRegistry(Ok(Vec::new()));
+        let msi = FakeMsiProducts(Err(PlatformError::Msi {
+            operation: "test",
+            code: 5,
+        }));
+
+        let result = list_installed_from(&registry, &msi);
+
+        assert!(matches!(
+            result,
+            Err(AppError::Platform(PlatformError::Msi {
+                operation: "test",
+                code: 5
+            }))
+        ));
+    }
+
+    #[test]
     fn list_installed_from_uses_injected_source() {
         let source = FakeRegistry(Ok(vec![entry("Contoso", "Contoso")]));
-        let apps = list_installed_from(&source).expect("entries");
+        let msi = FakeMsiProducts(Ok(Vec::new()));
+        let apps = list_installed_from(&source, &msi).expect("entries");
         assert_eq!(apps.len(), 1);
         assert_eq!(apps[0].name, "Contoso");
+    }
+
+    #[test]
+    fn adds_installed_msi_products_missing_from_registry() {
+        let guid = "{ABCDEF01-2345-6789-ABCD-EF0123456789}";
+        let mut product = msi_product(guid, "  Contoso MSI  ", InstallScope::Machine);
+        product.version = Some("2.4.1".to_string());
+        product.publisher = Some("Contoso".to_string());
+        product.install_location = Some(r"C:\Program Files\Contoso MSI".to_string());
+        product.display_icon = Some(r"C:\Program Files\Contoso MSI\app.exe,0".to_string());
+        product.install_date = Some("20260102".to_string());
+
+        let apps = installed_apps_from_sources(Vec::new(), vec![product]);
+
+        assert_eq!(apps.len(), 1);
+        let app = &apps[0];
+        assert_eq!(app.id, format!("msi:{}", guid.to_ascii_lowercase()));
+        assert_eq!(app.name, "Contoso MSI");
+        assert_eq!(app.version.as_deref(), Some("2.4.1"));
+        assert_eq!(app.publisher.as_deref(), Some("Contoso"));
+        assert_eq!(
+            app.install_location.as_deref(),
+            Some(std::path::Path::new(r"C:\Program Files\Contoso MSI"))
+        );
+        assert_eq!(app.install_scope, InstallScope::Machine);
+        assert_eq!(
+            app.source,
+            AppSource::Msi {
+                product_code: guid.to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn enriches_and_reclassifies_registry_entry_from_msi_enumeration() {
+        let guid = "{ABCDEF01-2345-6789-ABCD-EF0123456789}";
+        let raw = entry(guid, "Contoso MSI");
+        let mut product = msi_product(guid, "Contoso MSI", InstallScope::Machine);
+        product.version = Some("2.4.1".to_string());
+        product.publisher = Some("Contoso".to_string());
+        product.install_location = Some(r"C:\Program Files\Contoso MSI".to_string());
+        product.display_icon = Some(r"C:\Program Files\Contoso MSI\app.exe,0".to_string());
+        product.install_date = Some("20260102".to_string());
+
+        let apps = installed_apps_from_sources(vec![raw], vec![product]);
+
+        assert_eq!(apps.len(), 1);
+        let app = &apps[0];
+        assert!(matches!(app.source, AppSource::Msi { .. }));
+        assert_eq!(app.version.as_deref(), Some("2.4.1"));
+        assert_eq!(app.publisher.as_deref(), Some("Contoso"));
+        assert_eq!(
+            app.install_location.as_deref(),
+            Some(std::path::Path::new(r"C:\Program Files\Contoso MSI"))
+        );
+        assert_eq!(
+            app.display_icon.as_deref(),
+            Some(r"C:\Program Files\Contoso MSI\app.exe,0")
+        );
+        assert_eq!(app.install_date.as_deref(), Some("20260102"));
+    }
+
+    #[test]
+    fn dedupes_registry_entry_and_msi_product_case_insensitively() {
+        let guid = "{ABCDEF01-2345-6789-ABCD-EF0123456789}";
+        let mut raw = entry(&guid.to_ascii_lowercase(), "Contoso MSI");
+        raw.display_version = Some("registry version".to_string());
+        let mut product = msi_product(guid, "Contoso MSI", InstallScope::Machine);
+        product.version = Some("msi version".to_string());
+
+        let apps = installed_apps_from_sources(vec![raw], vec![product]);
+
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].name, "Contoso MSI");
+        assert_eq!(apps[0].version.as_deref(), Some("registry version"));
+        assert_eq!(apps[0].id, format!("msi:{}", guid.to_ascii_lowercase()));
+    }
+
+    #[test]
+    fn prefers_machine_msi_product_for_duplicate_contexts() {
+        let guid = "{ABCDEF01-2345-6789-ABCD-EF0123456789}";
+        let mut user = msi_product(guid, "Contoso MSI", InstallScope::CurrentUser);
+        user.version = Some("user version".to_string());
+        let mut machine = msi_product(guid, "Contoso MSI", InstallScope::Machine);
+        machine.version = Some("machine version".to_string());
+
+        let apps = installed_apps_from_sources(Vec::new(), vec![user, machine]);
+
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].install_scope, InstallScope::Machine);
+        assert_eq!(apps[0].version.as_deref(), Some("machine version"));
+    }
+
+    #[test]
+    fn standalone_msi_product_builds_silent_machine_plan() {
+        let guid = "{ABCDEF01-2345-6789-ABCD-EF0123456789}";
+        let product = msi_product(guid, "Contoso MSI", InstallScope::Machine);
+        let apps = installed_apps_from_sources(Vec::new(), vec![product]);
+
+        let plan = UninstallPlan::build(&apps[0], UninstallMode::Silent).expect("MSI plan");
+
+        assert!(plan.requires_elevation);
+        assert_eq!(
+            plan.command,
+            PlannedUninstallCommand::Msi {
+                product_code: guid.to_string()
+            }
+        );
     }
 }

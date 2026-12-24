@@ -8,7 +8,9 @@ pub mod inventory;
 pub mod uninstall;
 
 pub use elevation::{ELEVATED_FLAG, run_elevated_request, run_elevated_request_with};
-pub use inventory::{installed_apps_from_entries, list_installed, list_installed_from};
+pub use inventory::{
+    installed_apps_from_entries, installed_apps_from_sources, list_installed, list_installed_from,
+};
 pub use uninstall::{
     NoopUninstallObserver, UninstallObserver, execute_uninstall, plan_uninstall, resolve_target,
 };

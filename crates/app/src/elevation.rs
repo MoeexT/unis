@@ -4,9 +4,9 @@ use std::path::Path;
 
 use unis_core::{ElevationRequest, ElevationResponse, UninstallPlan};
 use unis_platform::{
-    NoopProcessObserver, PlatformError, ProcessRunOutcome, ProcessRunner, UninstallRegistry,
-    WindowsProcessRunner, WindowsRegistry, read_elevation_request_in, remove_ipc_file,
-    write_elevation_response,
+    MsiProductSource, NoopProcessObserver, PlatformError, ProcessRunOutcome, ProcessRunner,
+    UninstallRegistry, WindowsMsiProducts, WindowsProcessRunner, WindowsRegistry,
+    read_elevation_request_in, remove_ipc_file, write_elevation_response,
 };
 
 use crate::AppError;
@@ -17,13 +17,20 @@ pub const ELEVATED_FLAG: &str = "--elevated";
 
 pub fn run_elevated_request(request_path: &Path) -> Result<(), AppError> {
     let root = unis_platform::ipc_directory()?;
-    run_elevated_request_with(&root, request_path, &WindowsRegistry, &WindowsProcessRunner)
+    run_elevated_request_with(
+        &root,
+        request_path,
+        &WindowsRegistry,
+        &WindowsMsiProducts,
+        &WindowsProcessRunner,
+    )
 }
 
 pub fn run_elevated_request_with(
     ipc_root: &Path,
     request_path: &Path,
     registry: &dyn UninstallRegistry,
+    msi: &dyn MsiProductSource,
     runner: &dyn ProcessRunner,
 ) -> Result<(), AppError> {
     let opened = read_elevation_request_in(ipc_root, request_path)?;
@@ -31,7 +38,7 @@ pub fn run_elevated_request_with(
 
     let request = opened.request;
     validate_request(&request)?;
-    let apps = list_installed_from(registry)?;
+    let apps = list_installed_from(registry, msi)?;
     let app = apps
         .iter()
         .find(|app| app.id == request.app_id)
@@ -75,10 +82,10 @@ mod tests {
     use std::time::Duration;
 
     use tempfile::tempdir;
-    use unis_core::{ElevationRequest, RegistryHive, RegistryView, UninstallMode};
+    use unis_core::{ElevationRequest, InstallScope, RegistryHive, RegistryView, UninstallMode};
     use unis_platform::{
-        PlatformError, ProcessObserver, ProcessSpec, UninstallEntry, UninstallRegistry,
-        create_elevation_request_in, read_elevation_response,
+        MsiProduct, MsiProductSource, PlatformError, ProcessObserver, ProcessSpec, UninstallEntry,
+        UninstallRegistry, create_elevation_request_in, read_elevation_response,
     };
 
     use super::*;
@@ -87,6 +94,14 @@ mod tests {
 
     impl UninstallRegistry for FakeRegistry {
         fn read_uninstall_entries(&self) -> Result<Vec<UninstallEntry>, PlatformError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    struct FakeMsiProducts(Vec<MsiProduct>);
+
+    impl MsiProductSource for FakeMsiProducts {
+        fn read_msi_products(&self) -> Result<Vec<MsiProduct>, PlatformError> {
             Ok(self.0.clone())
         }
     }
@@ -158,12 +173,19 @@ mod tests {
         let pending =
             create_elevation_request_in(directory.path(), &request).expect("request file");
         let registry = FakeRegistry(vec![raw]);
+        let msi = FakeMsiProducts(Vec::new());
         let runner = RecordingRunner {
             calls: RefCell::new(Vec::new()),
         };
 
-        run_elevated_request_with(directory.path(), &pending.request_path, &registry, &runner)
-            .expect("helper run");
+        run_elevated_request_with(
+            directory.path(),
+            &pending.request_path,
+            &registry,
+            &msi,
+            &runner,
+        )
+        .expect("helper run");
 
         let calls = runner.calls.borrow();
         assert_eq!(calls.len(), 1);
@@ -182,12 +204,18 @@ mod tests {
         let pending =
             create_elevation_request_in(directory.path(), &request).expect("request file");
         let registry = FakeRegistry(vec![raw]);
+        let msi = FakeMsiProducts(Vec::new());
         let runner = RecordingRunner {
             calls: RefCell::new(Vec::new()),
         };
 
-        let result =
-            run_elevated_request_with(directory.path(), &pending.request_path, &registry, &runner);
+        let result = run_elevated_request_with(
+            directory.path(),
+            &pending.request_path,
+            &registry,
+            &msi,
+            &runner,
+        );
 
         assert!(matches!(result, Err(AppError::ElevationRejected)));
         assert!(runner.calls.borrow().is_empty());
@@ -202,14 +230,93 @@ mod tests {
         let pending =
             create_elevation_request_in(directory.path(), &request).expect("request file");
         let registry = FakeRegistry(vec![machine_entry()]);
+        let msi = FakeMsiProducts(Vec::new());
         let runner = RecordingRunner {
             calls: RefCell::new(Vec::new()),
         };
 
-        let result =
-            run_elevated_request_with(directory.path(), &pending.request_path, &registry, &runner);
+        let result = run_elevated_request_with(
+            directory.path(),
+            &pending.request_path,
+            &registry,
+            &msi,
+            &runner,
+        );
 
         assert!(matches!(result, Err(AppError::ElevationRejected)));
         assert!(runner.calls.borrow().is_empty());
+    }
+
+    fn msi_product(product_code: &str, scope: InstallScope) -> MsiProduct {
+        MsiProduct {
+            product_code: product_code.to_string(),
+            display_name: "Contoso MSI".to_string(),
+            version: None,
+            publisher: Some("Contoso".to_string()),
+            install_location: None,
+            display_icon: None,
+            install_date: None,
+            install_scope: scope,
+        }
+    }
+
+    #[test]
+    fn elevated_helper_runs_machine_msi_without_registry_entry() {
+        let directory = tempdir().expect("tempdir");
+        let guid = "{ABCDEF01-2345-6789-ABCD-EF0123456789}";
+        let request = ElevationRequest::uninstall(
+            format!("msi:{}", guid.to_ascii_lowercase()),
+            UninstallMode::Silent,
+        );
+        let pending =
+            create_elevation_request_in(directory.path(), &request).expect("request file");
+        let registry = FakeRegistry(Vec::new());
+        let msi = FakeMsiProducts(vec![msi_product(guid, InstallScope::Machine)]);
+        let runner = RecordingRunner {
+            calls: RefCell::new(Vec::new()),
+        };
+
+        run_elevated_request_with(
+            directory.path(),
+            &pending.request_path,
+            &registry,
+            &msi,
+            &runner,
+        )
+        .expect("helper run");
+
+        let calls = runner.calls.borrow();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].program, Path::new("msiexec.exe"));
+        assert_eq!(calls[0].args, ["/x", guid, "/qn", "/norestart"]);
+    }
+
+    #[test]
+    fn elevated_helper_rejects_per_user_msi_product() {
+        let directory = tempdir().expect("tempdir");
+        let guid = "{ABCDEF01-2345-6789-ABCD-EF0123456789}";
+        let request = ElevationRequest::uninstall(
+            format!("msi:{}", guid.to_ascii_lowercase()),
+            UninstallMode::Interactive,
+        );
+        let pending =
+            create_elevation_request_in(directory.path(), &request).expect("request file");
+        let registry = FakeRegistry(Vec::new());
+        let msi = FakeMsiProducts(vec![msi_product(guid, InstallScope::CurrentUser)]);
+        let runner = RecordingRunner {
+            calls: RefCell::new(Vec::new()),
+        };
+
+        let result = run_elevated_request_with(
+            directory.path(),
+            &pending.request_path,
+            &registry,
+            &msi,
+            &runner,
+        );
+
+        assert!(matches!(result, Err(AppError::ElevationRejected)));
+        assert!(runner.calls.borrow().is_empty());
+        assert!(!pending.result_path.exists());
     }
 }
