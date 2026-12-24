@@ -15,6 +15,9 @@ serde_json.workspace = true
 unis-app.workspace = true
 unis-core.workspace = true
 
+[features]
+driver = ["gpui-kit/driver"]
+
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
 parking_lot.workspace = true

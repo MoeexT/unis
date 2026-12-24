@@ -154,6 +154,8 @@ pub struct Strings {
     pub detail_install_location: String,
     pub detail_uninstall_command: String,
     pub detail_quiet_uninstall_command: String,
+    pub copy_value: String,
+    pub copy_field: String,
     pub scope_machine: String,
     pub scope_current_user: String,
     pub source_msi: String,

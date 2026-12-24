@@ -1,5 +1,5 @@
 {
-  "about": "在 900×560 最小窗口下依次切换 100/125/150/200% 缩放，确认搜索框、列表与详情面板保持可见且互不重叠。使用内存假数据。",
+  "about": "在 900×560 最小窗口下依次切换 100/125/150/200% 缩放，确认搜索框、列表与详情面板保持可见且互不重叠，列表五列收进列表宽度而不被裁切。使用内存假数据。",
   "window": [900, 560],
   "fixture": "inventory",
   "steps": [
@@ -14,6 +14,7 @@
         "listHeightMin": 100,
         "detailsWidthMin": 200,
         "detailsHeightMin": 300,
+        "columnsFit": true,
         "overlap": false
       },
       "capture": "inventory-scale-100"
@@ -29,6 +30,7 @@
         "listHeightMin": 100,
         "detailsWidthMin": 200,
         "detailsHeightMin": 300,
+        "columnsFit": true,
         "overlap": false
       },
       "capture": "inventory-scale-125"
@@ -44,6 +46,7 @@
         "listHeightMin": 100,
         "detailsWidthMin": 200,
         "detailsHeightMin": 300,
+        "columnsFit": true,
         "overlap": false
       },
       "capture": "inventory-scale-150"
@@ -59,6 +62,7 @@
         "listHeightMin": 100,
         "detailsWidthMin": 200,
         "detailsHeightMin": 300,
+        "columnsFit": true,
         "overlap": false
       },
       "capture": "inventory-scale-200"

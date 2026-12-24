@@ -62,6 +62,8 @@
   "detail_install_location": "Install location",
   "detail_uninstall_command": "Uninstall command",
   "detail_quiet_uninstall_command": "Quiet uninstall command",
+  "copy_value": "Copy to clipboard",
+  "copy_field": "Copy “{field}”",
   "scope_machine": "All users",
   "scope_current_user": "Current user",
   "source_msi": "Windows Installer (MSI)",

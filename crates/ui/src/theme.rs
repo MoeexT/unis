@@ -92,9 +92,10 @@ pub mod metrics {
     pub const AVATAR_LG: Pixels = px(44.);
 
     pub const TOOLBAR_HEIGHT: Pixels = px(52.);
+    pub const TABLE_HEADER_HEIGHT: Pixels = px(34.);
     pub const DETAILS_WIDTH: Pixels = px(312.);
     pub const STATUS_BAR_HEIGHT: Pixels = px(28.);
-    pub const SEARCH_WIDTH: Pixels = px(320.);
+    pub const SEARCH_WIDTH: Pixels = px(340.);
     pub const SEARCH_MIN_WIDTH: Pixels = px(180.);
 
     pub const COL_NAME: Pixels = px(NAME_COLUMN_DEFAULT_WIDTH as f32);

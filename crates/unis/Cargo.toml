@@ -15,6 +15,9 @@ unis-app.workspace = true
 unis-cli.workspace = true
 unis-ui.workspace = true
 
+[features]
+driver = ["unis-ui/driver"]
+
 [lints.rust]
 unsafe_code = "forbid"
 

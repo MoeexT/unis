@@ -62,6 +62,8 @@
   "detail_install_location": "安装位置",
   "detail_uninstall_command": "卸载命令",
   "detail_quiet_uninstall_command": "静默卸载命令",
+  "copy_value": "复制到剪贴板",
+  "copy_field": "复制“{field}”",
   "scope_machine": "所有用户",
   "scope_current_user": "当前用户",
   "source_msi": "Windows Installer (MSI)",

@@ -11,6 +11,7 @@ use gpui_kit::component::{
     Theme, ThemeMode, TitleBar,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
+    clipboard::Clipboard,
     h_flex,
     input::{Input, InputEvent, InputState},
     radio::Radio,
@@ -27,8 +28,11 @@ use unis_app::{
 };
 use unis_core::{
     AppFilter, AppLanguage, AppSortKey, AppSource, BackupSummary, ColumnWidths, ExitOutcome,
-    InstallScope, InstalledApp, JobState, SortDirection, SortSpec, ThemePreference, UiSettings,
-    UninstallMode, UninstallPlan, UninstallResult, query_app_indices,
+    INSTALL_DATE_COLUMN_MAX_WIDTH, INSTALL_DATE_COLUMN_MIN_WIDTH, InstallScope, InstalledApp,
+    JobState, NAME_COLUMN_MAX_WIDTH, NAME_COLUMN_MIN_WIDTH, PUBLISHER_COLUMN_MAX_WIDTH,
+    PUBLISHER_COLUMN_MIN_WIDTH, SIZE_COLUMN_MAX_WIDTH, SIZE_COLUMN_MIN_WIDTH, SortDirection,
+    SortSpec, ThemePreference, UiSettings, UninstallMode, UninstallPlan, UninstallResult,
+    VERSION_COLUMN_MAX_WIDTH, VERSION_COLUMN_MIN_WIDTH, query_app_indices,
 };
 
 use crate::actions::{AppActions, SystemActions, UninstallProgress};
@@ -409,6 +413,9 @@ impl InventoryView {
                 cx.notify();
             }
         });
+        let bounds_subscription = cx.observe_window_bounds(window, |this, window, cx| {
+            this.update_column_fit(window, cx);
+        });
 
         let mut view = Self {
             locale,
@@ -444,8 +451,10 @@ impl InventoryView {
                 search_subscription,
                 table_subscription,
                 appearance_subscription,
+                bounds_subscription,
             ],
         };
+        view.update_column_fit(window, cx);
         view.load_settings(window, cx);
         view.reload(cx);
         view.refresh_backups(cx);
@@ -713,20 +722,28 @@ impl InventoryView {
     }
 
     fn apply_column_widths(&mut self, widths: &[Pixels], cx: &mut Context<Self>) {
-        let Some(updated) = column_widths_from_pixels(widths) else {
+        let Some(reported) = column_widths_from_pixels(widths) else {
             return;
         };
+        let updated = self
+            .table
+            .read(cx)
+            .delegate()
+            .preferred_widths_after_resize(reported);
         if updated == self.settings.column_widths {
             return;
         }
-        let needs_refresh = widths
-            .iter()
-            .zip(updated.to_array())
-            .any(|(width, normalized)| pixel_to_width(*width) != normalized);
         self.settings.column_widths = updated;
         self.table.update(cx, |table, cx| {
             table.delegate_mut().set_column_widths(updated);
-            if needs_refresh {
+            let rounded = widths
+                .iter()
+                .zip(reported.to_array())
+                .any(|(width, normalized)| pixel_to_width(*width) != normalized);
+            // A fitted table must rebuild its columns after a resize so the new
+            // preference is laid out within the window again.
+            let refit = table.delegate().display_column_widths() != reported;
+            if rounded || refit {
                 table.refresh(cx);
             }
         });
@@ -744,6 +761,17 @@ impl InventoryView {
             table.refresh(cx);
         });
         self.note_settings_changed(cx);
+    }
+
+    fn update_column_fit(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let viewport = f32::from(window.viewport_size().width);
+        let available = viewport - f32::from(metrics::DETAILS_WIDTH);
+        let available = (available > 0.).then(|| px(available));
+        self.table.update(cx, |table, cx| {
+            if table.delegate_mut().set_available_width(available) {
+                table.refresh(cx);
+            }
+        });
     }
 
     fn reset_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1733,7 +1761,7 @@ impl InventoryView {
                             DataTable::new(&self.table)
                                 .stripe(true)
                                 .bordered(false)
-                                .header_row_height(px(34.)),
+                                .header_row_height(metrics::TABLE_HEADER_HEIGHT),
                         )
                     }),
             )
@@ -1973,7 +2001,7 @@ impl InventoryView {
                     .flex_shrink_0()
                     .items_center()
                     .px(metrics::SPACE_4)
-                    .h(px(40.))
+                    .h(metrics::TABLE_HEADER_HEIGHT)
                     .border_b_1()
                     .border_color(tokens.border)
                     .child(pane_heading(strings.details_title.clone(), cx)),
@@ -2069,16 +2097,23 @@ impl InventoryView {
                 )],
             ),
         };
-        let uninstall = match (&app.uninstall_string, &app.source) {
-            (Some(command), _) => command.clone(),
-            (None, AppSource::Msi { .. }) => strings.msi_managed_uninstall.clone(),
-            (None, AppSource::Registry { .. }) => unknown(),
+        let uninstall = app
+            .uninstall_string
+            .clone()
+            .filter(|value| !value.trim().is_empty());
+        let uninstall_fallback = match &app.source {
+            AppSource::Msi { .. } => strings.msi_managed_uninstall.clone(),
+            AppSource::Registry { .. } => unknown(),
         };
-        let quiet_uninstall = app.quiet_uninstall_string.clone().unwrap_or_else(unknown);
+        let quiet_uninstall = app
+            .quiet_uninstall_string
+            .clone()
+            .filter(|value| !value.trim().is_empty());
         let install_location = app
             .install_location
             .as_ref()
-            .map(|path| path.display().to_string());
+            .map(|path| path.display().to_string())
+            .filter(|value| !value.trim().is_empty());
 
         v_flex()
             .id("app-details-scroll")
@@ -2143,37 +2178,49 @@ impl InventoryView {
             .child(
                 v_flex()
                     .w_full()
-                    .gap(metrics::SPACE_3)
-                    .child(detail_field(
+                    .gap(metrics::SPACE_2)
+                    .child(detail_fact(
                         strings.detail_version.clone(),
                         version,
                         &tokens,
                     ))
-                    .child(detail_field(strings.detail_size.clone(), size, &tokens))
-                    .child(detail_field(
+                    .child(detail_fact(strings.detail_size.clone(), size, &tokens))
+                    .child(detail_fact(
                         strings.detail_install_date.clone(),
                         install_date,
                         &tokens,
-                    ))
-                    .child(detail_field(
+                    )),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap(metrics::SPACE_3)
+                    .child(detail_code_field(
                         strings.detail_install_location.clone(),
-                        code_or_unknown(
-                            install_location.as_deref(),
-                            &strings.unknown,
-                            &mono_font,
-                            &tokens,
-                        ),
+                        "copy-install-location",
+                        install_location,
+                        strings.unknown.clone(),
+                        strings,
                         &tokens,
+                        &mono_font,
                     ))
-                    .child(detail_field(
+                    .child(detail_code_field(
                         strings.detail_uninstall_command.clone(),
-                        code_value(uninstall, &mono_font, &tokens),
+                        "copy-uninstall-command",
+                        uninstall,
+                        uninstall_fallback,
+                        strings,
                         &tokens,
+                        &mono_font,
                     ))
-                    .child(detail_field(
+                    .child(detail_code_field(
                         strings.detail_quiet_uninstall_command.clone(),
-                        code_value(quiet_uninstall, &mono_font, &tokens),
+                        "copy-quiet-uninstall-command",
+                        quiet_uninstall,
+                        strings.unknown.clone(),
+                        strings,
                         &tokens,
+                        &mono_font,
                     )),
             )
     }
@@ -3933,6 +3980,52 @@ fn column_widths_from_pixels(widths: &[Pixels]) -> Option<ColumnWidths> {
     Some(ColumnWidths::from_array(values).clamped())
 }
 
+fn fit_column_widths(preferred: ColumnWidths, available: f32) -> ColumnWidths {
+    let preferred = preferred.clamped();
+    if !available.is_finite() || available <= 0. {
+        return preferred;
+    }
+    let widths = preferred.to_array();
+    let minimums = COLUMN_LIMITS.map(|(minimum, _)| minimum);
+    let preferred_sum: i32 = widths.iter().map(|value| i32::from(*value)).sum();
+    let available = available.floor() as i32;
+    let minimum_sum: i32 = minimums.iter().map(|value| i32::from(*value)).sum();
+    if preferred_sum <= available {
+        return preferred;
+    }
+    if available <= minimum_sum {
+        return ColumnWidths::from_array(minimums);
+    }
+    let spare = available - minimum_sum;
+    let extras = std::array::from_fn::<i32, 5, _>(|index| {
+        i32::from(widths[index]) - i32::from(minimums[index])
+    });
+    let preferred_extra: i32 = extras.iter().sum();
+    if preferred_extra <= 0 {
+        return ColumnWidths::from_array(minimums);
+    }
+    let mut result = minimums;
+    let mut used = 0_i32;
+    let mut remainders = Vec::with_capacity(widths.len());
+    for (index, &extra) in extras.iter().enumerate() {
+        let share = spare * extra / preferred_extra;
+        result[index] = minimums[index].saturating_add(share as u16);
+        used += share;
+        remainders.push((spare * extra % preferred_extra, index));
+    }
+    remainders.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
+    for (_, index) in remainders {
+        if used >= spare {
+            break;
+        }
+        if result[index] < widths[index] {
+            result[index] += 1;
+            used += 1;
+        }
+    }
+    ColumnWidths::from_array(result)
+}
+
 fn notice_presentation(tone: NoticeTone, tokens: &theme::Tokens) -> (IconName, Hsla) {
     match tone {
         NoticeTone::Info => (IconName::Info, tokens.accent),
@@ -4269,33 +4362,85 @@ fn detail_field(
         )
 }
 
-fn code_or_unknown(
-    value: Option<&str>,
-    unknown: &str,
-    mono_font: &SharedString,
-    tokens: &theme::Tokens,
-) -> AnyElement {
-    match value {
-        Some(value) => code_value(value.to_string(), mono_font, tokens),
-        None => div()
-            .text_size(metrics::FONT_MD)
-            .text_color(tokens.text_muted)
-            .child(unknown.to_string())
-            .into_any_element(),
-    }
+fn detail_fact(label: String, value: String, tokens: &theme::Tokens) -> impl IntoElement {
+    h_flex()
+        .w_full()
+        .items_center()
+        .gap(metrics::SPACE_3)
+        .child(
+            div()
+                .w(px(76.))
+                .flex_shrink_0()
+                .text_size(metrics::FONT_XS)
+                .text_color(tokens.text_muted)
+                .child(label),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(metrics::FONT_MD)
+                .text_color(tokens.text)
+                .child(value),
+        )
 }
 
-fn code_value(value: String, mono_font: &SharedString, tokens: &theme::Tokens) -> AnyElement {
-    div()
+fn detail_code_field(
+    label: String,
+    copy_id: &'static str,
+    value: Option<String>,
+    fallback: String,
+    strings: &'static Strings,
+    tokens: &theme::Tokens,
+    mono_font: &SharedString,
+) -> AnyElement {
+    let Some(value) = value else {
+        return detail_field(
+            label,
+            div()
+                .text_size(metrics::FONT_MD)
+                .text_color(tokens.text_muted)
+                .child(fallback)
+                .into_any_element(),
+            tokens,
+        )
+        .into_any_element();
+    };
+    let copy_label = Strings::fill(&strings.copy_field, &[("field", label.as_str())]);
+    v_flex()
         .w_full()
-        .rounded(metrics::RADIUS_SM)
-        .bg(tokens.muted)
-        .px(metrics::SPACE_2)
-        .py(metrics::SPACE_1)
-        .font_family(mono_font.clone())
-        .text_size(metrics::FONT_SM)
-        .text_color(tokens.text)
-        .child(value)
+        .gap(px(2.))
+        .child(
+            div()
+                .text_size(metrics::FONT_XS)
+                .text_color(tokens.text_muted)
+                .child(label),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .items_start()
+                .gap(metrics::SPACE_1)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .rounded(metrics::RADIUS_SM)
+                        .bg(tokens.muted)
+                        .px(metrics::SPACE_2)
+                        .py(metrics::SPACE_1)
+                        .font_family(mono_font.clone())
+                        .text_size(metrics::FONT_SM)
+                        .text_color(tokens.text)
+                        .child(value.clone()),
+                )
+                .child(
+                    Clipboard::new(copy_id)
+                        .value(value)
+                        .tooltip(strings.copy_value.clone())
+                        .accessibility_label(copy_label),
+                ),
+        )
         .into_any_element()
 }
 
@@ -4305,6 +4450,14 @@ const COLUMNS: [AppSortKey; 5] = [
     AppSortKey::Version,
     AppSortKey::Size,
     AppSortKey::InstallDate,
+];
+
+const COLUMN_LIMITS: [(u16, u16); 5] = [
+    (NAME_COLUMN_MIN_WIDTH, NAME_COLUMN_MAX_WIDTH),
+    (PUBLISHER_COLUMN_MIN_WIDTH, PUBLISHER_COLUMN_MAX_WIDTH),
+    (VERSION_COLUMN_MIN_WIDTH, VERSION_COLUMN_MAX_WIDTH),
+    (SIZE_COLUMN_MIN_WIDTH, SIZE_COLUMN_MAX_WIDTH),
+    (INSTALL_DATE_COLUMN_MIN_WIDTH, INSTALL_DATE_COLUMN_MAX_WIDTH),
 ];
 
 fn texture_from_icon(icon: &AppIcon) -> Option<Arc<RenderImage>> {
@@ -4332,6 +4485,7 @@ fn texture_from_icon(icon: &AppIcon) -> Option<Arc<RenderImage>> {
 pub(crate) struct AppTable {
     locale: Locale,
     column_widths: ColumnWidths,
+    available_width: Option<Pixels>,
     snapshot: Arc<[InstalledApp]>,
     icons: Arc<BTreeMap<String, Arc<RenderImage>>>,
     rows: Vec<usize>,
@@ -4345,6 +4499,7 @@ impl AppTable {
         Self {
             locale,
             column_widths: ColumnWidths::default(),
+            available_width: None,
             snapshot: Arc::from(Vec::new().into_boxed_slice()),
             icons: Arc::new(BTreeMap::new()),
             rows: Vec::new(),
@@ -4360,6 +4515,52 @@ impl AppTable {
 
     fn set_column_widths(&mut self, widths: ColumnWidths) {
         self.column_widths = widths.clamped();
+    }
+
+    fn set_available_width(&mut self, width: Option<Pixels>) -> bool {
+        if self.available_width == width {
+            return false;
+        }
+        let before = self.display_column_widths();
+        self.available_width = width;
+        self.display_column_widths() != before
+    }
+
+    fn display_column_widths(&self) -> ColumnWidths {
+        let preferred = self.column_widths.clamped();
+        match self.available_width {
+            Some(available) => fit_column_widths(preferred, f32::from(available)),
+            None => preferred,
+        }
+    }
+
+    /// Turns the widths reported after a resize into saved preferences.
+    ///
+    /// A narrow window lays out fitted widths, so the table reports fitted
+    /// widths for every column. Only the column the user resized differs from
+    /// the previous fitted layout; its change is applied to the preference so
+    /// the other columns keep their widths for when the window grows again.
+    fn preferred_widths_after_resize(&self, reported: ColumnWidths) -> ColumnWidths {
+        let preferred = self.column_widths.clamped();
+        let Some(available) = self.available_width else {
+            return reported;
+        };
+        let fitted = fit_column_widths(preferred, f32::from(available));
+        if fitted == preferred {
+            return reported;
+        }
+        let before = fitted.to_array();
+        let after = reported.to_array();
+        let mut next = preferred.to_array();
+        for (index, slot) in next.iter_mut().enumerate() {
+            if before[index] == after[index] {
+                continue;
+            }
+            let (minimum, maximum) = COLUMN_LIMITS[index];
+            let width = i32::from(*slot) + i32::from(after[index]) - i32::from(before[index]);
+            *slot = width.clamp(i32::from(minimum), i32::from(maximum)) as u16;
+        }
+        ColumnWidths::from_array(next).clamped()
     }
 
     fn set_icons(&mut self, icons: Arc<BTreeMap<String, Arc<RenderImage>>>) {
@@ -4421,7 +4622,7 @@ impl AppTable {
     }
 
     fn column_width(&self, col: usize) -> Pixels {
-        let widths = self.column_widths.clamped();
+        let widths = self.display_column_widths();
         px(f32::from(match col {
             0 => widths.name,
             1 => widths.publisher,
@@ -4625,9 +4826,14 @@ pub fn bind_keys(cx: &mut App) {
 mod tests {
     use std::sync::Arc;
 
-    use unis_core::{AppSource, InstallScope, InstalledApp};
+    use gpui_kit::px;
+    use unis_core::{
+        AppSource, ColumnWidths, INSTALL_DATE_COLUMN_MIN_WIDTH, InstallScope, InstalledApp,
+        NAME_COLUMN_MAX_WIDTH, NAME_COLUMN_MIN_WIDTH, PUBLISHER_COLUMN_MIN_WIDTH,
+        SIZE_COLUMN_MIN_WIDTH, VERSION_COLUMN_MIN_WIDTH,
+    };
 
-    use super::{AppFilter, AppSortKey, AppTable, Locale, SortDirection};
+    use super::{AppFilter, AppSortKey, AppTable, Locale, SortDirection, fit_column_widths};
 
     #[test]
     fn table_delegate_filters_hides_and_sorts_indices() {
@@ -4666,6 +4872,89 @@ mod tests {
 
         table.reset_sort();
         assert_eq!(table.app_id_at(0), Some("small"));
+    }
+
+    const COLUMN_MINIMUMS: [u16; 5] = [
+        NAME_COLUMN_MIN_WIDTH,
+        PUBLISHER_COLUMN_MIN_WIDTH,
+        VERSION_COLUMN_MIN_WIDTH,
+        SIZE_COLUMN_MIN_WIDTH,
+        INSTALL_DATE_COLUMN_MIN_WIDTH,
+    ];
+
+    fn sum_widths(widths: ColumnWidths) -> i32 {
+        widths.to_array().into_iter().map(i32::from).sum()
+    }
+
+    #[test]
+    fn fitted_columns_shrink_toward_their_minimums_only_when_needed() {
+        let preferred = ColumnWidths::default();
+        assert_eq!(fit_column_widths(preferred, 744.0), preferred);
+        assert_eq!(fit_column_widths(preferred, 900.0), preferred);
+
+        let fitted = fit_column_widths(preferred, 588.0);
+        assert_eq!(fitted.to_array(), [198, 130, 83, 80, 97]);
+        for (width, minimum) in fitted.to_array().into_iter().zip(COLUMN_MINIMUMS) {
+            assert!(width >= minimum);
+        }
+        assert_eq!(sum_widths(fitted), 588);
+        assert_eq!(sum_widths(fit_column_widths(preferred, 600.7)), 600);
+
+        let minimums = ColumnWidths::from_array(COLUMN_MINIMUMS);
+        assert_eq!(sum_widths(minimums), 492);
+        assert_eq!(fit_column_widths(preferred, 492.0), minimums);
+        assert_eq!(fit_column_widths(preferred, 300.0), minimums);
+        assert_eq!(fit_column_widths(preferred, 0.0), preferred);
+        assert_eq!(fit_column_widths(preferred, f32::NAN), preferred);
+
+        let mostly_minimum = ColumnWidths::from_array([400, 100, 72, 72, 88]);
+        let fitted = fit_column_widths(mostly_minimum, 500.0);
+        assert_eq!(fitted.to_array(), [168, 100, 72, 72, 88]);
+    }
+
+    #[test]
+    fn resizing_a_fitted_column_keeps_the_other_preferences() {
+        let mut table = AppTable::new(Locale::En);
+        let preferred = ColumnWidths::default();
+        table.set_column_widths(preferred);
+        let reported = ColumnWidths::from_array([300, 180, 100, 92, 112]);
+        assert_eq!(table.preferred_widths_after_resize(reported), reported);
+
+        table.set_available_width(Some(px(588.)));
+        let fitted = table.display_column_widths();
+        assert_eq!(fitted.to_array(), [198, 130, 83, 80, 97]);
+
+        // Dragging the fitted name column 30px wider adds 30px to its
+        // preference; the shrunk widths of the other columns are not saved.
+        let reported = ColumnWidths::from_array([228, 130, 83, 80, 97]);
+        let updated = table.preferred_widths_after_resize(reported);
+        assert_eq!(updated.to_array(), [290, 180, 100, 92, 112]);
+        table.set_column_widths(updated);
+        let refitted = table.display_column_widths();
+        assert_eq!(sum_widths(refitted), 588);
+        assert!(refitted.name > fitted.name);
+
+        // Overshooting the widest allowed column clamps the preference.
+        let mut reported = table.display_column_widths();
+        reported.name = 600;
+        let updated = table.preferred_widths_after_resize(reported);
+        assert_eq!(updated.name, NAME_COLUMN_MAX_WIDTH);
+        assert_eq!(&updated.to_array()[1..], &[180, 100, 92, 112]);
+
+        // A report that matches the fitted layout leaves preferences alone.
+        let current = table.display_column_widths();
+        assert_eq!(
+            table.preferred_widths_after_resize(current),
+            table.column_widths
+        );
+
+        // A wider window brings the preferred widths back.
+        table.set_available_width(Some(px(900.)));
+        assert_eq!(table.column_width(0), px(290.));
+        assert_eq!(
+            table.display_column_widths().to_array(),
+            [290, 180, 100, 92, 112]
+        );
     }
 
     fn test_app(id: &str, name: &str) -> InstalledApp {
@@ -6018,10 +6307,83 @@ mod headless_tests {
                     details.origin.x + details.size.width <= px(901.),
                     "details leaves window at {scale}"
                 );
+                let columns = view.read_with(cx, |view, cx| {
+                    view.table.read(cx).delegate().display_column_widths()
+                });
+                let columns_width: i32 = columns.to_array().into_iter().map(i32::from).sum();
+                assert!(
+                    columns_width < i32::from(u16::MAX),
+                    "column widths overflow at {scale}"
+                );
+                assert!(
+                    px(columns_width as f32) <= list.size.width + px(1.),
+                    "columns ({columns_width}px) wider than the list ({}) at {scale}",
+                    list.size.width
+                );
+                for (width, minimum) in columns.to_array().into_iter().zip([
+                    unis_core::NAME_COLUMN_MIN_WIDTH,
+                    unis_core::PUBLISHER_COLUMN_MIN_WIDTH,
+                    unis_core::VERSION_COLUMN_MIN_WIDTH,
+                    unis_core::SIZE_COLUMN_MIN_WIDTH,
+                    unis_core::INSTALL_DATE_COLUMN_MIN_WIDTH,
+                ]) {
+                    assert!(width >= minimum, "column below minimum at {scale}");
+                }
             });
         }
         view.read_with(cx, |view, cx| {
             assert_eq!(view.table.read(cx).delegate().rows_count(cx), 2);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn details_copy_buttons_copy_full_values_or_hide_without_them(cx: &mut TestAppContext) {
+        let (view, cx) = open_view(cx, FakeSource::ok(fixture_apps()), Locale::En);
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+
+        let expected = [
+            (
+                "copy-install-location",
+                r"C:\Program Files\Contoso",
+                "Copy “Install location”",
+            ),
+            (
+                "copy-uninstall-command",
+                r"C:\Program Files\Contoso\uninstall.exe",
+                "Copy “Uninstall command”",
+            ),
+            (
+                "copy-quiet-uninstall-command",
+                r"C:\Program Files\Contoso\uninstall.exe /S",
+                "Copy “Quiet uninstall command”",
+            ),
+        ];
+        for (id, value, label) in expected {
+            cx.update(|window, cx| {
+                assert_eq!(window.find(id).label(), Some(label));
+                window.click(id, cx);
+                window.render_frame(cx);
+            });
+            assert_eq!(
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some(value),
+                "{id} copies its whole value"
+            );
+        }
+
+        cx.simulate_input("fabrikam");
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.selected_id.as_deref(), Some("fabrikam"));
+        });
+        cx.update(|window, _| {
+            assert!(window.try_find("copy-install-location").is_none());
+            assert!(window.try_find("copy-uninstall-command").is_none());
+            assert!(window.try_find("copy-quiet-uninstall-command").is_none());
         });
     }
 
