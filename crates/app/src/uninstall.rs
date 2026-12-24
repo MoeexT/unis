@@ -20,6 +20,11 @@ pub trait UninstallObserver {
 
     fn process_started(&mut self, _pid: u32) {}
 
+    /// Polled while waiting; returning true stops waiting without terminating the process.
+    fn should_stop_waiting(&mut self) -> bool {
+        false
+    }
+
     fn on_timeout(&mut self, _pid: u32, _timeout: Duration) -> TimeoutDecision {
         TimeoutDecision::StopWaiting
     }
@@ -92,6 +97,11 @@ pub fn execute_uninstall(
             }) => Ok(RunOutcome::TimedOut {
                 process_left_running,
             }),
+            Ok(ElevatedRunOutcome::StoppedWaiting {
+                process_left_running,
+            }) => Ok(RunOutcome::StoppedWaiting {
+                process_left_running,
+            }),
             Err(PlatformError::ElevationCancelled) => Ok(RunOutcome::ElevationCancelled),
             Err(error) => Err(error),
         }
@@ -104,6 +114,9 @@ pub fn execute_uninstall(
             }),
             Ok(ProcessRunOutcome::TerminatedAfterTimeout) => Ok(RunOutcome::TimedOut {
                 process_left_running: false,
+            }),
+            Ok(ProcessRunOutcome::StoppedWaiting) => Ok(RunOutcome::StoppedWaiting {
+                process_left_running: true,
             }),
             Err(error) => Err(error),
         }
@@ -138,6 +151,21 @@ pub fn execute_uninstall(
                 app_name: plan.app_name.clone(),
                 mode: plan.mode,
                 outcome: ExitOutcome::TimedOut,
+                exit_code: None,
+                elevated,
+                process_left_running,
+            })
+        }
+        Ok(RunOutcome::StoppedWaiting {
+            process_left_running,
+        }) => {
+            tracker.ensure_waiting_exit()?;
+            tracker.transition(final_state(ExitOutcome::WaitCancelled))?;
+            Ok(UninstallResult {
+                app_id: plan.app_id.clone(),
+                app_name: plan.app_name.clone(),
+                mode: plan.mode,
+                outcome: ExitOutcome::WaitCancelled,
                 exit_code: None,
                 elevated,
                 process_left_running,
@@ -238,13 +266,14 @@ pub(crate) fn process_spec(plan: &UninstallPlan) -> ProcessSpec {
 enum RunOutcome {
     Exited(u32),
     TimedOut { process_left_running: bool },
+    StoppedWaiting { process_left_running: bool },
     ElevationCancelled,
 }
 
 fn final_state(outcome: ExitOutcome) -> JobState {
     match outcome {
         ExitOutcome::Success | ExitOutcome::SuccessRebootRequired => JobState::Succeeded,
-        ExitOutcome::UserCancelled => JobState::Cancelled,
+        ExitOutcome::UserCancelled | ExitOutcome::WaitCancelled => JobState::Cancelled,
         ExitOutcome::Failed | ExitOutcome::TimedOut => JobState::Failed,
     }
 }
@@ -301,6 +330,10 @@ impl ProcessObserver for ProcessObserverAdapter<'_, '_> {
     fn on_timeout(&mut self, pid: u32, timeout: Duration) -> TimeoutDecision {
         self.tracker.observer.on_timeout(pid, timeout)
     }
+
+    fn should_stop_waiting(&mut self) -> bool {
+        self.tracker.observer.should_stop_waiting()
+    }
 }
 
 #[cfg(test)]
@@ -345,6 +378,7 @@ mod tests {
     struct RecordingObserver {
         states: Vec<JobState>,
         pids: Vec<u32>,
+        stop_waiting: bool,
     }
 
     impl UninstallObserver for RecordingObserver {
@@ -354,6 +388,10 @@ mod tests {
 
         fn process_started(&mut self, pid: u32) {
             self.pids.push(pid);
+        }
+
+        fn should_stop_waiting(&mut self) -> bool {
+            self.stop_waiting
         }
     }
 
@@ -672,6 +710,84 @@ mod tests {
 
         assert_eq!(result.outcome, ExitOutcome::TimedOut);
         assert!(!result.process_left_running);
+    }
+
+    #[test]
+    fn stop_waiting_reports_wait_cancelled_without_termination() {
+        let app = app(
+            "registry:hkcu:64:Contoso",
+            "Contoso App",
+            InstallScope::CurrentUser,
+        );
+        let plan = plan_for(&app, UninstallMode::Interactive);
+        struct CancellingRunner {
+            calls: RefCell<Vec<ProcessSpec>>,
+        }
+        impl ProcessRunner for CancellingRunner {
+            fn run(
+                &self,
+                spec: &ProcessSpec,
+                _timeout: Option<Duration>,
+                observer: &mut dyn ProcessObserver,
+            ) -> Result<ProcessRunOutcome, PlatformError> {
+                self.calls.borrow_mut().push(spec.clone());
+                observer.on_started(4242);
+                if observer.should_stop_waiting() {
+                    Ok(ProcessRunOutcome::StoppedWaiting)
+                } else {
+                    Ok(ProcessRunOutcome::Exited { exit_code: 0 })
+                }
+            }
+        }
+        let runner = CancellingRunner {
+            calls: RefCell::new(Vec::new()),
+        };
+        let elevation = fake_elevation(Ok(ElevatedRunOutcome::Exited { exit_code: 0 }));
+        let mut observer = RecordingObserver {
+            stop_waiting: true,
+            ..RecordingObserver::default()
+        };
+
+        let result =
+            execute_uninstall(&plan, &runner, &elevation, None, &mut observer).expect("result");
+
+        assert_eq!(result.outcome, ExitOutcome::WaitCancelled);
+        assert_eq!(result.exit_code, None);
+        assert!(result.process_left_running);
+        assert_eq!(runner.calls.borrow().len(), 1);
+        assert_eq!(
+            observer.states,
+            [
+                JobState::Queued,
+                JobState::Preparing,
+                JobState::Running,
+                JobState::WaitingExit,
+                JobState::Cancelled,
+            ]
+        );
+    }
+
+    #[test]
+    fn elevated_stop_waiting_reports_wait_cancelled_with_process_running() {
+        let app = app(
+            "registry:hklm:64:Contoso",
+            "Contoso App",
+            InstallScope::Machine,
+        );
+        let plan = plan_for(&app, UninstallMode::Interactive);
+        let runner = FakeRunner::exited(0);
+        let elevation = fake_elevation(Ok(ElevatedRunOutcome::StoppedWaiting {
+            process_left_running: true,
+        }));
+        let mut observer = RecordingObserver::default();
+
+        let result =
+            execute_uninstall(&plan, &runner, &elevation, None, &mut observer).expect("result");
+
+        assert_eq!(result.outcome, ExitOutcome::WaitCancelled);
+        assert!(result.elevated);
+        assert!(result.process_left_running);
+        assert_eq!(observer.states.last().copied(), Some(JobState::Cancelled));
     }
 
     #[test]

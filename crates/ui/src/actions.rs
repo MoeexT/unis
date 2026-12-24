@@ -1,5 +1,6 @@
 //! Application actions triggered by the interface.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use unis_app::{
@@ -31,6 +32,7 @@ pub trait AppActions: Send + Sync + 'static {
     fn execute_uninstall(
         &self,
         plan: &UninstallPlan,
+        cancel: &AtomicBool,
         progress: &mut dyn FnMut(UninstallProgress),
     ) -> Result<UninstallResult, String>;
 
@@ -73,9 +75,10 @@ impl AppActions for SystemActions {
     fn execute_uninstall(
         &self,
         plan: &UninstallPlan,
+        cancel: &AtomicBool,
         progress: &mut dyn FnMut(UninstallProgress),
     ) -> Result<UninstallResult, String> {
-        let mut observer = ProgressObserver { progress };
+        let mut observer = ProgressObserver { progress, cancel };
         unis_app::execute_uninstall_system(plan, Some(UNINSTALL_TIMEOUT), &mut observer)
             .map_err(|error| error.to_string())
     }
@@ -119,6 +122,7 @@ impl AppActions for SystemActions {
 
 struct ProgressObserver<'a> {
     progress: &'a mut dyn FnMut(UninstallProgress),
+    cancel: &'a AtomicBool,
 }
 
 impl UninstallObserver for ProgressObserver<'_> {
@@ -128,5 +132,9 @@ impl UninstallObserver for ProgressObserver<'_> {
 
     fn process_started(&mut self, pid: u32) {
         (self.progress)(UninstallProgress::ProcessStarted { pid });
+    }
+
+    fn should_stop_waiting(&mut self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
     }
 }

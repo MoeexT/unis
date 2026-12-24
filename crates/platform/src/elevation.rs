@@ -29,6 +29,7 @@ pub enum ElevatedRunOutcome {
     Exited { exit_code: u32 },
     LaunchFailed { code: Option<u32> },
     TimedOut { process_left_running: bool },
+    StoppedWaiting { process_left_running: bool },
 }
 
 pub trait ElevationBroker {
@@ -502,6 +503,15 @@ mod windows_elevation {
                 super::remove_ipc_file(&pending.request_path);
                 super::remove_ipc_file(&pending.result_path);
                 Ok(ElevatedRunOutcome::TimedOut {
+                    process_left_running: true,
+                })
+            }
+            WaitOutcome::StoppedWaiting => {
+                let _ = windows_process::terminate_process_only(process.0);
+                let _ = windows_process::wait_until_exit(process.0);
+                super::remove_ipc_file(&pending.request_path);
+                super::remove_ipc_file(&pending.result_path);
+                Ok(ElevatedRunOutcome::StoppedWaiting {
                     process_left_running: true,
                 })
             }

@@ -534,6 +534,21 @@ fn write_result(
             ExitOutcome::UserCancelled => {
                 writeln!(io.output, "Uninstall cancelled: {}", result.app_name)?;
             }
+            ExitOutcome::WaitCancelled => {
+                if result.process_left_running {
+                    writeln!(
+                        io.output,
+                        "Stopped waiting for the uninstaller to exit: {}. It may still be running; no changes were rolled back.",
+                        result.app_name
+                    )?;
+                } else {
+                    writeln!(
+                        io.output,
+                        "Stopped waiting for the uninstaller: {}.",
+                        result.app_name
+                    )?;
+                }
+            }
             ExitOutcome::TimedOut => {
                 if result.process_left_running {
                     writeln!(
@@ -871,7 +886,7 @@ pub fn exit_code_for_result(result: &UninstallResult) -> u32 {
     match result.outcome {
         ExitOutcome::Success => 0,
         ExitOutcome::SuccessRebootRequired => result.exit_code.unwrap_or(3010),
-        ExitOutcome::UserCancelled => EXIT_USER_CANCELLED,
+        ExitOutcome::UserCancelled | ExitOutcome::WaitCancelled => EXIT_USER_CANCELLED,
         ExitOutcome::Failed | ExitOutcome::TimedOut => 1603,
     }
 }
@@ -1329,6 +1344,15 @@ mod tests {
                 ..base.clone()
             }),
             1602
+        );
+        assert_eq!(
+            exit_code_for_result(&UninstallResult {
+                outcome: ExitOutcome::WaitCancelled,
+                exit_code: None,
+                process_left_running: true,
+                ..base.clone()
+            }),
+            EXIT_USER_CANCELLED
         );
         assert_eq!(
             exit_code_for_result(&UninstallResult {
@@ -1823,7 +1847,16 @@ mod tests {
 
     struct RecordingRunner {
         events: Rc<RefCell<Vec<String>>>,
-        exit_code: u32,
+        outcome: Result<ProcessRunOutcome, PlatformError>,
+    }
+
+    impl RecordingRunner {
+        fn exited(events: Rc<RefCell<Vec<String>>>, exit_code: u32) -> Self {
+            Self {
+                events,
+                outcome: Ok(ProcessRunOutcome::Exited { exit_code }),
+            }
+        }
     }
 
     impl ProcessRunner for RecordingRunner {
@@ -1835,9 +1868,7 @@ mod tests {
         ) -> Result<ProcessRunOutcome, PlatformError> {
             self.events.borrow_mut().push("run".to_string());
             observer.on_started(1234);
-            Ok(ProcessRunOutcome::Exited {
-                exit_code: self.exit_code,
-            })
+            self.outcome.clone()
         }
     }
 
@@ -1861,7 +1892,7 @@ mod tests {
             Self {
                 events: events.clone(),
                 apps: vec![app(InstallScope::CurrentUser)],
-                runner: RecordingRunner { events, exit_code },
+                runner: RecordingRunner::exited(events, exit_code),
                 elevation: FakeElevation {
                     result: Ok(ElevatedRunOutcome::Exited { exit_code: 0 }),
                     calls: RefCell::new(Vec::new()),
@@ -1870,6 +1901,11 @@ mod tests {
                 session,
                 fail_scan: false,
             }
+        }
+
+        fn stopped_waiting(mut self) -> Self {
+            self.runner.outcome = Ok(ProcessRunOutcome::StoppedWaiting);
+            self
         }
     }
 
@@ -2050,6 +2086,36 @@ mod tests {
             ["baseline".to_string(), "run".to_string()]
         );
         let value: serde_json::Value = serde_json::from_str(&output).expect("json");
+        assert!(value.get("leftovers").is_none());
+    }
+
+    #[test]
+    fn stopped_waiting_uninstall_reports_exit_code_without_scanning() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let backend = FlowBackend::new(
+            events.clone(),
+            0,
+            Some(baseline_session()),
+            preview_session_with_diff(),
+        )
+        .stopped_waiting();
+
+        let (result, output, _) = execute(
+            &["uninstall", "Contoso App", "--silent", "--yes", "--json"],
+            &backend,
+            "",
+            false,
+        );
+
+        assert_eq!(result.expect("exit code"), 1602);
+        assert_eq!(
+            *events.borrow(),
+            ["baseline".to_string(), "run".to_string()]
+        );
+        let value: serde_json::Value = serde_json::from_str(&output).expect("json");
+        assert_eq!(value["result"]["outcome"], "wait_cancelled");
+        assert_eq!(value["result"]["exit_code"], serde_json::Value::Null);
+        assert_eq!(value["result"]["process_left_running"], true);
         assert!(value.get("leftovers").is_none());
     }
 

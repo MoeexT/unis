@@ -111,6 +111,7 @@ pub enum ExitOutcome {
     Success,
     SuccessRebootRequired,
     UserCancelled,
+    WaitCancelled,
     Failed,
     TimedOut,
 }

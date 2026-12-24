@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::StyledExt as _;
@@ -138,6 +139,8 @@ enum Modal {
         app_name: String,
         stage: UninstallProgress,
         pid: Option<u32>,
+        cancel: Arc<AtomicBool>,
+        cancelling: bool,
     },
     Notice {
         tone: NoticeTone,
@@ -609,10 +612,13 @@ impl InventoryView {
                 return;
             }
         };
+        let cancel = Arc::new(AtomicBool::new(false));
         self.modal = Some(Modal::UninstallProgress {
             app_name: app.name.clone(),
             stage: UninstallProgress::CapturingBaseline,
             pid: None,
+            cancel: cancel.clone(),
+            cancelling: false,
         });
         let (sender, receiver) = async_channel::unbounded::<UninstallFlowEvent>();
         let actions = self.actions.clone();
@@ -623,9 +629,13 @@ impl InventoryView {
             ));
             // Capture the baseline before the uninstaller can change the observed locations.
             let baseline = actions.capture_leftover_baseline(&baseline_app);
-            let result = actions.execute_uninstall(&plan, &mut |event| {
-                let _ = sender.send_blocking(UninstallFlowEvent::Progress(event));
-            });
+            let result = if cancel.load(Ordering::SeqCst) {
+                Ok(UninstallResult::cancelled_before_start(&plan))
+            } else {
+                actions.execute_uninstall(&plan, &cancel, &mut |event| {
+                    let _ = sender.send_blocking(UninstallFlowEvent::Progress(event));
+                })
+            };
             let _ = sender.send_blocking(UninstallFlowEvent::Finished {
                 baseline: Box::new(baseline),
                 result,
@@ -652,20 +662,49 @@ impl InventoryView {
     }
 
     fn apply_uninstall_progress(&mut self, progress: UninstallProgress, cx: &mut Context<Self>) {
-        let Some(Modal::UninstallProgress { stage, pid, .. }) = &mut self.modal else {
+        let Some(Modal::UninstallProgress {
+            stage,
+            pid,
+            cancelling,
+            ..
+        }) = &mut self.modal
+        else {
             return;
         };
-        match progress {
-            UninstallProgress::CapturingBaseline => *stage = progress,
-            UninstallProgress::ProcessStarted { pid: process_id } => {
-                *pid = Some(process_id);
+        if let UninstallProgress::ProcessStarted { pid: process_id } = progress {
+            *pid = Some(process_id);
+            if !*cancelling {
                 *stage = UninstallProgress::State(JobState::WaitingExit);
             }
+            cx.notify();
+            return;
+        }
+        if *cancelling {
+            return;
+        }
+        match progress {
+            UninstallProgress::CapturingBaseline => *stage = progress,
+            UninstallProgress::ProcessStarted { .. } => {}
             UninstallProgress::State(state) => match state {
                 JobState::Succeeded | JobState::Failed | JobState::Cancelled => {}
                 _ => *stage = UninstallProgress::State(state),
             },
         }
+        cx.notify();
+    }
+
+    fn cancel_uninstall(&mut self, cx: &mut Context<Self>) {
+        let Some(Modal::UninstallProgress {
+            cancel, cancelling, ..
+        }) = &mut self.modal
+        else {
+            return;
+        };
+        if *cancelling {
+            return;
+        }
+        cancel.store(true, Ordering::SeqCst);
+        *cancelling = true;
         cx.notify();
     }
 
@@ -1776,9 +1815,19 @@ impl InventoryView {
                 app_name,
                 stage,
                 pid,
+                cancelling,
+                ..
             } => (
                 px(460.),
-                render_uninstall_progress(app_name, *stage, *pid, strings, &tokens),
+                self.render_uninstall_progress_modal(
+                    app_name,
+                    *stage,
+                    *pid,
+                    *cancelling,
+                    strings,
+                    &tokens,
+                    cx,
+                ),
             ),
             Modal::Notice {
                 tone,
@@ -2041,6 +2090,42 @@ impl InventoryView {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn render_uninstall_progress_modal(
+        &self,
+        app_name: &str,
+        stage: UninstallProgress,
+        pid: Option<u32>,
+        cancelling: bool,
+        strings: &'static Strings,
+        tokens: &theme::Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let title = Strings::fill(&strings.uninstall_running_title, &[("app", app_name)]);
+        let footer = Button::new("uninstall-progress-cancel")
+            .outline()
+            .small()
+            .label(if cancelling {
+                strings.uninstall_cancelling.clone()
+            } else {
+                strings.uninstall_cancel_wait.clone()
+            })
+            .disabled(cancelling)
+            .on_click(cx.listener(|this, _, _, cx| this.cancel_uninstall(cx)))
+            .into_any_element();
+        modal_frame(
+            title,
+            IconName::LoaderCircle,
+            tokens.accent,
+            tokens,
+            false,
+            strings.close.clone(),
+            render_uninstall_progress_body(stage, pid, cancelling, strings, tokens),
+            footer,
+            cx,
+        )
+    }
+
     fn render_notice_modal(
         &self,
         tone: NoticeTone,
@@ -2120,6 +2205,14 @@ impl InventoryView {
                 strings.uninstall_result_title_cancelled.clone(),
                 Strings::fill(
                     &strings.uninstall_result_body_cancelled,
+                    &[("app", app_name)],
+                ),
+            ),
+            ExitOutcome::WaitCancelled => (
+                NoticeTone::Warning,
+                strings.uninstall_result_title_wait_cancelled.clone(),
+                Strings::fill(
+                    &strings.uninstall_result_body_wait_cancelled,
                     &[("app", app_name)],
                 ),
             ),
@@ -3178,26 +3271,33 @@ fn render_busy_modal(title: &str, message: &str, tokens: &theme::Tokens) -> AnyE
         .into_any_element()
 }
 
-fn render_uninstall_progress(
-    app_name: &str,
+fn render_uninstall_progress_body(
     stage: UninstallProgress,
     pid: Option<u32>,
+    cancelling: bool,
     strings: &'static Strings,
     tokens: &theme::Tokens,
 ) -> AnyElement {
-    let title = Strings::fill(&strings.uninstall_running_title, &[("app", app_name)]);
-    let stage_label = match stage {
-        UninstallProgress::CapturingBaseline => strings.uninstall_stage_capturing_snapshot.clone(),
-        UninstallProgress::ProcessStarted { .. } => strings.uninstall_stage_waiting_exit.clone(),
-        UninstallProgress::State(state) => match state {
-            JobState::Queued | JobState::Preparing => strings.uninstall_stage_preparing.clone(),
-            JobState::Elevating => strings.uninstall_stage_elevating.clone(),
-            JobState::Running => strings.uninstall_stage_running.clone(),
-            JobState::WaitingExit
-            | JobState::Succeeded
-            | JobState::Failed
-            | JobState::Cancelled => strings.uninstall_stage_waiting_exit.clone(),
-        },
+    let stage_label = if cancelling {
+        strings.uninstall_cancelling.clone()
+    } else {
+        match stage {
+            UninstallProgress::CapturingBaseline => {
+                strings.uninstall_stage_capturing_snapshot.clone()
+            }
+            UninstallProgress::ProcessStarted { .. } => {
+                strings.uninstall_stage_waiting_exit.clone()
+            }
+            UninstallProgress::State(state) => match state {
+                JobState::Queued | JobState::Preparing => strings.uninstall_stage_preparing.clone(),
+                JobState::Elevating => strings.uninstall_stage_elevating.clone(),
+                JobState::Running => strings.uninstall_stage_running.clone(),
+                JobState::WaitingExit
+                | JobState::Succeeded
+                | JobState::Failed
+                | JobState::Cancelled => strings.uninstall_stage_waiting_exit.clone(),
+            },
+        }
     };
     let pid_line = pid.map(|pid| {
         Strings::fill(
@@ -3209,63 +3309,32 @@ fn render_uninstall_progress(
         .id("uninstall-progress")
         .test_support()
         .w_full()
-        .min_h_0()
+        .gap(metrics::SPACE_2)
         .child(
-            h_flex()
-                .flex_shrink_0()
-                .items_center()
-                .gap(metrics::SPACE_2)
-                .px(metrics::SPACE_5)
-                .py(metrics::SPACE_4)
-                .border_b_1()
-                .border_color(tokens.border)
-                .child(
-                    Icon::new(IconName::LoaderCircle)
-                        .with_size(metrics::ICON_MD)
-                        .text_color(tokens.accent),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(metrics::FONT_XL)
-                        .font_semibold()
-                        .truncate()
-                        .child(title),
-                ),
+            div()
+                .id("uninstall-progress-stage")
+                .test_support()
+                .text_size(metrics::FONT_MD)
+                .font_semibold()
+                .text_color(tokens.text)
+                .child(stage_label),
         )
         .child(
-            v_flex()
-                .w_full()
-                .px(metrics::SPACE_5)
-                .py(metrics::SPACE_5)
-                .gap(metrics::SPACE_2)
-                .child(
-                    div()
-                        .id("uninstall-progress-stage")
-                        .test_support()
-                        .text_size(metrics::FONT_MD)
-                        .font_semibold()
-                        .text_color(tokens.text)
-                        .child(stage_label),
-                )
-                .child(
-                    div()
-                        .text_size(metrics::FONT_SM)
-                        .text_color(tokens.text_muted)
-                        .child(strings.uninstall_running_body.clone()),
-                )
-                .when_some(pid_line, |this, line| {
-                    this.child(
-                        div()
-                            .id("uninstall-progress-pid")
-                            .test_support()
-                            .text_size(metrics::FONT_SM)
-                            .text_color(tokens.text_muted)
-                            .child(line),
-                    )
-                }),
+            div()
+                .text_size(metrics::FONT_SM)
+                .text_color(tokens.text_muted)
+                .child(strings.uninstall_running_body.clone()),
         )
+        .when_some(pid_line, |this, line| {
+            this.child(
+                div()
+                    .id("uninstall-progress-pid")
+                    .test_support()
+                    .text_size(metrics::FONT_SM)
+                    .text_color(tokens.text_muted)
+                    .child(line),
+            )
+        })
         .into_any_element()
 }
 
@@ -3779,6 +3848,7 @@ mod headless_tests {
     use std::collections::VecDeque;
     use std::path::PathBuf;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use gpui_kit::component::{ActiveTheme as _, table::TableDelegate as _};
     use gpui_kit::test::TestWindowExt as _;
@@ -3948,6 +4018,7 @@ mod headless_tests {
         fn execute_uninstall(
             &self,
             plan: &UninstallPlan,
+            _cancel: &AtomicBool,
             progress: &mut dyn FnMut(UninstallProgress),
         ) -> Result<UninstallResult, String> {
             let mut state = self.state.lock();
@@ -3963,7 +4034,9 @@ mod headless_tests {
                     ExitOutcome::Success | ExitOutcome::SuccessRebootRequired => {
                         unis_core::JobState::Succeeded
                     }
-                    ExitOutcome::UserCancelled => unis_core::JobState::Cancelled,
+                    ExitOutcome::UserCancelled | ExitOutcome::WaitCancelled => {
+                        unis_core::JobState::Cancelled
+                    }
                     ExitOutcome::Failed | ExitOutcome::TimedOut => unis_core::JobState::Failed,
                 })),
                 Err(_) => progress(UninstallProgress::State(unis_core::JobState::Failed)),
@@ -4814,6 +4887,8 @@ mod headless_tests {
                     app_name: "Contoso Editor".to_string(),
                     stage: UninstallProgress::State(unis_core::JobState::Elevating),
                     pid: None,
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    cancelling: false,
                 });
                 cx.notify();
             });
@@ -4865,6 +4940,70 @@ mod headless_tests {
                 assert_eq!(result.exit_code, Some(1602));
             }
             _ => panic!("expected uninstall result"),
+        });
+        assert!(!actions.calls().iter().any(|call| call.starts_with("scan:")));
+    }
+
+    #[gpui_kit::test]
+    fn uninstall_progress_cancel_button_stops_waiting_without_closing(cx: &mut TestAppContext) {
+        let actions = Arc::new(FakeActions::new());
+        let (view, cx) =
+            open_view_with_actions(cx, FakeSource::ok(fixture_apps()), actions, Locale::En);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_for_modal = cancel.clone();
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.modal = Some(Modal::UninstallProgress {
+                    app_name: "Contoso Editor".to_string(),
+                    stage: UninstallProgress::State(unis_core::JobState::WaitingExit),
+                    pid: Some(4242),
+                    cancel: cancel_for_modal,
+                    cancelling: false,
+                });
+                cx.notify();
+            });
+            window.render_frame(cx);
+        });
+        cx.update(|window, cx| {
+            assert!(window.try_find("uninstall-progress-cancel").is_some());
+            window.click("uninstall-progress-cancel", cx);
+            window.render_frame(cx);
+        });
+        assert!(cancel.load(Ordering::SeqCst));
+        view.read_with(cx, |view, _| match &view.modal {
+            Some(Modal::UninstallProgress { cancelling, .. }) => assert!(*cancelling),
+            _ => panic!("expected uninstall progress modal to stay open"),
+        });
+        cx.simulate_keystrokes("escape");
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, _| {
+            assert!(matches!(view.modal, Some(Modal::UninstallProgress { .. })));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn stopped_waiting_uninstall_shows_result_without_scanning(cx: &mut TestAppContext) {
+        let actions = Arc::new(FakeActions::new());
+        let mut result = uninstall_result(ExitOutcome::WaitCancelled, None);
+        result.process_left_running = true;
+        actions.set_execute_result(Ok(result));
+        let (view, cx) = open_view_with_actions(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            actions.clone(),
+            Locale::En,
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        begin_uninstall(cx);
+        run_uninstall(cx);
+        view.read_with(cx, |view, _| match &view.modal {
+            Some(Modal::UninstallResult { result, .. }) => {
+                assert_eq!(result.outcome, ExitOutcome::WaitCancelled);
+                assert!(result.process_left_running);
+            }
+            _ => panic!("expected stopped-waiting result"),
         });
         assert!(!actions.calls().iter().any(|call| call.starts_with("scan:")));
     }

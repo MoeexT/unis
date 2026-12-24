@@ -1,0 +1,37 @@
+{
+  "about": "卸载等待可取消：使用内存假后端让卸载停在等待退出阶段，点击取消等待后按钮禁用并显示结果，不触发残留扫描。不执行真实卸载。",
+  "window": [900, 560],
+  "fixture": "uninstall-cancel",
+  "steps": [
+    {
+      "wait": 300,
+      "inspect": "inventory",
+      "label": "ready",
+      "expect": { "selectedId": "contoso", "locale": "zh-CN" }
+    },
+    {
+      "control": { "click": "uninstall-app" },
+      "wait": 100
+    },
+    {
+      "control": { "click": "uninstall-confirm" },
+      "wait": 300,
+      "capture": "uninstall-progress-zh-light"
+    },
+    {
+      "control": { "click": "uninstall-progress-cancel" },
+      "wait": 100,
+      "capture": "uninstall-cancelling-zh-light"
+    },
+    {
+      "wait": 300,
+      "inspect": "uninstall",
+      "label": "wait-cancelled",
+      "expect": {
+        "outcome": "wait_cancelled",
+        "leftoverScanStarted": false
+      },
+      "capture": "uninstall-wait-cancelled-zh-light"
+    }
+  ]
+}

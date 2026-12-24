@@ -55,7 +55,11 @@ pub fn run_elevated_request_with(
     let mut observer = NoopProcessObserver;
     let response = match runner.run(&spec, None, &mut observer) {
         Ok(ProcessRunOutcome::Exited { exit_code }) => ElevationResponse::exited(exit_code),
-        Ok(ProcessRunOutcome::TimedOut | ProcessRunOutcome::TerminatedAfterTimeout) => {
+        Ok(
+            ProcessRunOutcome::TimedOut
+            | ProcessRunOutcome::TerminatedAfterTimeout
+            | ProcessRunOutcome::StoppedWaiting,
+        ) => {
             return Err(AppError::UnexpectedElevatedOutcome);
         }
         Err(PlatformError::ProcessLaunch { code }) => ElevationResponse::launch_failed(Some(code)),

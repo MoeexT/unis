@@ -32,10 +32,16 @@ pub enum ProcessRunOutcome {
     Exited { exit_code: u32 },
     TimedOut,
     TerminatedAfterTimeout,
+    StoppedWaiting,
 }
 
 pub trait ProcessObserver {
     fn on_started(&mut self, _pid: u32) {}
+
+    /// Polled while waiting; returning true stops waiting without terminating the process.
+    fn should_stop_waiting(&mut self) -> bool {
+        false
+    }
 
     fn on_timeout(&mut self, _pid: u32, _timeout: Duration) -> TimeoutDecision {
         TimeoutDecision::StopWaiting
@@ -93,7 +99,7 @@ pub(crate) mod windows_process {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use windows::Win32::Foundation::{
         CloseHandle, GetLastError, HANDLE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
@@ -127,6 +133,7 @@ pub(crate) mod windows_process {
         Exited(u32),
         TimedOut,
         TerminatedAfterTimeout,
+        StoppedWaiting,
     }
 
     pub(crate) fn run(
@@ -209,6 +216,7 @@ pub(crate) mod windows_process {
             WaitOutcome::Exited(code) => Ok(ProcessRunOutcome::Exited { exit_code: code }),
             WaitOutcome::TimedOut => Ok(ProcessRunOutcome::TimedOut),
             WaitOutcome::TerminatedAfterTimeout => Ok(ProcessRunOutcome::TerminatedAfterTimeout),
+            WaitOutcome::StoppedWaiting => Ok(ProcessRunOutcome::StoppedWaiting),
         }
     }
 
@@ -219,8 +227,20 @@ pub(crate) mod windows_process {
         pid: u32,
         observer: &mut dyn ProcessObserver,
     ) -> Result<WaitOutcome, PlatformError> {
+        const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(100);
+        let mut deadline = timeout.map(|duration| Instant::now() + duration);
         loop {
-            let wait_millis = timeout.map_or(INFINITE, duration_to_millis);
+            if observer.should_stop_waiting() {
+                return Ok(WaitOutcome::StoppedWaiting);
+            }
+            let slice = match deadline {
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    remaining.min(CANCEL_POLL_INTERVAL)
+                }
+                None => CANCEL_POLL_INTERVAL,
+            };
+            let wait_millis = duration_to_millis(slice).max(1);
             // SAFETY: the process handle is valid for the duration of this call.
             let wait = unsafe { WaitForSingleObject(process, wait_millis) };
             if wait == WAIT_OBJECT_0 {
@@ -232,9 +252,17 @@ pub(crate) mod windows_process {
                 return Err(PlatformError::ProcessWait { code });
             }
 
+            let Some(deadline_at) = deadline else {
+                continue;
+            };
+            if Instant::now() < deadline_at {
+                continue;
+            }
             let after = timeout.expect("only finite waits can time out");
             match observer.on_timeout(pid, after) {
-                TimeoutDecision::ContinueWaiting => {}
+                TimeoutDecision::ContinueWaiting => {
+                    deadline = Some(Instant::now() + after);
+                }
                 TimeoutDecision::Terminate => {
                     terminate(process, job)?;
                     // SAFETY: termination was requested on this valid handle.
@@ -438,6 +466,44 @@ mod tests {
         );
         assert_eq!(quote_argument(r#"a"b"#), r#""a\"b""#);
         assert_eq!(quote_argument(""), r#""""#);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wait_loop_stops_within_poll_interval_when_cancelled() {
+        use std::time::Instant;
+
+        use windows::Win32::System::Threading::GetCurrentProcess;
+
+        use super::windows_process::{WaitOutcome, wait_for_process};
+
+        struct CancelAfterFirstPoll {
+            polls: usize,
+        }
+
+        impl ProcessObserver for CancelAfterFirstPoll {
+            fn should_stop_waiting(&mut self) -> bool {
+                self.polls += 1;
+                self.polls > 1
+            }
+        }
+
+        // SAFETY: GetCurrentProcess returns a valid pseudo-handle for this process.
+        let current = unsafe { GetCurrentProcess() };
+        let mut observer = CancelAfterFirstPoll { polls: 0 };
+        let started = Instant::now();
+        let outcome = wait_for_process(
+            current,
+            None,
+            Some(Duration::from_secs(30)),
+            0,
+            &mut observer,
+        )
+        .expect("wait");
+
+        assert!(matches!(outcome, WaitOutcome::StoppedWaiting));
+        assert_eq!(observer.polls, 2);
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

@@ -17,7 +17,7 @@
 - [x] MSI 产品枚举与去重
 - [x] 列表、搜索、排序、图标与详情
 - [x] 卸载计划：解析 UninstallString / QuietUninstallString / MSI ProductCode
-- [x] 卸载执行：交互、静默、提权、退出码、超时、进度
+- [x] 卸载执行：交互、静默、提权、退出码、超时、进度与取消等待
 - [x] CLI：`list`（`--json`、`--all`）
 - [x] CLI：`uninstall`
 
