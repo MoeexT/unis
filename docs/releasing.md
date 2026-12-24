@@ -58,7 +58,8 @@
 - 默认当前用户安装到 `%LOCALAPPDATA%\Programs\unis`，不请求管理员；安装对话框提供"为所有用户安装"选项（`PrivilegesRequired=lowest` + `PrivilegesRequiredOverridesAllowed=dialog`）。
 - 安装器只写：程序文件、开始菜单快捷方式（可选）、`HKCU\...\Uninstall\unis` 卸载项；所有用户的安装写 `HKLM` 卸载项。
 - 静默安装：`unis-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`；更新时加 `/NOREDIRECTIONGUARD`（Arke 的 RedirectionGuard 处理）；需要时加 `/LAUNCH`。
-- 卸载：Inno 卸载器删除程序文件、快捷方式和卸载项；静默参数 `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART`。应用自己写入的数据由自卸载命令清理，再交给 Inno 卸载器。
+- 卸载：Inno 卸载器在删除程序文件前通过 `[UninstallRun]` 运行 `unis.exe --uninstall --quiet`，清理该用户的自有设置、缓存、日志与 IPC 并保留隔离区备份，随后删除程序文件、快捷方式和卸载项；静默参数 `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART`。`--quiet` 不提示也不启动 Inno；用户直接运行 `unis --uninstall` 时，安装版确认后启动同目录 `unins000.exe`，便携版只清理自有数据并提示手动删除 exe。
+- 升级覆盖安装不会运行旧卸载器；设置与备份位于安装目录之外，升级后保留，卸载项由安装器更新。
 - 安装器与卸载器均支持 SHA-256；启用更新签名后同时提供 minisign 校验文件。
 - 不选 NSIS：Tauri 模板可用，但界面与深色模式需要更多手工脚本；Inno 的内置能力更省维护成本。
 

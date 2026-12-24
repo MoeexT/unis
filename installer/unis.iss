@@ -68,6 +68,11 @@ Source: "{#LicenseFile}"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: igno
 Name: "{group}\unis"; Filename: "{app}\unis.exe"; Tasks: startmenu
 Name: "{group}\Uninstall unis"; Filename: "{uninstallexe}"; Tasks: startmenu
 
+; Clean unis-owned per-user data before Inno removes the program files and
+; uninstall entry. Quarantine backups are preserved by the command.
+[UninstallRun]
+Filename: "{app}\unis.exe"; Parameters: "--uninstall --quiet"; Flags: runhidden; RunOnceId: "CleanUserData"
+
 [Run]
 Filename: "{app}\unis.exe"; Description: "{cm:LaunchProgram,unis}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 Filename: "{app}\unis.exe"; Flags: nowait runasoriginaluser; Check: ShouldLaunchSilent

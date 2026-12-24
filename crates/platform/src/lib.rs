@@ -11,6 +11,7 @@ pub mod msi;
 pub mod occupancy;
 pub mod process;
 pub mod registry;
+pub mod self_uninstall;
 pub mod settings;
 pub mod snapshot;
 
@@ -37,6 +38,11 @@ pub use process::{
     TimeoutDecision, WindowsProcessRunner,
 };
 pub use registry::{UninstallEntry, UninstallRegistry, WindowsRegistry};
+pub use self_uninstall::{
+    SelfUninstallReport, SelfUninstallTargets, clean_self_data, default_self_uninstall_targets,
+    find_inno_uninstaller, installed_inno_uninstaller, launch_inno_uninstaller,
+    self_uninstall_targets_with,
+};
 pub use settings::{FileSettingsStore, SettingsStore, default_settings_path, settings_path_with};
 pub use snapshot::{SnapshotLimits, SnapshotSource, WindowsSnapshotSource};
 
@@ -120,6 +126,10 @@ pub enum PlatformError {
     SettingsUnavailable,
     #[error("reading or writing settings failed")]
     SettingsIo,
+    #[error("the unis application data locations are unavailable or invalid")]
+    SelfUninstallUnavailable,
+    #[error("removing unis application data failed")]
+    SelfUninstallIo,
 }
 
 #[cfg(windows)]

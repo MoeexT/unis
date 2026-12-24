@@ -1,6 +1,7 @@
 //! Command-line interface for unis.
 
 use std::io::{BufRead, IsTerminal, Write};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::bail;
@@ -18,8 +19,8 @@ use unis_core::{
     RegistryKeyRef, RegistryView, SnapshotDiff, UninstallMode, UninstallPlan, UninstallResult,
 };
 use unis_platform::{
-    ElevationBroker, PlatformError, ProcessRunner, RestorePlan, RestoreReport, TimeoutDecision,
-    WindowsElevationBroker, WindowsProcessRunner,
+    ElevationBroker, PlatformError, ProcessRunner, RestorePlan, RestoreReport, SelfUninstallReport,
+    TimeoutDecision, WindowsElevationBroker, WindowsProcessRunner,
 };
 
 const DEFAULT_TIMEOUT_SECONDS: u64 = 30 * 60;
@@ -29,10 +30,30 @@ pub const EXIT_USER_CANCELLED: u32 = 1602;
 pub const EXIT_RESTORE_CONFLICT: u32 = 183;
 
 #[derive(Debug, Parser)]
-#[command(name = "unis", version, about = "Windows uninstall utility")]
+#[command(
+    name = "unis",
+    version,
+    about = "Windows uninstall utility",
+    args_conflicts_with_subcommands = true
+)]
 pub struct Cli {
+    /// Uninstall unis itself.
+    #[arg(long = "uninstall")]
+    pub self_uninstall: bool,
+    /// Clean unis-owned data without prompting or launching the uninstaller (installer hook).
+    #[arg(long, requires = "self_uninstall")]
+    pub quiet: bool,
+    /// Skip the confirmation prompt for --uninstall.
+    #[arg(long, requires = "self_uninstall")]
+    pub yes: bool,
+    /// Show what --uninstall would do without changing anything.
+    #[arg(long, requires = "self_uninstall")]
+    pub dry_run: bool,
+    /// Print machine-readable JSON for --uninstall.
+    #[arg(long, requires = "self_uninstall")]
+    pub json: bool,
     #[command(subcommand)]
-    pub command: Command,
+    pub command: Option<Command>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -126,6 +147,18 @@ trait CliBackend {
 
     fn restore(&self, backup_id: &str, overwrite_existing: bool)
     -> Result<RestoreReport, AppError>;
+
+    fn clean_self_data(&self) -> Result<SelfUninstallReport, AppError> {
+        Err(AppError::Platform(PlatformError::Unsupported))
+    }
+
+    fn installed_inno_uninstaller(&self) -> Option<PathBuf> {
+        None
+    }
+
+    fn launch_inno_uninstaller(&self, _program: &Path) -> Result<(), AppError> {
+        Err(AppError::Platform(PlatformError::Unsupported))
+    }
 }
 
 struct RealBackend {
@@ -191,6 +224,18 @@ impl CliBackend for RealBackend {
     ) -> Result<RestoreReport, AppError> {
         restore_backup(backup_id, overwrite_existing)
     }
+
+    fn clean_self_data(&self) -> Result<SelfUninstallReport, AppError> {
+        unis_app::clean_self_uninstall_data()
+    }
+
+    fn installed_inno_uninstaller(&self) -> Option<PathBuf> {
+        unis_app::installed_inno_uninstaller()
+    }
+
+    fn launch_inno_uninstaller(&self, program: &Path) -> Result<(), AppError> {
+        unis_app::launch_inno_uninstaller(program)
+    }
 }
 
 struct CliIo<'a> {
@@ -218,7 +263,27 @@ pub fn run(args: impl IntoIterator<Item = String>) -> anyhow::Result<u32> {
 }
 
 fn run_cli(cli: Cli, backend: &dyn CliBackend, io: &mut CliIo<'_>) -> anyhow::Result<u32> {
-    match cli.command {
+    let Cli {
+        self_uninstall,
+        quiet,
+        yes,
+        dry_run,
+        json,
+        command,
+    } = cli;
+    if self_uninstall {
+        if command.is_some() {
+            bail!("--uninstall cannot be combined with a subcommand");
+        }
+        return run_self_uninstall(backend, io, quiet, yes, dry_run, json);
+    }
+    if quiet || yes || dry_run || json {
+        bail!("--quiet, --yes, --dry-run, and --json require --uninstall");
+    }
+    let Some(command) = command else {
+        bail!("a subcommand is required; run `unis --help` for usage");
+    };
+    match command {
         Command::List { json, all } => {
             let apps: Vec<_> = backend
                 .list_installed()?
@@ -430,6 +495,160 @@ fn run_cli(cli: Cli, backend: &dyn CliBackend, io: &mut CliIo<'_>) -> anyhow::Re
     }
 }
 
+fn run_self_uninstall(
+    backend: &dyn CliBackend,
+    io: &mut CliIo<'_>,
+    quiet: bool,
+    yes: bool,
+    dry_run: bool,
+    json: bool,
+) -> anyhow::Result<u32> {
+    let uninstaller = backend.installed_inno_uninstaller();
+    let installed = uninstaller.is_some();
+    let uninstaller_label = uninstaller.as_ref().map(|path| path.display().to_string());
+
+    if dry_run {
+        if json {
+            write_self_uninstall_output(
+                io.output,
+                &SelfUninstallOutput {
+                    dry_run: true,
+                    installed,
+                    quiet,
+                    cancelled: false,
+                    uninstaller_started: false,
+                    uninstaller: uninstaller_label,
+                    cleanup: None,
+                },
+            )?;
+        } else if let Some(path) = &uninstaller {
+            writeln!(
+                io.output,
+                "Self-uninstall would start the Inno uninstaller: {}",
+                path.display()
+            )?;
+            writeln!(
+                io.output,
+                "unis will remove program files and its uninstall entry, and clean its settings, cache, logs, and IPC files. Quarantine backups are preserved."
+            )?;
+            writeln!(io.output, "Dry run: nothing was changed.")?;
+        } else {
+            writeln!(
+                io.output,
+                "Self-uninstall would remove unis settings, cache, logs, and IPC files. Quarantine backups are preserved; delete the portable unis.exe manually."
+            )?;
+            writeln!(io.output, "Dry run: nothing was changed.")?;
+        }
+        return Ok(0);
+    }
+
+    if quiet {
+        let report = backend.clean_self_data()?;
+        if json {
+            write_self_uninstall_output(
+                io.output,
+                &SelfUninstallOutput {
+                    dry_run: false,
+                    installed,
+                    quiet: true,
+                    cancelled: false,
+                    uninstaller_started: false,
+                    uninstaller: uninstaller_label,
+                    cleanup: Some(SelfUninstallCleanupOutput::from(report)),
+                },
+            )?;
+        }
+        return Ok(0);
+    }
+
+    if !json {
+        if let Some(path) = &uninstaller {
+            writeln!(
+                io.error,
+                "Self-uninstall will start the Inno uninstaller: {}",
+                path.display()
+            )?;
+            writeln!(
+                io.error,
+                "unis will remove program files and its uninstall entry, and clean its settings, cache, logs, and IPC files. Quarantine backups are preserved."
+            )?;
+        } else {
+            writeln!(
+                io.error,
+                "This portable copy has no Inno uninstaller beside it. unis will remove its settings, cache, logs, and IPC files; quarantine backups are preserved. Delete unis.exe manually afterwards."
+            )?;
+        }
+    }
+
+    let prompt = if installed {
+        "Start the unis uninstaller? [y/N] "
+    } else {
+        "Remove unis application data? [y/N] "
+    };
+    if !yes && !confirm(io, prompt)? {
+        if json {
+            write_self_uninstall_output(
+                io.output,
+                &SelfUninstallOutput {
+                    dry_run: false,
+                    installed,
+                    quiet: false,
+                    cancelled: true,
+                    uninstaller_started: false,
+                    uninstaller: uninstaller_label,
+                    cleanup: None,
+                },
+            )?;
+        } else {
+            writeln!(io.output, "Self-uninstall cancelled.")?;
+        }
+        return Ok(EXIT_USER_CANCELLED);
+    }
+
+    if let Some(path) = &uninstaller {
+        backend.launch_inno_uninstaller(path)?;
+        if json {
+            write_self_uninstall_output(
+                io.output,
+                &SelfUninstallOutput {
+                    dry_run: false,
+                    installed: true,
+                    quiet: false,
+                    cancelled: false,
+                    uninstaller_started: true,
+                    uninstaller: uninstaller_label,
+                    cleanup: None,
+                },
+            )?;
+        } else {
+            writeln!(
+                io.output,
+                "Started the unis uninstaller. Quarantine backups are preserved."
+            )?;
+        }
+        return Ok(0);
+    }
+
+    let report = backend.clean_self_data()?;
+    if json {
+        write_self_uninstall_output(
+            io.output,
+            &SelfUninstallOutput {
+                dry_run: false,
+                installed: false,
+                quiet: false,
+                cancelled: false,
+                uninstaller_started: false,
+                uninstaller: None,
+                cleanup: Some(SelfUninstallCleanupOutput::from(report)),
+            },
+        )?;
+    } else {
+        write_self_uninstall_cleanup(io.output, report)?;
+    }
+    Ok(0)
+}
+
 fn confirm(io: &mut CliIo<'_>, prompt: &str) -> anyhow::Result<bool> {
     if !io.terminal_input {
         bail!("confirmation required; pass --yes to skip it");
@@ -507,6 +726,82 @@ struct UninstallLeftoversOutput<'a> {
     selection: LeftoverSelectionSummary,
     #[serde(skip_serializing_if = "Option::is_none")]
     diff: Option<&'a SnapshotDiff>,
+}
+
+#[derive(Serialize)]
+struct SelfUninstallOutput {
+    dry_run: bool,
+    installed: bool,
+    quiet: bool,
+    cancelled: bool,
+    uninstaller_started: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    uninstaller: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cleanup: Option<SelfUninstallCleanupOutput>,
+}
+
+#[derive(Serialize)]
+struct SelfUninstallCleanupOutput {
+    removed_settings: bool,
+    removed_cache: bool,
+    removed_logs: bool,
+    removed_ipc: bool,
+    preserved_backups: bool,
+}
+
+impl From<SelfUninstallReport> for SelfUninstallCleanupOutput {
+    fn from(report: SelfUninstallReport) -> Self {
+        Self {
+            removed_settings: report.removed_settings,
+            removed_cache: report.removed_cache,
+            removed_logs: report.removed_logs,
+            removed_ipc: report.removed_ipc,
+            preserved_backups: report.preserved_backups,
+        }
+    }
+}
+
+fn write_self_uninstall_output(
+    output: &mut dyn Write,
+    value: &SelfUninstallOutput,
+) -> anyhow::Result<()> {
+    serde_json::to_writer_pretty(&mut *output, value)?;
+    writeln!(output)?;
+    Ok(())
+}
+
+fn write_self_uninstall_cleanup(
+    output: &mut dyn Write,
+    report: SelfUninstallReport,
+) -> anyhow::Result<()> {
+    let mut removed = Vec::new();
+    if report.removed_settings {
+        removed.push("settings");
+    }
+    if report.removed_cache {
+        removed.push("cache");
+    }
+    if report.removed_logs {
+        removed.push("logs");
+    }
+    if report.removed_ipc {
+        removed.push("IPC files");
+    }
+    if removed.is_empty() {
+        writeln!(output, "No unis application data was found to remove.")?;
+    } else {
+        writeln!(
+            output,
+            "Removed unis application data: {}.",
+            removed.join(", ")
+        )?;
+    }
+    if report.preserved_backups {
+        writeln!(output, "Quarantine backups were preserved.")?;
+    }
+    writeln!(output, "Delete the portable unis.exe manually to finish.")?;
+    Ok(())
 }
 
 fn write_result(
@@ -917,6 +1212,10 @@ mod tests {
         Cli::try_parse_from(args).expect("valid command line")
     }
 
+    fn parse_command(args: &[&str]) -> Command {
+        parse(args).command.expect("subcommand")
+    }
+
     fn app(scope: InstallScope) -> InstalledApp {
         InstalledApp {
             id: match scope {
@@ -1077,14 +1376,14 @@ mod tests {
     #[test]
     fn parses_list_flags() {
         assert!(matches!(
-            parse(&["list", "--json"]).command,
+            parse_command(&["list", "--json"]),
             Command::List {
                 json: true,
                 all: false
             }
         ));
         assert!(matches!(
-            parse(&["list", "--all"]).command,
+            parse_command(&["list", "--all"]),
             Command::List {
                 json: false,
                 all: true
@@ -1094,7 +1393,7 @@ mod tests {
 
     #[test]
     fn parses_uninstall_contract_flags() {
-        match parse(&[
+        match parse_command(&[
             "uninstall",
             "Contoso App",
             "--silent",
@@ -1103,9 +1402,7 @@ mod tests {
             "--json",
             "--timeout",
             "12",
-        ])
-        .command
-        {
+        ]) {
             Command::Uninstall {
                 target,
                 silent,
@@ -1565,16 +1862,14 @@ mod tests {
 
     #[test]
     fn parses_scan_and_restore_contract_flags() {
-        match parse(&[
+        match parse_command(&[
             "scan",
             "Contoso App",
             "--include-review",
             "--yes",
             "--dry-run",
             "--json",
-        ])
-        .command
-        {
+        ]) {
             Command::Scan {
                 target,
                 include_review,
@@ -1590,15 +1885,13 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
-        match parse(&[
+        match parse_command(&[
             "restore",
             "1700000000-contoso",
             "--overwrite",
             "--dry-run",
             "--json",
-        ])
-        .command
-        {
+        ]) {
             Command::Restore {
                 backup_id,
                 overwrite,
@@ -2142,5 +2435,278 @@ mod tests {
         assert_eq!(value["result"]["outcome"], "success");
         assert!(value.get("leftovers").is_none());
         assert!(error.contains("Warning: could not scan leftovers"));
+    }
+
+    struct FakeSelfUninstallBackend {
+        uninstaller: Option<PathBuf>,
+        cleanup: Result<SelfUninstallReport, PlatformError>,
+        cleaned: RefCell<usize>,
+        launched: RefCell<Vec<PathBuf>>,
+        runner: FakeRunner,
+        elevation: FakeElevation,
+    }
+
+    impl FakeSelfUninstallBackend {
+        fn portable() -> Self {
+            Self {
+                uninstaller: None,
+                cleanup: Ok(SelfUninstallReport {
+                    removed_settings: true,
+                    removed_cache: true,
+                    removed_logs: true,
+                    removed_ipc: true,
+                    preserved_backups: true,
+                }),
+                cleaned: RefCell::new(0),
+                launched: RefCell::new(Vec::new()),
+                runner: FakeRunner::exited(0),
+                elevation: FakeElevation {
+                    result: Ok(ElevatedRunOutcome::Exited { exit_code: 0 }),
+                    calls: RefCell::new(Vec::new()),
+                },
+            }
+        }
+
+        fn installed(uninstaller: &str) -> Self {
+            Self {
+                uninstaller: Some(PathBuf::from(uninstaller)),
+                ..Self::portable()
+            }
+        }
+
+        fn failing() -> Self {
+            Self {
+                cleanup: Err(PlatformError::SelfUninstallIo),
+                ..Self::portable()
+            }
+        }
+    }
+
+    impl CliBackend for FakeSelfUninstallBackend {
+        fn list_installed(&self) -> Result<Vec<InstalledApp>, AppError> {
+            Err(AppError::Platform(PlatformError::Unsupported))
+        }
+
+        fn runner(&self) -> &dyn ProcessRunner {
+            &self.runner
+        }
+
+        fn elevation(&self) -> &dyn ElevationBroker {
+            &self.elevation
+        }
+
+        fn scan(&self, _target: &str) -> Result<LeftoverPreviewSession, AppError> {
+            Err(AppError::Platform(PlatformError::Unsupported))
+        }
+
+        fn clean(&self, _session: &LeftoverPreviewSession) -> Result<BackupManifest, AppError> {
+            Err(AppError::Platform(PlatformError::Unsupported))
+        }
+
+        fn prepare_restore(&self, _backup_id: &str) -> Result<RestorePlan, AppError> {
+            Err(AppError::Platform(PlatformError::Unsupported))
+        }
+
+        fn restore(
+            &self,
+            _backup_id: &str,
+            _overwrite_existing: bool,
+        ) -> Result<RestoreReport, AppError> {
+            Err(AppError::Platform(PlatformError::Unsupported))
+        }
+
+        fn clean_self_data(&self) -> Result<SelfUninstallReport, AppError> {
+            *self.cleaned.borrow_mut() += 1;
+            self.cleanup.clone().map_err(AppError::Platform)
+        }
+
+        fn installed_inno_uninstaller(&self) -> Option<PathBuf> {
+            self.uninstaller.clone()
+        }
+
+        fn launch_inno_uninstaller(&self, program: &Path) -> Result<(), AppError> {
+            self.launched.borrow_mut().push(program.to_path_buf());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn parses_self_uninstall_flags() {
+        let cli = parse(&["--uninstall", "--quiet", "--yes", "--dry-run", "--json"]);
+        assert!(cli.self_uninstall);
+        assert!(cli.quiet);
+        assert!(cli.yes);
+        assert!(cli.dry_run);
+        assert!(cli.json);
+        assert!(cli.command.is_none());
+
+        let cli = parse(&["uninstall", "Contoso App", "--yes"]);
+        assert!(!cli.self_uninstall);
+        assert!(!cli.quiet);
+        assert!(matches!(cli.command, Some(Command::Uninstall { .. })));
+
+        assert!(Cli::try_parse_from(["unis", "--quiet"]).is_err());
+        assert!(Cli::try_parse_from(["unis", "--yes"]).is_err());
+        assert!(Cli::try_parse_from(["unis", "--uninstall", "list"]).is_err());
+        assert!(Cli::try_parse_from(["unis", "--yes", "list"]).is_err());
+    }
+
+    #[test]
+    fn self_uninstall_dry_run_reports_modes_without_changes() {
+        let backend = FakeSelfUninstallBackend::portable();
+        let (result, output, _) = execute(&["--uninstall", "--dry-run"], &backend, "", false);
+        assert_eq!(result.expect("exit code"), 0);
+        assert!(output.contains("delete the portable unis.exe manually"));
+        assert!(output.contains("Dry run: nothing was changed."));
+        assert_eq!(*backend.cleaned.borrow(), 0);
+        assert!(backend.launched.borrow().is_empty());
+
+        let backend = FakeSelfUninstallBackend::portable();
+        let (result, output, _) =
+            execute(&["--uninstall", "--dry-run", "--json"], &backend, "", false);
+        assert_eq!(result.expect("exit code"), 0);
+        let value: serde_json::Value = serde_json::from_str(&output).expect("json");
+        assert_eq!(value["dry_run"], true);
+        assert_eq!(value["installed"], false);
+        assert_eq!(value["quiet"], false);
+        assert_eq!(value["cancelled"], false);
+        assert_eq!(value["uninstaller_started"], false);
+        assert!(value.get("uninstaller").is_none());
+        assert!(value.get("cleanup").is_none());
+        assert_eq!(*backend.cleaned.borrow(), 0);
+
+        let uninstaller = r"C:\Program Files\unis\unins000.exe";
+        let backend = FakeSelfUninstallBackend::installed(uninstaller);
+        let (result, output, _) = execute(&["--uninstall", "--dry-run"], &backend, "", false);
+        assert_eq!(result.expect("exit code"), 0);
+        assert!(output.contains("Self-uninstall would start the Inno uninstaller"));
+        assert!(output.contains(uninstaller));
+        assert!(output.contains("Quarantine backups are preserved."));
+        assert_eq!(*backend.cleaned.borrow(), 0);
+        assert!(backend.launched.borrow().is_empty());
+    }
+
+    #[test]
+    fn self_uninstall_installed_starts_inno_only_after_confirmation() {
+        let uninstaller = r"C:\Program Files\unis\unins000.exe";
+        let backend = FakeSelfUninstallBackend::installed(uninstaller);
+        let (result, _, _) = execute(&["--uninstall"], &backend, "", false);
+        assert!(result.is_err());
+        assert_eq!(*backend.cleaned.borrow(), 0);
+        assert!(backend.launched.borrow().is_empty());
+
+        let (result, output, error) = execute(&["--uninstall", "--json"], &backend, "n\n", true);
+        assert_eq!(result.expect("exit code"), EXIT_USER_CANCELLED);
+        let value: serde_json::Value = serde_json::from_str(&output).expect("json");
+        assert_eq!(value["cancelled"], true);
+        assert_eq!(value["uninstaller_started"], false);
+        assert_eq!(value["installed"], true);
+        assert!(error.contains("Start the unis uninstaller?"));
+        assert!(backend.launched.borrow().is_empty());
+
+        let (result, output, error) = execute(&["--uninstall"], &backend, "yes\n", true);
+        assert_eq!(result.expect("exit code"), 0);
+        assert_eq!(*backend.launched.borrow(), vec![PathBuf::from(uninstaller)]);
+        assert_eq!(*backend.cleaned.borrow(), 0);
+        assert!(output.contains("Started the unis uninstaller."));
+        assert!(error.contains("Self-uninstall will start the Inno uninstaller"));
+
+        let backend = FakeSelfUninstallBackend::installed(uninstaller);
+        let (result, output, _) = execute(&["--uninstall", "--yes", "--json"], &backend, "", false);
+        assert_eq!(result.expect("exit code"), 0);
+        assert_eq!(*backend.launched.borrow(), vec![PathBuf::from(uninstaller)]);
+        let value: serde_json::Value = serde_json::from_str(&output).expect("json");
+        assert_eq!(value["installed"], true);
+        assert_eq!(value["uninstaller_started"], true);
+        assert_eq!(value["uninstaller"], uninstaller);
+        assert_eq!(value["cancelled"], false);
+        assert!(value.get("cleanup").is_none());
+    }
+
+    #[test]
+    fn self_uninstall_portable_cleans_own_data_and_reports_backups() {
+        let backend = FakeSelfUninstallBackend::portable();
+        let (result, output, error) = execute(&["--uninstall", "--yes"], &backend, "", false);
+        assert_eq!(result.expect("exit code"), 0);
+        assert_eq!(*backend.cleaned.borrow(), 1);
+        assert!(backend.launched.borrow().is_empty());
+        assert!(error.contains("Delete unis.exe manually"));
+        assert!(
+            output.contains("Removed unis application data: settings, cache, logs, IPC files.")
+        );
+        assert!(output.contains("Quarantine backups were preserved."));
+        assert!(output.contains("Delete the portable unis.exe manually to finish."));
+
+        let backend = FakeSelfUninstallBackend::portable();
+        let (result, _, _) = execute(&["--uninstall"], &backend, "y\n", true);
+        assert_eq!(result.expect("exit code"), 0);
+        assert_eq!(*backend.cleaned.borrow(), 1);
+
+        let backend = FakeSelfUninstallBackend::portable();
+        let (result, output, error) =
+            execute(&["--uninstall", "--yes", "--json"], &backend, "", false);
+        assert_eq!(result.expect("exit code"), 0);
+        assert_eq!(*backend.cleaned.borrow(), 1);
+        assert!(error.is_empty());
+        let value: serde_json::Value = serde_json::from_str(&output).expect("json");
+        assert_eq!(value["installed"], false);
+        assert_eq!(value["quiet"], false);
+        assert_eq!(value["cancelled"], false);
+        assert_eq!(value["uninstaller_started"], false);
+        assert_eq!(value["cleanup"]["removed_settings"], true);
+        assert_eq!(value["cleanup"]["removed_cache"], true);
+        assert_eq!(value["cleanup"]["removed_logs"], true);
+        assert_eq!(value["cleanup"]["removed_ipc"], true);
+        assert_eq!(value["cleanup"]["preserved_backups"], true);
+    }
+
+    #[test]
+    fn self_uninstall_quiet_cleans_without_prompt_or_launch() {
+        let uninstaller = r"C:\Program Files\unis\unins000.exe";
+        let backend = FakeSelfUninstallBackend::installed(uninstaller);
+        let (result, output, error) = execute(&["--uninstall", "--quiet"], &backend, "", false);
+        assert_eq!(result.expect("exit code"), 0);
+        assert_eq!(*backend.cleaned.borrow(), 1);
+        assert!(backend.launched.borrow().is_empty());
+        assert!(output.is_empty());
+        assert!(error.is_empty());
+
+        let backend = FakeSelfUninstallBackend::installed(uninstaller);
+        let (result, output, _) =
+            execute(&["--uninstall", "--quiet", "--json"], &backend, "", false);
+        assert_eq!(result.expect("exit code"), 0);
+        let value: serde_json::Value = serde_json::from_str(&output).expect("json");
+        assert_eq!(value["quiet"], true);
+        assert_eq!(value["installed"], true);
+        assert_eq!(value["uninstaller_started"], false);
+        assert_eq!(value["cleanup"]["preserved_backups"], true);
+        assert!(backend.launched.borrow().is_empty());
+
+        let backend = FakeSelfUninstallBackend::portable();
+        let (result, output, _) = execute(
+            &["--uninstall", "--quiet", "--dry-run"],
+            &backend,
+            "",
+            false,
+        );
+        assert_eq!(result.expect("exit code"), 0);
+        assert!(output.contains("Dry run: nothing was changed."));
+        assert_eq!(*backend.cleaned.borrow(), 0);
+    }
+
+    #[test]
+    fn self_uninstall_reports_cleanup_failure_and_requires_a_mode() {
+        let backend = FakeSelfUninstallBackend::failing();
+        let (result, _, _) = execute(&["--uninstall", "--quiet"], &backend, "", false);
+        let error = result.expect_err("cleanup failure");
+        assert!(
+            error
+                .to_string()
+                .contains("removing unis application data failed")
+        );
+
+        let backend = FakeSelfUninstallBackend::portable();
+        let (result, _, _) = execute(&[], &backend, "", false);
+        assert!(result.is_err());
     }
 }
