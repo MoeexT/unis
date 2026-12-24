@@ -7562,6 +7562,7 @@ dependencies = [
 name = "unis-ui"
 version = "0.1.0"
 dependencies = [
+ "async-channel",
  "gpui-kit",
  "image",
  "parking_lot",

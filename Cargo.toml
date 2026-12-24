@@ -24,6 +24,7 @@ unis-ui = { path = "crates/ui" }
 unis-cli = { path = "crates/cli" }
 
 anyhow = "1.0.105"
+async-channel = "2.5.0"
 clap = { version = "4.6.10", features = ["derive"] }
 gpui-kit = "=1.1.0"
 image = { version = "0.25.10", default-features = false }

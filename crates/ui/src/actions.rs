@@ -3,14 +3,22 @@
 use std::time::Duration;
 
 use unis_app::{
-    LeftoverPreviewSession, LeftoverSnapshotSession, NoopUninstallObserver, RestorePlan,
-    RestoreReport,
+    LeftoverPreviewSession, LeftoverSnapshotSession, RestorePlan, RestoreReport, UninstallObserver,
 };
 use unis_core::{
-    BackupManifest, BackupSummary, InstalledApp, UninstallMode, UninstallPlan, UninstallResult,
+    BackupManifest, BackupSummary, InstalledApp, JobState, UninstallMode, UninstallPlan,
+    UninstallResult,
 };
 
 const UNINSTALL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// Progress reported while an uninstall job runs off the UI thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UninstallProgress {
+    CapturingBaseline,
+    State(JobState),
+    ProcessStarted { pid: u32 },
+}
 
 /// Operations the interface runs off the UI thread.
 pub trait AppActions: Send + Sync + 'static {
@@ -20,7 +28,11 @@ pub trait AppActions: Send + Sync + 'static {
         mode: UninstallMode,
     ) -> Result<UninstallPlan, String>;
 
-    fn execute_uninstall(&self, plan: &UninstallPlan) -> Result<UninstallResult, String>;
+    fn execute_uninstall(
+        &self,
+        plan: &UninstallPlan,
+        progress: &mut dyn FnMut(UninstallProgress),
+    ) -> Result<UninstallResult, String>;
 
     /// Capture the read-only pre-uninstall baseline, returning `None` when it is unavailable.
     fn capture_leftover_baseline(&self, app: &InstalledApp) -> Option<LeftoverSnapshotSession>;
@@ -58,8 +70,12 @@ impl AppActions for SystemActions {
         unis_app::plan_uninstall(app, mode).map_err(|error| error.to_string())
     }
 
-    fn execute_uninstall(&self, plan: &UninstallPlan) -> Result<UninstallResult, String> {
-        let mut observer = NoopUninstallObserver;
+    fn execute_uninstall(
+        &self,
+        plan: &UninstallPlan,
+        progress: &mut dyn FnMut(UninstallProgress),
+    ) -> Result<UninstallResult, String> {
+        let mut observer = ProgressObserver { progress };
         unis_app::execute_uninstall_system(plan, Some(UNINSTALL_TIMEOUT), &mut observer)
             .map_err(|error| error.to_string())
     }
@@ -98,5 +114,19 @@ impl AppActions for SystemActions {
 
     fn delete_backup(&self, backup_id: &str) -> Result<(), String> {
         unis_app::delete_backup(backup_id).map_err(|error| error.to_string())
+    }
+}
+
+struct ProgressObserver<'a> {
+    progress: &'a mut dyn FnMut(UninstallProgress),
+}
+
+impl UninstallObserver for ProgressObserver<'_> {
+    fn state_changed(&mut self, state: JobState) {
+        (self.progress)(UninstallProgress::State(state));
+    }
+
+    fn process_started(&mut self, pid: u32) {
+        (self.progress)(UninstallProgress::ProcessStarted { pid });
     }
 }
