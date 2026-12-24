@@ -5,6 +5,7 @@
 pub mod icon;
 pub mod inventory;
 pub mod leftover;
+pub mod leftover_preview;
 pub mod model;
 pub mod snapshot;
 pub mod uninstall;
@@ -20,6 +21,10 @@ pub use leftover::{
     LeftoverSource, LeftoverTarget, OwnershipEvidence, PathFacts, PathSnapshotRoot,
     RegistrySnapshotRoot, SnapshotPlan, SystemLocations, UNINSTALL_REGISTRY_PATH,
     build_snapshot_plan, classify_leftover, evaluate_leftover_snapshots,
+};
+pub use leftover_preview::{
+    LeftoverCounts, LeftoverPreview, LeftoverPreviewItem, LeftoverSelection,
+    LeftoverSelectionError, LeftoverSelectionSummary,
 };
 pub use model::{
     AppSortKey, AppSource, ExitOutcome, InstallScope, InstalledApp, JobState, RegistryHive,

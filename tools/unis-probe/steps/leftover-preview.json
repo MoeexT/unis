@@ -1,0 +1,93 @@
+{
+  "about": "残留预览：按可安全清理、需确认、受保护分组，核对默认选择、受保护项不可选、选择摘要、中英文与浅色/深色主题。使用内存假报告，不扫描真实系统。",
+  "window": [900, 560],
+  "fixture": "leftover-preview",
+  "steps": [
+    {
+      "wait": 200,
+      "inspect": "leftover",
+      "label": "loaded",
+      "expect": {
+        "appName": "Contoso Editor",
+        "counts": { "safe": 2, "review": 1, "protected": 1 },
+        "selectedCount": 2,
+        "selectedSafe": 2,
+        "selectedReview": 0,
+        "selectedBytes": 2097152,
+        "protectedSelectable": false,
+        "protectedSelected": false,
+        "locale": "zh-CN",
+        "dark": false
+      },
+      "capture": "leftover-preview-zh-light"
+    },
+    {
+      "control": { "click": "leftover-item-2" },
+      "wait": 100,
+      "inspect": "leftover",
+      "label": "review-selected",
+      "expect": {
+        "selectedCount": 3,
+        "selectedSafe": 2,
+        "selectedReview": 1,
+        "selectedBytes": 2101248
+      }
+    },
+    {
+      "control": { "click": "leftover-item-3" },
+      "wait": 100,
+      "inspect": "leftover",
+      "label": "protected-blocked",
+      "expect": {
+        "selectedCount": 3,
+        "protectedSelectable": false,
+        "protectedSelected": false
+      }
+    },
+    {
+      "control": { "click": "leftover-clear-selection" },
+      "wait": 100,
+      "inspect": "leftover",
+      "label": "cleared",
+      "expect": { "selectedCount": 0, "selectedBytes": 0 }
+    },
+    {
+      "control": { "click": "leftover-reset-selection" },
+      "wait": 100,
+      "inspect": "leftover",
+      "label": "reset",
+      "expect": {
+        "selectedCount": 2,
+        "selectedReview": 0,
+        "selectedBytes": 2097152
+      }
+    },
+    {
+      "control": { "theme": "dark" },
+      "wait": 100,
+      "inspect": "leftover",
+      "label": "dark",
+      "expect": { "dark": true, "selectedCount": 2 },
+      "capture": "leftover-preview-zh-dark"
+    },
+    {
+      "control": { "locale": "en" },
+      "wait": 100,
+      "inspect": "leftover",
+      "label": "english",
+      "expect": {
+        "locale": "en",
+        "counts": { "safe": 2, "review": 1, "protected": 1 }
+      },
+      "capture": "leftover-preview-en-dark"
+    },
+    {
+      "control": { "theme": "light" },
+      "wait": 100,
+      "inspect": "leftover",
+      "label": "english-light",
+      "expect": { "locale": "en", "dark": false },
+      "capture": "leftover-preview-en-light"
+    }
+  ]
+}

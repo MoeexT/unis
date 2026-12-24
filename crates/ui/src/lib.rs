@@ -4,6 +4,7 @@ pub mod components;
 pub mod format;
 pub mod i18n;
 pub mod inventory;
+pub mod leftover;
 pub mod theme;
 
 pub use i18n::Locale;
@@ -11,6 +12,7 @@ pub use inventory::{
     IconSource, InventorySource, InventoryView, NoopIconSource, SystemIconSource,
     SystemInventorySource,
 };
+pub use leftover::LeftoverPreviewView;
 
 use gpui_kit::component::{Theme, TitleBar};
 use gpui_kit::*;

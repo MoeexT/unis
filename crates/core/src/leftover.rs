@@ -71,6 +71,18 @@ pub enum LeftoverClass {
     Protected,
 }
 
+impl LeftoverClass {
+    pub const ALL: [Self; 3] = [Self::SafeToClean, Self::NeedsReview, Self::Protected];
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::SafeToClean => 0,
+            Self::NeedsReview => 1,
+            Self::Protected => 2,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LeftoverReason {
@@ -199,6 +211,8 @@ pub struct ClassifiedLeftover {
     pub candidate: LeftoverCandidate,
     pub classification: LeftoverClass,
     pub reason: LeftoverReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_size_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -281,6 +295,7 @@ pub fn classify_leftover(
         candidate,
         classification: verdict.classification,
         reason: verdict.reason,
+        observed_size_bytes: None,
     }
 }
 
@@ -410,7 +425,11 @@ pub fn evaluate_leftover_snapshots(
     let mut items: Vec<ClassifiedLeftover> = candidates
         .into_iter()
         .filter(|candidate| seen.insert(candidate.target.sort_key()))
-        .map(|candidate| classify_leftover(candidate, locations))
+        .map(|candidate| {
+            let mut item = classify_leftover(candidate, locations);
+            item.observed_size_bytes = observed_size_bytes(after, &item.candidate.target);
+            item
+        })
         .collect();
     items.sort_by(|left, right| {
         left.candidate
@@ -425,6 +444,22 @@ pub fn evaluate_leftover_snapshots(
         items,
         diff: before.map(|before| diff_snapshots(before, after)),
     }
+}
+
+fn observed_size_bytes(snapshot: &UninstallSnapshot, target: &LeftoverTarget) -> Option<u64> {
+    let LeftoverTarget::FileSystem(path) = target else {
+        return None;
+    };
+    let normalized = NormalizedPath::parse(path).ok()?;
+    let mut found = false;
+    let mut size = 0_u64;
+    for (entry_path, entry) in &snapshot.files {
+        if *entry_path == normalized || normalized.is_same_or_ancestor_of(entry_path) {
+            found = true;
+            size = size.saturating_add(entry.size);
+        }
+    }
+    found.then_some(size)
 }
 
 struct Verdict {
@@ -1566,5 +1601,84 @@ mod tests {
         assert_eq!(report.count(LeftoverClass::Protected), 1);
         assert_eq!(report.count(LeftoverClass::SafeToClean), 1);
         assert_eq!(report.diff.expect("diff").removed_files.len(), 1);
+    }
+
+    #[test]
+    fn records_observed_size_for_filesystem_leftovers_only() {
+        let locations = locations();
+        let registry_key = RegistryKeyRef::new(
+            RegistryHive::CurrentUser,
+            RegistryView::Registry64,
+            r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Contoso",
+        );
+        let snapshot_app = app(
+            AppSource::Registry {
+                hive: RegistryHive::CurrentUser,
+                view: RegistryView::Registry64,
+                key: "Contoso".to_string(),
+            },
+            Some(r"C:\Program Files\Contoso"),
+            "Contoso",
+        );
+        let plan = SnapshotPlan {
+            paths: vec![
+                PathSnapshotRoot::new(
+                    r"C:\Program Files\Contoso",
+                    LeftoverSource::InstallLocation,
+                    OwnershipEvidence::RegisteredInstallLocation,
+                )
+                .expect("root"),
+            ],
+            registry: vec![RegistrySnapshotRoot {
+                key: registry_key.clone(),
+                source: LeftoverSource::UninstallRegistryKey,
+                ownership: OwnershipEvidence::RegisteredUninstallEntry,
+            }],
+        };
+
+        let mut after = UninstallSnapshot::default();
+        after.files.insert(
+            NormalizedPath::parse_str(r"C:\Program Files\Contoso").expect("path"),
+            file_entry(r"C:\Program Files\Contoso", false),
+        );
+        for (path, size) in [
+            (r"C:\Program Files\Contoso\app.exe", 100_u64),
+            (r"C:\Program Files\Contoso\data\cache.bin", 250),
+            (r"C:\Other\big.bin", 999),
+        ] {
+            let entry = FilesystemSnapshotEntry {
+                path: PathBuf::from(path),
+                normalized_path: NormalizedPath::parse_str(path).expect("path"),
+                kind: FilesystemKind::File,
+                size,
+                modified: None,
+                reparse_point: false,
+            };
+            after.files.insert(entry.normalized_path.clone(), entry);
+        }
+        let reg_entry = RegistrySnapshotEntry::key(
+            registry_key.hive,
+            registry_key.view,
+            registry_key.path.clone(),
+        );
+        after
+            .registry
+            .insert(reg_entry.id().expect("id"), reg_entry);
+
+        let report =
+            evaluate_leftover_snapshots(&snapshot_app, &plan, &locations, None, &after, &[]);
+
+        let filesystem_item = report
+            .items
+            .iter()
+            .find(|item| matches!(item.candidate.target, LeftoverTarget::FileSystem(_)))
+            .expect("filesystem leftover");
+        assert_eq!(filesystem_item.observed_size_bytes, Some(350));
+        let registry_item = report
+            .items
+            .iter()
+            .find(|item| matches!(item.candidate.target, LeftoverTarget::RegistryKey(_)))
+            .expect("registry leftover");
+        assert_eq!(registry_item.observed_size_bytes, None);
     }
 }

@@ -1,8 +1,9 @@
 //! Application-level snapshot capture and leftover evaluation.
 
 use unis_core::{
-    InstalledApp, LeftoverCandidate, LeftoverReport, SnapshotPlan, SystemLocations,
-    UninstallSnapshot, build_snapshot_plan, evaluate_leftover_snapshots,
+    InstalledApp, LeftoverCandidate, LeftoverPreview, LeftoverReport, LeftoverSelection,
+    LeftoverSelectionError, LeftoverSelectionSummary, LeftoverTarget, SnapshotPlan,
+    SystemLocations, UninstallSnapshot, build_snapshot_plan, evaluate_leftover_snapshots,
 };
 use unis_platform::{SnapshotSource, WindowsSnapshotSource, current_system_locations};
 
@@ -14,6 +15,57 @@ pub struct LeftoverSnapshotSession {
     pub locations: SystemLocations,
     pub plan: SnapshotPlan,
     pub snapshot: UninstallSnapshot,
+}
+
+/// Interactive preview state derived from a classified leftover report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftoverPreviewSession {
+    preview: LeftoverPreview,
+    selection: LeftoverSelection,
+}
+
+impl LeftoverPreviewSession {
+    pub fn from_report(report: &LeftoverReport) -> Self {
+        let preview = LeftoverPreview::from_report(report);
+        let selection = LeftoverSelection::for_preview(&preview);
+        Self { preview, selection }
+    }
+
+    pub fn preview(&self) -> &LeftoverPreview {
+        &self.preview
+    }
+
+    pub fn selection(&self) -> &LeftoverSelection {
+        &self.selection
+    }
+
+    pub fn toggle(&mut self, key: &str) -> Result<bool, LeftoverSelectionError> {
+        self.selection.toggle(&self.preview, key)
+    }
+
+    pub fn set_selected(
+        &mut self,
+        key: &str,
+        selected: bool,
+    ) -> Result<(), LeftoverSelectionError> {
+        self.selection.set(&self.preview, key, selected)
+    }
+
+    pub fn reset_selection(&mut self) {
+        self.selection.reset_to_defaults(&self.preview);
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection.clear();
+    }
+
+    pub fn summary(&self) -> LeftoverSelectionSummary {
+        self.selection.summary(&self.preview)
+    }
+
+    pub fn selected_targets(&self) -> Vec<LeftoverTarget> {
+        self.selection.selected_targets(&self.preview)
+    }
 }
 
 /// Build the snapshot plan using the current Windows known folders.
@@ -105,9 +157,10 @@ mod tests {
 
     use parking_lot::Mutex;
     use unis_core::{
-        AppSource, FilesystemKind, FilesystemSnapshotEntry, InstallScope, LeftoverClass,
-        LeftoverSource, NormalizedPath, OwnershipEvidence, RegistryHive, RegistrySnapshotEntry,
-        RegistryView, SnapshotTimestamp,
+        AppSource, FilesystemKind, FilesystemSnapshotEntry, InstallScope, LeftoverCandidate,
+        LeftoverClass, LeftoverSelectionError, LeftoverSource, LeftoverTarget, NormalizedPath,
+        OwnershipEvidence, PathFacts, RegistryHive, RegistrySnapshotEntry, RegistryView,
+        SnapshotTimestamp,
     };
     use unis_platform::{PlatformError, SnapshotSource};
 
@@ -294,5 +347,135 @@ mod tests {
 
         assert!(report.diff.is_none());
         assert!(report.items.is_empty());
+    }
+
+    #[test]
+    fn preview_defaults_to_safe_leftovers_and_blocks_protected_selection() {
+        let locations = locations();
+        let app = app();
+        let before = LeftoverSnapshotSession {
+            locations: locations.clone(),
+            plan: build_snapshot_plan(&app, &locations),
+            snapshot: UninstallSnapshot::default(),
+        };
+
+        let mut after = UninstallSnapshot::default();
+        let mut insert_file = |path: &str, kind: FilesystemKind, size: u64| {
+            let entry = FilesystemSnapshotEntry {
+                path: PathBuf::from(path),
+                normalized_path: NormalizedPath::parse_str(path).expect("valid path"),
+                kind,
+                size,
+                modified: None,
+                reparse_point: false,
+            };
+            after.files.insert(entry.normalized_path.clone(), entry);
+        };
+        insert_file(r"C:\Program Files\Contoso", FilesystemKind::Directory, 0);
+        insert_file(
+            r"C:\Program Files\Contoso\leftover.dat",
+            FilesystemKind::File,
+            1024,
+        );
+        insert_file(
+            r"C:\Program Files\Contoso\sub\cache.bin",
+            FilesystemKind::File,
+            512,
+        );
+        insert_file(
+            r"C:\Users\Contoso\AppData\Local\Contoso",
+            FilesystemKind::Directory,
+            0,
+        );
+        insert_file(
+            r"C:\Users\Contoso\AppData\Local\Contoso\cache.bin",
+            FilesystemKind::File,
+            256,
+        );
+        insert_file(r"C:\Windows\System32\Contoso", FilesystemKind::Directory, 0);
+        insert_file(
+            r"C:\Windows\System32\Contoso\stale.dll",
+            FilesystemKind::File,
+            64,
+        );
+        let registry_path = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Contoso";
+        let registry_entry = RegistrySnapshotEntry::key(
+            RegistryHive::CurrentUser,
+            RegistryView::Registry64,
+            registry_path,
+        );
+        after
+            .registry
+            .insert(registry_entry.id().expect("id"), registry_entry);
+
+        let extra = [LeftoverCandidate::filesystem(
+            r"C:\Windows\System32\Contoso",
+            LeftoverSource::InstallLocation,
+            OwnershipEvidence::RegisteredInstallLocation,
+            PathFacts::default(),
+        )];
+        let report = compare_leftover_snapshots(&app, &before, &after, &extra);
+
+        assert_eq!(report.count(LeftoverClass::SafeToClean), 2);
+        assert_eq!(report.count(LeftoverClass::NeedsReview), 1);
+        assert_eq!(report.count(LeftoverClass::Protected), 1);
+        let install_item = report
+            .items
+            .iter()
+            .find(|item| {
+                matches!(
+                    &item.candidate.target,
+                    LeftoverTarget::FileSystem(path) if path == &PathBuf::from(r"C:\Program Files\Contoso")
+                )
+            })
+            .expect("install location leftover");
+        assert_eq!(install_item.observed_size_bytes, Some(1536));
+
+        let mut preview = LeftoverPreviewSession::from_report(&report);
+        assert_eq!(preview.preview().items.len(), 4);
+        let summary = preview.summary();
+        assert_eq!(summary.selected_count, 2);
+        assert_eq!(summary.selected_safe, 2);
+        assert_eq!(summary.selected_review, 0);
+        assert_eq!(summary.total_safe, 2);
+        assert_eq!(summary.total_review, 1);
+        assert_eq!(summary.total_protected, 1);
+        assert_eq!(summary.selected_bytes, 1536);
+        assert_eq!(preview.selected_targets().len(), 2);
+
+        let protected_key = report
+            .items
+            .iter()
+            .find(|item| item.classification == LeftoverClass::Protected)
+            .map(|item| item.candidate.target.sort_key())
+            .expect("protected leftover");
+        assert_eq!(
+            preview.set_selected(&protected_key, true),
+            Err(LeftoverSelectionError::ProtectedItem(protected_key.clone()))
+        );
+        assert!(!preview.selection().is_selected(&protected_key));
+        assert_eq!(preview.selected_targets().len(), 2);
+
+        let review_key = report
+            .items
+            .iter()
+            .find(|item| item.classification == LeftoverClass::NeedsReview)
+            .map(|item| item.candidate.target.sort_key())
+            .expect("review leftover");
+        assert_eq!(preview.toggle(&review_key), Ok(true));
+        let summary = preview.summary();
+        assert_eq!(summary.selected_count, 3);
+        assert_eq!(summary.selected_safe, 2);
+        assert_eq!(summary.selected_review, 1);
+        assert_eq!(summary.selected_bytes, 1792);
+        assert_eq!(preview.selected_targets().len(), 3);
+
+        preview.reset_selection();
+        assert_eq!(preview.summary().selected_count, 2);
+        assert_eq!(preview.summary().selected_bytes, 1536);
+        preview.clear_selection();
+        assert_eq!(preview.summary().selected_count, 0);
+        assert_eq!(preview.summary().selected_bytes, 0);
+        assert!(preview.selected_targets().is_empty());
     }
 }

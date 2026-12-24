@@ -1,0 +1,845 @@
+//! Grouped leftover preview with classification-aware selection.
+
+use gpui_kit::assets::IconName;
+use gpui_kit::base::StyledExt as _;
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    checkbox::Checkbox,
+    h_flex, v_flex,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use unis_app::LeftoverPreviewSession;
+use unis_core::{
+    LeftoverClass, LeftoverCounts, LeftoverPreviewItem, LeftoverReason, LeftoverReport,
+    LeftoverSelectionSummary, LeftoverSource, LeftoverTarget, RegistryHive, RegistryView,
+};
+
+use crate::components::{pill, state_icon};
+use crate::format::format_size_bytes;
+use crate::i18n::{Locale, Strings};
+use crate::theme::{self, metrics};
+
+/// Preview pane for the leftovers of one uninstalled application.
+pub struct LeftoverPreviewView {
+    session: LeftoverPreviewSession,
+    locale: Locale,
+}
+
+impl LeftoverPreviewView {
+    pub fn new(report: &LeftoverReport, locale: Locale) -> Self {
+        Self::from_session(LeftoverPreviewSession::from_report(report), locale)
+    }
+
+    pub fn from_session(session: LeftoverPreviewSession, locale: Locale) -> Self {
+        Self { session, locale }
+    }
+
+    pub fn session(&self) -> &LeftoverPreviewSession {
+        &self.session
+    }
+
+    pub fn locale(&self) -> Locale {
+        self.locale
+    }
+
+    pub fn set_locale(&mut self, locale: Locale, cx: &mut Context<Self>) {
+        self.locale = locale;
+        cx.notify();
+    }
+
+    fn toggle_item(&mut self, index: usize, selected: bool, cx: &mut Context<Self>) {
+        let Some(item) = self.session.preview().items.get(index) else {
+            return;
+        };
+        if !item.is_selectable() {
+            return;
+        }
+        let key = item.key();
+        let _ = self.session.set_selected(&key, selected);
+        cx.notify();
+    }
+
+    fn reset_selection(&mut self, cx: &mut Context<Self>) {
+        self.session.reset_selection();
+        cx.notify();
+    }
+
+    fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        self.session.clear_selection();
+        cx.notify();
+    }
+
+    fn render_selection_bar(
+        &self,
+        summary: &LeftoverSelectionSummary,
+        counts: LeftoverCounts,
+        strings: &'static Strings,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let selected_text = Strings::fill(
+            &strings.leftover_selected_summary,
+            &[
+                ("count", &summary.selected_count.to_string()),
+                ("size", &format_size_bytes(summary.selected_bytes)),
+            ],
+        );
+        let selectable_total = counts.total().saturating_sub(counts.protected);
+        h_flex()
+            .id("leftover-selection-bar")
+            .test_support()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(metrics::SPACE_2)
+            .child(
+                div()
+                    .text_size(metrics::FONT_SM)
+                    .font_semibold()
+                    .child(selected_text),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(metrics::SPACE_2)
+                    .child(
+                        Button::new("leftover-reset-selection")
+                            .outline()
+                            .xsmall()
+                            .label(strings.leftover_reset_selection.clone())
+                            .tooltip(strings.leftover_reset_selection_tooltip.clone())
+                            .disabled(selectable_total == 0)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.reset_selection(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("leftover-clear-selection")
+                            .ghost()
+                            .xsmall()
+                            .label(strings.leftover_clear_selection.clone())
+                            .disabled(summary.selected_count == 0)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.clear_selection(cx);
+                            })),
+                    ),
+            )
+    }
+
+    fn render_group(
+        &self,
+        class: LeftoverClass,
+        strings: &'static Strings,
+        tokens: &theme::Tokens,
+        mono_font: &SharedString,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let preview = self.session.preview();
+        let items: Vec<(usize, LeftoverPreviewItem)> = preview
+            .items
+            .iter()
+            .cloned()
+            .enumerate()
+            .filter(|(_, item)| item.classification == class)
+            .collect();
+        let (label, hint, icon, color) = class_presentation(class, strings, tokens);
+        let rows: Vec<AnyElement> = items
+            .iter()
+            .map(|(index, item)| self.render_item(*index, item, strings, tokens, mono_font, cx))
+            .collect();
+
+        v_flex()
+            .id(format!("leftover-group-{}", class_slug(class)))
+            .test_support()
+            .rounded(metrics::RADIUS_MD)
+            .border_1()
+            .border_color(tokens.border)
+            .overflow_hidden()
+            .bg(tokens.surface)
+            .child(
+                v_flex()
+                    .flex_shrink_0()
+                    .gap(metrics::SPACE_1)
+                    .px(metrics::SPACE_3)
+                    .py(metrics::SPACE_2)
+                    .bg(tokens.muted)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(metrics::SPACE_2)
+                            .child(
+                                Icon::new(icon)
+                                    .with_size(metrics::ICON_SM)
+                                    .text_color(color),
+                            )
+                            .child(
+                                div()
+                                    .text_size(metrics::FONT_SM)
+                                    .font_semibold()
+                                    .text_color(tokens.text)
+                                    .child(label.to_string()),
+                            )
+                            .child(pill(
+                                items.len().to_string(),
+                                tokens.background,
+                                tokens.text_muted,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(metrics::FONT_XS)
+                            .text_color(tokens.text_muted)
+                            .child(hint.to_string()),
+                    ),
+            )
+            .children(rows)
+            .into_any_element()
+    }
+
+    fn render_item(
+        &self,
+        index: usize,
+        item: &LeftoverPreviewItem,
+        strings: &'static Strings,
+        tokens: &theme::Tokens,
+        mono_font: &SharedString,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let key = item.key();
+        let checked = self.session.selection().is_selected(&key);
+        let protected = !item.is_selectable();
+        let target = target_label(&item.target);
+        let source = source_label(item.source, strings);
+        let reason = reason_label(item.reason, strings);
+        let checkbox_label =
+            Strings::fill(&strings.leftover_checkbox_label, &[("target", &target)]);
+        let target_color = if protected {
+            tokens.text_muted
+        } else {
+            tokens.text
+        };
+        let size = match item.target {
+            LeftoverTarget::FileSystem(_) => item.size_bytes.map(format_size_bytes),
+            _ => None,
+        };
+
+        h_flex()
+            .id(format!("leftover-row-{index}"))
+            .test_support()
+            .items_start()
+            .gap(metrics::SPACE_3)
+            .px(metrics::SPACE_3)
+            .py(metrics::SPACE_2)
+            .border_t_1()
+            .border_color(tokens.border)
+            .child(
+                Checkbox::new(format!("leftover-item-{index}"))
+                    .small()
+                    .checked(checked)
+                    .disabled(protected)
+                    .accessibility_label(checkbox_label)
+                    .on_click(cx.listener(move |this, selected, _window, cx| {
+                        this.toggle_item(index, *selected, cx);
+                    })),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_size(metrics::FONT_SM)
+                            .font_family(mono_font.clone())
+                            .line_clamp(2)
+                            .text_color(target_color)
+                            .child(target),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(metrics::SPACE_2)
+                            .child(pill(source.to_string(), tokens.muted, tokens.text_muted))
+                            .child(
+                                div()
+                                    .text_size(metrics::FONT_XS)
+                                    .text_color(tokens.text_muted)
+                                    .child(reason.to_string()),
+                            )
+                            .when_some(size, |this, size| {
+                                this.child(
+                                    div()
+                                        .text_size(metrics::FONT_XS)
+                                        .text_color(tokens.text_muted)
+                                        .child(size),
+                                )
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_empty(&self, strings: &'static Strings, tokens: &theme::Tokens) -> impl IntoElement {
+        v_flex()
+            .id("leftover-empty")
+            .test_support()
+            .w_full()
+            .items_center()
+            .justify_center()
+            .gap(metrics::SPACE_2)
+            .py(metrics::SPACE_6)
+            .child(state_icon(
+                IconName::CircleCheck,
+                tokens.success,
+                metrics::ICON_XL,
+            ))
+            .child(
+                div()
+                    .text_size(metrics::FONT_LG)
+                    .font_semibold()
+                    .child(strings.leftover_empty_title.clone()),
+            )
+            .child(
+                div()
+                    .text_size(metrics::FONT_MD)
+                    .text_color(tokens.text_muted)
+                    .child(strings.leftover_empty_body.clone()),
+            )
+    }
+
+    fn render_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let strings = self.locale.strings();
+        let tokens = theme::tokens(cx);
+        let mono_font = cx.theme().mono_font_family.clone();
+        let preview = self.session.preview();
+        let counts = preview.counts();
+        let summary = self.session.summary();
+        let empty = preview.is_empty();
+        let heading = Strings::fill(&strings.leftover_heading, &[("app", &preview.app_name)]);
+        let summary_text = Strings::fill(
+            &strings.leftover_summary,
+            &[
+                ("safe", &counts.safe_to_clean.to_string()),
+                ("review", &counts.needs_review.to_string()),
+                ("protected", &counts.protected.to_string()),
+            ],
+        );
+        let mut groups = Vec::new();
+        for class in LeftoverClass::ALL {
+            if counts.get(class) > 0 {
+                groups.push(self.render_group(class, strings, &tokens, &mono_font, cx));
+            }
+        }
+        let selection_bar = self.render_selection_bar(&summary, counts, strings, cx);
+
+        v_flex()
+            .id("leftover-preview")
+            .test_support()
+            .w_full()
+            .max_h_full()
+            .overflow_y_scroll()
+            .gap(metrics::SPACE_3)
+            .child(
+                v_flex()
+                    .gap(metrics::SPACE_1)
+                    .child(
+                        div()
+                            .text_size(metrics::FONT_XL)
+                            .font_semibold()
+                            .child(heading),
+                    )
+                    .child(
+                        div()
+                            .text_size(metrics::FONT_SM)
+                            .text_color(tokens.text_muted)
+                            .child(summary_text),
+                    ),
+            )
+            .when(!empty, |this| this.child(selection_bar))
+            .when(empty, |this| {
+                this.child(self.render_empty(strings, &tokens))
+            })
+            .children(groups)
+    }
+}
+
+impl Render for LeftoverPreviewView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_panel(cx)
+    }
+}
+
+fn class_slug(class: LeftoverClass) -> &'static str {
+    match class {
+        LeftoverClass::SafeToClean => "safe",
+        LeftoverClass::NeedsReview => "review",
+        LeftoverClass::Protected => "protected",
+    }
+}
+
+fn class_presentation(
+    class: LeftoverClass,
+    strings: &'static Strings,
+    tokens: &theme::Tokens,
+) -> (&'static str, &'static str, IconName, Hsla) {
+    match class {
+        LeftoverClass::SafeToClean => (
+            strings.leftover_group_safe.as_str(),
+            strings.leftover_group_safe_hint.as_str(),
+            IconName::CircleCheck,
+            tokens.success,
+        ),
+        LeftoverClass::NeedsReview => (
+            strings.leftover_group_review.as_str(),
+            strings.leftover_group_review_hint.as_str(),
+            IconName::TriangleAlert,
+            tokens.warning,
+        ),
+        LeftoverClass::Protected => (
+            strings.leftover_group_protected.as_str(),
+            strings.leftover_group_protected_hint.as_str(),
+            IconName::Ban,
+            tokens.danger,
+        ),
+    }
+}
+
+fn hive_label(hive: RegistryHive) -> &'static str {
+    match hive {
+        RegistryHive::LocalMachine => "HKLM",
+        RegistryHive::CurrentUser => "HKCU",
+    }
+}
+
+fn view_label(view: RegistryView) -> &'static str {
+    match view {
+        RegistryView::Registry64 => "64-bit",
+        RegistryView::Registry32 => "32-bit",
+    }
+}
+
+fn registry_key_label(key: &unis_core::RegistryKeyRef) -> String {
+    format!(
+        "{} ({}) \\ {}",
+        hive_label(key.hive),
+        view_label(key.view),
+        key.path
+    )
+}
+
+pub(crate) fn target_label(target: &LeftoverTarget) -> String {
+    match target {
+        LeftoverTarget::FileSystem(path) => path.display().to_string(),
+        LeftoverTarget::RegistryKey(key) => registry_key_label(key),
+        LeftoverTarget::RegistryValue { key, name } => {
+            format!("{} \\ {}", registry_key_label(key), name)
+        }
+    }
+}
+
+pub(crate) fn source_label(source: LeftoverSource, strings: &'static Strings) -> &'static str {
+    match source {
+        LeftoverSource::InstallLocation => strings.leftover_source_install_location.as_str(),
+        LeftoverSource::ApplicationData => strings.leftover_source_application_data.as_str(),
+        LeftoverSource::Shortcut => strings.leftover_source_shortcut.as_str(),
+        LeftoverSource::UninstallRegistryKey => {
+            strings.leftover_source_uninstall_registry_key.as_str()
+        }
+        LeftoverSource::SoftwareRegistryKey => {
+            strings.leftover_source_software_registry_key.as_str()
+        }
+        LeftoverSource::FileAssociation => strings.leftover_source_file_association.as_str(),
+        LeftoverSource::ComRegistryKey => strings.leftover_source_com_registry_key.as_str(),
+        LeftoverSource::Service => strings.leftover_source_service.as_str(),
+        LeftoverSource::StartupEntry => strings.leftover_source_startup_entry.as_str(),
+        LeftoverSource::ScheduledTask => strings.leftover_source_scheduled_task.as_str(),
+    }
+}
+
+pub(crate) fn reason_label(reason: LeftoverReason, strings: &'static Strings) -> &'static str {
+    match reason {
+        LeftoverReason::RegisteredInstallLocation => {
+            strings.leftover_reason_registered_install_location.as_str()
+        }
+        LeftoverReason::OwnedApplicationData => {
+            strings.leftover_reason_owned_application_data.as_str()
+        }
+        LeftoverReason::VerifiedShortcut => strings.leftover_reason_verified_shortcut.as_str(),
+        LeftoverReason::RegisteredUninstallKey => {
+            strings.leftover_reason_registered_uninstall_key.as_str()
+        }
+        LeftoverReason::OwnedSoftwareKey => strings.leftover_reason_owned_software_key.as_str(),
+        LeftoverReason::VerifiedFileAssociation => {
+            strings.leftover_reason_verified_file_association.as_str()
+        }
+        LeftoverReason::VerifiedComRegistration => {
+            strings.leftover_reason_verified_com_registration.as_str()
+        }
+        LeftoverReason::OwnedService => strings.leftover_reason_owned_service.as_str(),
+        LeftoverReason::OwnedStartupEntry => strings.leftover_reason_owned_startup_entry.as_str(),
+        LeftoverReason::OwnedScheduledTask => strings.leftover_reason_owned_scheduled_task.as_str(),
+        LeftoverReason::UserConfirmed => strings.leftover_reason_user_confirmed.as_str(),
+        LeftoverReason::NameMatchRequiresReview => {
+            strings.leftover_reason_name_match_requires_review.as_str()
+        }
+        LeftoverReason::OwnershipUnknown => strings.leftover_reason_ownership_unknown.as_str(),
+        LeftoverReason::PathNotObserved => strings.leftover_reason_path_not_observed.as_str(),
+        LeftoverReason::OutsideAllowedRoots => {
+            strings.leftover_reason_outside_allowed_roots.as_str()
+        }
+        LeftoverReason::SourceTargetMismatch => {
+            strings.leftover_reason_source_target_mismatch.as_str()
+        }
+        LeftoverReason::NotAShortcut => strings.leftover_reason_not_a_shortcut.as_str(),
+        LeftoverReason::ProtectedRoot => strings.leftover_reason_protected_root.as_str(),
+        LeftoverReason::ProtectedSystemDirectory => {
+            strings.leftover_reason_protected_system_directory.as_str()
+        }
+        LeftoverReason::ProtectedUserDirectory => {
+            strings.leftover_reason_protected_user_directory.as_str()
+        }
+        LeftoverReason::ProtectedApplicationData => {
+            strings.leftover_reason_protected_application_data.as_str()
+        }
+        LeftoverReason::ReparsePoint => strings.leftover_reason_reparse_point.as_str(),
+        LeftoverReason::NestedReparsePoint => strings.leftover_reason_nested_reparse_point.as_str(),
+        LeftoverReason::InvalidPath => strings.leftover_reason_invalid_path.as_str(),
+        LeftoverReason::InvalidRegistryPath => {
+            strings.leftover_reason_invalid_registry_path.as_str()
+        }
+        LeftoverReason::ProtectedRegistryRoot => {
+            strings.leftover_reason_protected_registry_root.as_str()
+        }
+        LeftoverReason::RegistryScopeNotAllowed => {
+            strings.leftover_reason_registry_scope_not_allowed.as_str()
+        }
+        LeftoverReason::InvalidStartupValueName => {
+            strings.leftover_reason_invalid_startup_value_name.as_str()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode};
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{Entity, TestAppContext, VisualTestContext, px, size};
+    use unis_core::{LeftoverCandidate, OwnershipEvidence, PathFacts, RegistryKeyRef};
+
+    use super::{
+        LeftoverClass, LeftoverPreviewItem, LeftoverPreviewView, LeftoverReason, LeftoverReport,
+        LeftoverSource, LeftoverTarget, Locale, RegistryHive, RegistryView, reason_label,
+        source_label, target_label,
+    };
+
+    fn all_sources() -> [LeftoverSource; 10] {
+        [
+            LeftoverSource::InstallLocation,
+            LeftoverSource::ApplicationData,
+            LeftoverSource::Shortcut,
+            LeftoverSource::UninstallRegistryKey,
+            LeftoverSource::SoftwareRegistryKey,
+            LeftoverSource::FileAssociation,
+            LeftoverSource::ComRegistryKey,
+            LeftoverSource::Service,
+            LeftoverSource::StartupEntry,
+            LeftoverSource::ScheduledTask,
+        ]
+    }
+
+    fn all_reasons() -> [LeftoverReason; 28] {
+        [
+            LeftoverReason::RegisteredInstallLocation,
+            LeftoverReason::OwnedApplicationData,
+            LeftoverReason::VerifiedShortcut,
+            LeftoverReason::RegisteredUninstallKey,
+            LeftoverReason::OwnedSoftwareKey,
+            LeftoverReason::VerifiedFileAssociation,
+            LeftoverReason::VerifiedComRegistration,
+            LeftoverReason::OwnedService,
+            LeftoverReason::OwnedStartupEntry,
+            LeftoverReason::OwnedScheduledTask,
+            LeftoverReason::UserConfirmed,
+            LeftoverReason::NameMatchRequiresReview,
+            LeftoverReason::OwnershipUnknown,
+            LeftoverReason::PathNotObserved,
+            LeftoverReason::OutsideAllowedRoots,
+            LeftoverReason::SourceTargetMismatch,
+            LeftoverReason::NotAShortcut,
+            LeftoverReason::ProtectedRoot,
+            LeftoverReason::ProtectedSystemDirectory,
+            LeftoverReason::ProtectedUserDirectory,
+            LeftoverReason::ProtectedApplicationData,
+            LeftoverReason::ReparsePoint,
+            LeftoverReason::NestedReparsePoint,
+            LeftoverReason::InvalidPath,
+            LeftoverReason::InvalidRegistryPath,
+            LeftoverReason::ProtectedRegistryRoot,
+            LeftoverReason::RegistryScopeNotAllowed,
+            LeftoverReason::InvalidStartupValueName,
+        ]
+    }
+
+    #[test]
+    fn labels_cover_every_source_and_reason_in_both_locales() {
+        for locale in Locale::ALL {
+            let strings = locale.strings();
+            for source in all_sources() {
+                assert!(!source_label(source, strings).trim().is_empty());
+            }
+            for reason in all_reasons() {
+                assert!(!reason_label(reason, strings).trim().is_empty());
+            }
+            assert!(!source_label(LeftoverSource::ScheduledTask, strings).is_empty());
+            assert!(!reason_label(LeftoverReason::ProtectedSystemDirectory, strings).is_empty());
+        }
+        assert_eq!(
+            reason_label(
+                LeftoverReason::RegisteredInstallLocation,
+                Locale::ZhCn.strings()
+            ),
+            "注册表记录的安装目录"
+        );
+        assert_eq!(
+            reason_label(
+                LeftoverReason::RegisteredInstallLocation,
+                Locale::En.strings()
+            ),
+            "Install folder from the uninstall entry"
+        );
+    }
+
+    #[test]
+    fn formats_filesystem_and_registry_targets() {
+        assert_eq!(
+            target_label(&LeftoverTarget::FileSystem(PathBuf::from(
+                r"C:\Program Files\Contoso"
+            ))),
+            r"C:\Program Files\Contoso"
+        );
+        let key = RegistryKeyRef::new(
+            RegistryHive::CurrentUser,
+            RegistryView::Registry64,
+            r"Software\Contoso",
+        );
+        assert_eq!(
+            target_label(&LeftoverTarget::RegistryKey(key.clone())),
+            r"HKCU (64-bit) \ Software\Contoso"
+        );
+        assert_eq!(
+            target_label(&LeftoverTarget::RegistryValue {
+                key,
+                name: "ContosoAgent".to_string(),
+            }),
+            r"HKCU (64-bit) \ Software\Contoso \ ContosoAgent"
+        );
+    }
+
+    fn report() -> LeftoverReport {
+        fn classified(
+            target: LeftoverTarget,
+            source: LeftoverSource,
+            ownership: OwnershipEvidence,
+            classification: LeftoverClass,
+            reason: LeftoverReason,
+            size: Option<u64>,
+        ) -> unis_core::ClassifiedLeftover {
+            unis_core::ClassifiedLeftover {
+                candidate: LeftoverCandidate {
+                    target,
+                    source,
+                    ownership,
+                    path_facts: Some(PathFacts::default()),
+                },
+                classification,
+                reason,
+                observed_size_bytes: size,
+            }
+        }
+        LeftoverReport {
+            app_id: "registry:hkcu:64:Contoso".to_string(),
+            app_name: "Contoso Editor".to_string(),
+            items: vec![
+                classified(
+                    LeftoverTarget::FileSystem(PathBuf::from(r"C:\Program Files\Contoso")),
+                    LeftoverSource::InstallLocation,
+                    OwnershipEvidence::RegisteredInstallLocation,
+                    LeftoverClass::SafeToClean,
+                    LeftoverReason::RegisteredInstallLocation,
+                    Some(2 * 1024 * 1024),
+                ),
+                classified(
+                    LeftoverTarget::RegistryKey(RegistryKeyRef::new(
+                        RegistryHive::CurrentUser,
+                        RegistryView::Registry64,
+                        r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Contoso",
+                    )),
+                    LeftoverSource::UninstallRegistryKey,
+                    OwnershipEvidence::RegisteredUninstallEntry,
+                    LeftoverClass::SafeToClean,
+                    LeftoverReason::RegisteredUninstallKey,
+                    None,
+                ),
+                classified(
+                    LeftoverTarget::FileSystem(PathBuf::from(
+                        r"C:\Users\Contoso\AppData\Local\Contoso",
+                    )),
+                    LeftoverSource::ApplicationData,
+                    OwnershipEvidence::NameMatch,
+                    LeftoverClass::NeedsReview,
+                    LeftoverReason::NameMatchRequiresReview,
+                    Some(4096),
+                ),
+                classified(
+                    LeftoverTarget::FileSystem(PathBuf::from(r"C:\Program Files\Contoso\link")),
+                    LeftoverSource::InstallLocation,
+                    OwnershipEvidence::RegisteredInstallLocation,
+                    LeftoverClass::Protected,
+                    LeftoverReason::ReparsePoint,
+                    Some(1024),
+                ),
+            ],
+            diff: None,
+        }
+    }
+
+    fn open_preview(
+        cx: &mut TestAppContext,
+        report: LeftoverReport,
+        locale: Locale,
+    ) -> (Entity<LeftoverPreviewView>, &mut VisualTestContext) {
+        cx.update(gpui_kit::init);
+        cx.add_window_view(move |_window, _cx| LeftoverPreviewView::new(&report, locale))
+    }
+
+    #[gpui_kit::test]
+    fn groups_items_and_guards_selection_by_classification(cx: &mut TestAppContext) {
+        let (view, cx) = open_preview(cx, report(), Locale::ZhCn);
+        let handle = cx.windows()[0];
+        cx.simulate_window_resize(handle, size(px(900.), px(760.)));
+        cx.update(|window, cx| window.render_frame(cx));
+
+        view.read_with(cx, |view, _| {
+            let summary = view.session().summary();
+            assert_eq!(summary.selected_count, 2);
+            assert_eq!(summary.selected_safe, 2);
+            assert_eq!(summary.selected_review, 0);
+            assert_eq!(summary.total_safe, 2);
+            assert_eq!(summary.total_review, 1);
+            assert_eq!(summary.total_protected, 1);
+            assert_eq!(summary.selected_bytes, 2 * 1024 * 1024);
+        });
+        cx.update(|window, _| {
+            assert!(window.try_find("leftover-preview").is_some());
+            assert!(window.try_find("leftover-group-safe").is_some());
+            assert!(window.try_find("leftover-group-review").is_some());
+            assert!(window.try_find("leftover-group-protected").is_some());
+            assert!(window.try_find("leftover-item-0").is_some());
+            assert!(window.try_find("leftover-item-2").is_some());
+            assert!(window.try_find("leftover-item-3").is_some());
+        });
+
+        cx.update(|window, cx| {
+            window.click("leftover-item-2", cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, _| {
+            let summary = view.session().summary();
+            assert_eq!(summary.selected_count, 3);
+            assert_eq!(summary.selected_review, 1);
+            assert_eq!(summary.selected_bytes, 2 * 1024 * 1024 + 4096);
+        });
+
+        cx.update(|window, cx| {
+            window.click("leftover-item-3", cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, _| {
+            let summary = view.session().summary();
+            assert_eq!(summary.selected_count, 3);
+            assert_eq!(summary.selected_review, 1);
+            let protected_key = view
+                .session()
+                .preview()
+                .items
+                .iter()
+                .find(|item| item.classification == LeftoverClass::Protected)
+                .map(LeftoverPreviewItem::key)
+                .expect("protected item");
+            assert!(!view.session().selection().is_selected(&protected_key));
+        });
+
+        cx.update(|window, cx| {
+            window.click("leftover-clear-selection", cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, _| {
+            let summary = view.session().summary();
+            assert_eq!(summary.selected_count, 0);
+            assert_eq!(summary.selected_bytes, 0);
+        });
+        cx.update(|window, cx| {
+            window.click("leftover-reset-selection", cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, _| {
+            let summary = view.session().summary();
+            assert_eq!(summary.selected_count, 2);
+            assert_eq!(summary.selected_review, 0);
+            assert_eq!(summary.selected_bytes, 2 * 1024 * 1024);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn shows_empty_state_and_localizes_in_dark_theme(cx: &mut TestAppContext) {
+        let empty = LeftoverReport {
+            app_id: "registry:hkcu:64:Contoso".to_string(),
+            app_name: "Contoso Editor".to_string(),
+            items: Vec::new(),
+            diff: None,
+        };
+        let (view, cx) = open_preview(cx, empty, Locale::En);
+        cx.update(|_, cx| Theme::change(ThemeMode::Dark, None, cx));
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.locale(), Locale::En);
+            assert!(view.session().preview().is_empty());
+        });
+        cx.update(|window, cx| {
+            assert!(window.try_find("leftover-empty").is_some());
+            assert!(window.try_find("leftover-group-safe").is_none());
+            assert!(cx.theme().is_dark());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn keeps_preview_controls_inside_the_window_at_supported_scales(cx: &mut TestAppContext) {
+        let (view, cx) = open_preview(cx, report(), Locale::En);
+        cx.update(|window, cx| window.render_frame(cx));
+        let handle = cx.windows()[0];
+        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+            cx.simulate_window_scale_factor_change(handle, scale);
+            cx.simulate_window_resize(handle, size(px(900.), px(560.)));
+            cx.update(|window, cx| {
+                window.render_frame(cx);
+                let root = window.find("leftover-preview").bounds();
+                let reset = window.find("leftover-reset-selection").bounds();
+                let clear = window.find("leftover-clear-selection").bounds();
+                assert!(root.size.width > px(100.), "root width at {scale}");
+                assert!(
+                    root.origin.x + root.size.width <= px(901.),
+                    "root overflow at {scale}"
+                );
+                assert!(reset.size.width > px(0.), "reset visible at {scale}");
+                assert!(clear.size.width > px(0.), "clear visible at {scale}");
+            });
+        }
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.session().summary().selected_count, 2);
+        });
+    }
+}
