@@ -31,6 +31,9 @@ cargo run -p unis                  # 启动 GUI
 cargo run -p unis -- list --json   # CLI
 powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1  # 便携版与安装器
 $env:UNIS_DISPOSABLE_MACHINE = '1'; powershell -ExecutionPolicy Bypass -File scripts\smoke-install.ps1 -SetupPath dist\old\unis-0.1.0-x64-setup.exe -UpgradeSetupPath dist\new\unis-0.2.0-x64-setup.exe -PortablePath dist\new\unis-0.2.0-x64.exe
+cargo build --release --locked -p unis --bin unis
+cargo run --release --locked -p unis-app --example perf -- --unis-exe target\release\unis.exe --output target\perf-report.json
+powershell -ExecutionPolicy Bypass -File scripts\check-perf.ps1  # 与 .github\perf\budgets.json 对比
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
@@ -105,7 +108,19 @@ typos
 
 ### 性能
 
-记录并对比：冷启动、5000 条已安装程序列表加载与滚动、10000 个文件的残留扫描、备份/还原耗时。基线落地后放 `.github/perf/`，超出预算在 CI 中提示或失败。
+`crates/app/examples/perf.rs` 在 release 下用合成夹具测量并输出 JSON 报告（`schema: 1`、`profile: synthetic-release`）：
+
+- CLI 首次启动（`unis --version` 的第一个样本，刚构建后通常为冷缓存）与热启动（后续样本中位数）
+- 5000 条合成安装项的映射加载与查询排序耗时
+- 临时目录中 10000 个文件的残留快照采集与预览构建耗时
+- 200 个文件的隔离区备份与还原耗时
+
+夹具规模记录在报告的 `fixtures` 中。`.github/perf/budgets.json` 保存各项毫秒预算与夹具规模；`.github/perf/baseline.json` 保存一台 Windows 11 x64 开发机上的参考基线，仅用于对照，不参与判定。`scripts\check-perf.ps1` 校验报告与预算的 schema、profile 和夹具规模，逐项对比预算，超预算时以非零退出码失败；`-SummaryPath` 可追加 Markdown 表格。
+
+- 本地对比：按"常用命令"构建 release、运行 perf 工具，再执行 `scripts\check-perf.ps1`；报告默认写到 `target\perf-report.json`（已忽略）。
+- 刷新基线：重新运行 perf 工具，把报告中的 `fixtures` 与 `metrics` 复制到 `.github/perf/baseline.json`，并更新 `recorded_on` 与 `environment`。
+- 调整预算：只改 `.github/perf/budgets.json`，在提交说明里写清原因；夹具规模变化时同步更新其中的 `fixtures`。
+- 预算相对本地基线留有数倍余量以吸收 CI runner 波动；5000 条加载预算与 [scope.md](scope.md) 的 1 秒验收口径一致。超预算时先排查环境波动，再决定优化或调整预算。
 
 ## 代码约定
 
@@ -125,6 +140,7 @@ typos
 
 - `ci.yml`：PR 与 main 上跑 fmt、clippy、测试、`cargo audit`、`cargo deny`、`typos`、构建。
 - `smoke.yml`（手动或每晚）：在一次性 Windows 环境构建两个版本并运行 `scripts\smoke-install.ps1`，验证静默安装、卸载项与文件、覆盖安装保留设置和备份、静默卸载清理与备份保留、便携版不写卸载项。
-- 后续还需补充夜间或手动工作流中的实机测试、UI 冒烟与性能对比。
+- `perf.yml`（手动或每晚）：构建 release，运行 `unis-app` 的 `perf` 示例生成合成夹具报告，再用 `scripts\check-perf.ps1` 对比 `.github/perf/budgets.json`；超预算失败，结果表格写入 job summary。
+- 后续还需补充夜间或手动工作流中的实机测试与 UI 冒烟。
 - 发布工作流：校验标签与版本，完整检查，构建 x64（后续 ARM64），生成安装包与便携版，跑安装/卸载冒烟后发布。细节见 [releasing.md](releasing.md)。
 - 工作流中的 action 固定到 commit SHA；只有发布 job 有写权限。

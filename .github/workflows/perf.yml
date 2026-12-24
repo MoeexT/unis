@@ -1,0 +1,36 @@
+name: perf
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '30 18 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: perf-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  synthetic-budget:
+    name: synthetic fixtures · budget check
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: build release
+        run: cargo build --release --locked -p unis --bin unis
+      - name: run synthetic perf
+        run: >-
+          cargo run --release --locked -p unis-app --example perf --
+          --unis-exe target\release\unis.exe
+          --output target\perf-report.json
+      - name: check budgets
+        shell: powershell
+        run: >-
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\check-perf.ps1
+          -ReportPath target\perf-report.json
+          -SummaryPath $env:GITHUB_STEP_SUMMARY

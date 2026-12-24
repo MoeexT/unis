@@ -11,7 +11,7 @@
 | 源码检查作为策略（主题 token、文案、分层边界） | Arke | 后续 `unis-ui` 测试与 `unis-platform` 边界检查 |
 | 变更按文件映射到检查（`verify`） | Argus | 后续 `cargo xtask verify` |
 | UI 步骤文件：操作序列 → 断言与截图 | Argus | 后续 `tools/unis-probe/steps/` |
-| 性能基线与 exe 体积预算 | Arke | 后续 `.github/perf/` |
+| 性能基线与预算（exe 体积预算以后评估） | Arke | `.github/perf/`、`perf.yml` |
 | 一次性环境做安装/卸载/升级冒烟 | Argus | 后续夜间/手动工作流 |
 | 测试用沙箱根目录，绝不碰真实用户文件 | Arke | `UNIS_SANDBOX_ROOT`、`UNIS_DISPOSABLE_MACHINE` |
 | "系统改动契约"文档 | Arke `docs/system-changes.md` | [safety.md](safety.md) |

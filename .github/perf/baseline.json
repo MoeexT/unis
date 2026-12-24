@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "profile": "synthetic-release",
+  "recorded_on": "2026-12-24",
+  "environment": "Windows 11 x64 (10.0.26200), Intel Core i7-10700, release build",
+  "fixtures": {
+    "installed_entries": 5000,
+    "leftover_files": 10000,
+    "backup_files": 200
+  },
+  "metrics": {
+    "cli_cold_start_ms": 278.726,
+    "cli_warm_start_ms": 17.912,
+    "inventory_5000_load_ms": 10.34,
+    "inventory_5000_query_ms": 0.939,
+    "leftover_scan_10000_files_ms": 430.917,
+    "backup_200_files_ms": 47.762,
+    "restore_200_files_ms": 390.311
+  }
+}
