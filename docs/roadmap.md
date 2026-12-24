@@ -25,7 +25,7 @@
 
 - [x] 残留规则与卸载前后快照
 - [x] 残留预览与分类
-- [ ] 占用检测（Restart Manager）
+- [x] 占用检测（Restart Manager）
 - [ ] 隔离区备份、清单与还原
 - [ ] CLI：`scan`、`restore`
 

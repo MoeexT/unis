@@ -7,6 +7,7 @@ pub mod elevation;
 pub mod icons;
 pub mod locations;
 pub mod msi;
+pub mod occupancy;
 pub mod process;
 pub mod registry;
 pub mod snapshot;
@@ -23,6 +24,7 @@ pub use icons::{
 };
 pub use locations::current_system_locations;
 pub use msi::{MsiProduct, MsiProductSource, WindowsMsiProducts};
+pub use occupancy::{OccupancyChecker, OccupancyLimits, WindowsOccupancyChecker};
 pub use process::{
     NoopProcessObserver, ProcessObserver, ProcessRunOutcome, ProcessRunner, ProcessSpec,
     TimeoutDecision, WindowsProcessRunner,

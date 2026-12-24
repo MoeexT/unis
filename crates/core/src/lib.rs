@@ -7,6 +7,7 @@ pub mod inventory;
 pub mod leftover;
 pub mod leftover_preview;
 pub mod model;
+pub mod occupancy;
 pub mod snapshot;
 pub mod uninstall;
 pub mod uninstall_plan;
@@ -29,6 +30,11 @@ pub use leftover_preview::{
 pub use model::{
     AppSortKey, AppSource, ExitOutcome, InstallScope, InstalledApp, JobState, RegistryHive,
     RegistryView, SortDirection, SortSpec,
+};
+pub use occupancy::{
+    OccupancyCounts, OccupancyReport, OccupancyState, OccupancyUnknownReason, OccupierKind,
+    OccupyingProcess, PathInspection, PathInspectionOutcome, TargetOccupancy, evaluate_occupancy,
+    filesystem_paths_for_occupancy, normalize_processes,
 };
 pub use snapshot::{
     ChangedFilesystemEntry, ChangedRegistryEntry, FilesystemKind, FilesystemSnapshotEntry,
