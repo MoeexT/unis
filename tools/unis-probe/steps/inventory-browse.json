@@ -1,0 +1,83 @@
+{
+  "about": "已安装程序列表的加载、搜索、空结果、清除筛选、系统项开关与键盘焦点。使用内存假数据，不读取真实系统。",
+  "window": [1200, 760],
+  "fixture": "inventory",
+  "steps": [
+    {
+      "wait": 300,
+      "inspect": "inventory",
+      "label": "loaded",
+      "expect": {
+        "loading": false,
+        "rows": 2,
+        "total": 4,
+        "hidden": 2,
+        "visibleIds": ["contoso", "fabrikam"],
+        "selectedId": "contoso"
+      },
+      "capture": "inventory-zh-light"
+    },
+    {
+      "control": { "query": "fabrikam" },
+      "wait": 100,
+      "inspect": "inventory",
+      "label": "searched",
+      "expect": {
+        "rows": 1,
+        "visibleIds": ["fabrikam"],
+        "selectedId": "fabrikam"
+      }
+    },
+    {
+      "control": { "query": "no-such-app" },
+      "wait": 100,
+      "inspect": "inventory",
+      "label": "no-results",
+      "expect": { "rows": 0, "noResults": true },
+      "capture": "inventory-no-results"
+    },
+    {
+      "control": { "click": "clear-filters" },
+      "wait": 100,
+      "inspect": "inventory",
+      "label": "cleared",
+      "expect": {
+        "query": "",
+        "rows": 2,
+        "includeSystemAndUpdates": false
+      }
+    },
+    {
+      "control": { "showSystemAndUpdates": true },
+      "wait": 100,
+      "inspect": "inventory",
+      "label": "system-shown",
+      "expect": {
+        "rows": 4,
+        "includeSystemAndUpdates": true,
+        "visibleIds": ["contoso", "fabrikam", "update", "system"]
+      }
+    },
+    {
+      "control": { "showSystemAndUpdates": false },
+      "wait": 100,
+      "inspect": "inventory",
+      "label": "system-hidden",
+      "expect": { "rows": 2, "includeSystemAndUpdates": false }
+    },
+    {
+      "control": { "keys": ["enter"] },
+      "wait": 50,
+      "inspect": "inventory",
+      "label": "table-focused",
+      "expect": { "focus": "table" }
+    },
+    {
+      "control": { "keys": ["ctrl-f"] },
+      "wait": 50,
+      "inspect": "inventory",
+      "label": "search-focused",
+      "expect": { "focus": "search" }
+    }
+  ]
+}

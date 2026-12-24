@@ -8,6 +8,14 @@ license.workspace = true
 
 [dependencies]
 gpui-kit.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+unis-app.workspace = true
+unis-core.workspace = true
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
+parking_lot.workspace = true
 
 [lints.rust]
 unsafe_code = "forbid"

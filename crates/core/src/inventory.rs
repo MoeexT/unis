@@ -1,0 +1,505 @@
+//! Filtering and ordering rules for the installed-application list.
+//!
+//! Keeping these rules free of GPUI makes them reusable by the GUI, the CLI
+//! and future exports, and lets the UI delegate sorting on a stable snapshot.
+
+use std::cmp::Ordering;
+
+use crate::{AppSortKey, InstallScope, InstalledApp, SortDirection, SortSpec};
+
+/// A search and visibility filter for installed applications.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AppFilter {
+    /// Whitespace-separated terms; every term must match somewhere.
+    pub query: String,
+    /// Whether system components and updates are included.
+    pub include_system_and_updates: bool,
+}
+
+impl AppFilter {
+    /// Create an empty filter that hides system components and updates.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether the application passes both the visibility and search rules.
+    pub fn matches(&self, app: &InstalledApp) -> bool {
+        if !self.include_system_and_updates && (app.system_component || app.is_update) {
+            return false;
+        }
+
+        let terms = self
+            .query
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect::<Vec<_>>();
+        if terms.is_empty() {
+            return true;
+        }
+
+        let haystack = search_text(app);
+        terms.iter().all(|term| haystack.contains(term))
+    }
+}
+
+/// Return indices into `apps` that pass the filter, in the requested order.
+pub fn query_app_indices(apps: &[InstalledApp], filter: &AppFilter, sort: SortSpec) -> Vec<usize> {
+    let mut indices = apps
+        .iter()
+        .enumerate()
+        .filter_map(|(index, app)| filter.matches(app).then_some(index))
+        .collect::<Vec<_>>();
+    sort_app_indices(apps, &mut indices, sort);
+    indices
+}
+
+/// Sort indices into `apps` in place using the same deterministic rules.
+pub fn sort_app_indices(apps: &[InstalledApp], indices: &mut [usize], sort: SortSpec) {
+    indices.sort_by(|&left, &right| compare_apps(&apps[left], &apps[right], sort));
+}
+
+/// Compare two applications for display.
+///
+/// Missing values always sort last, regardless of direction. Ties fall back to
+/// the display name and identifier so the order is stable across snapshots.
+pub fn compare_apps(left: &InstalledApp, right: &InstalledApp, sort: SortSpec) -> Ordering {
+    let direction = sort.direction;
+    let primary = match sort.key {
+        AppSortKey::Name => apply_direction(compare_text(&left.name, &right.name), direction),
+        AppSortKey::Publisher => compare_optional(
+            left.publisher.as_deref().map(str::to_lowercase),
+            right.publisher.as_deref().map(str::to_lowercase),
+            direction,
+        ),
+        AppSortKey::Version => compare_optional_custom(
+            left.version.as_deref(),
+            right.version.as_deref(),
+            direction,
+            |left, right| compare_versions(left, right),
+        ),
+        AppSortKey::Size => {
+            compare_optional(left.estimated_size_kb, right.estimated_size_kb, direction)
+        }
+        AppSortKey::InstallDate => compare_optional(
+            left.install_date.as_deref().and_then(parse_install_date),
+            right.install_date.as_deref().and_then(parse_install_date),
+            direction,
+        ),
+        AppSortKey::Scope => apply_direction(
+            scope_rank(left.install_scope).cmp(&scope_rank(right.install_scope)),
+            direction,
+        ),
+    };
+    if primary != Ordering::Equal {
+        return primary;
+    }
+
+    let by_name = compare_text(&left.name, &right.name);
+    if by_name != Ordering::Equal {
+        return by_name;
+    }
+    let by_publisher = compare_optional_text(left.publisher.as_deref(), right.publisher.as_deref());
+    if by_publisher != Ordering::Equal {
+        return by_publisher;
+    }
+    left.id.cmp(&right.id)
+}
+
+/// Parse the registry's `YYYYMMDD` install-date representation.
+pub fn parse_install_date(value: &str) -> Option<u32> {
+    let trimmed = value.trim();
+    let digits: String = match trimmed.len() {
+        8 => trimmed.to_string(),
+        10 if trimmed.as_bytes()[4] == b'-' && trimmed.as_bytes()[7] == b'-' => trimmed
+            .chars()
+            .filter(|character| *character != '-')
+            .collect(),
+        _ => return None,
+    };
+    if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let year = digits[0..4].parse::<u32>().ok()?;
+    let month = digits[4..6].parse::<u32>().ok()?;
+    let day = digits[6..8].parse::<u32>().ok()?;
+    if !(1900..=9999).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    Some(year * 10_000 + month * 100 + day)
+}
+
+fn search_text(app: &InstalledApp) -> String {
+    let mut text = String::new();
+    push_field(&mut text, &app.name);
+    if let Some(publisher) = &app.publisher {
+        push_field(&mut text, publisher);
+    }
+    if let Some(version) = &app.version {
+        push_field(&mut text, version);
+    }
+    if let Some(location) = &app.install_location {
+        push_field(&mut text, &location.to_string_lossy());
+    }
+    if let Some(date) = &app.install_date {
+        push_field(&mut text, date);
+    }
+    match &app.source {
+        crate::AppSource::Msi { product_code } => {
+            text.push_str("\nmsi");
+            push_field(&mut text, product_code);
+        }
+        crate::AppSource::Registry { view, key, .. } => {
+            text.push_str("\nregistry");
+            push_field(
+                &mut text,
+                match view {
+                    crate::RegistryView::Registry64 => "64",
+                    crate::RegistryView::Registry32 => "32",
+                },
+            );
+            push_field(&mut text, key);
+        }
+    }
+    text.to_lowercase()
+}
+
+fn push_field(text: &mut String, value: &str) {
+    text.push('\n');
+    text.push_str(value);
+}
+
+fn apply_direction(ordering: Ordering, direction: SortDirection) -> Ordering {
+    match direction {
+        SortDirection::Ascending => ordering,
+        SortDirection::Descending => ordering.reverse(),
+    }
+}
+
+fn compare_text(left: &str, right: &str) -> Ordering {
+    left.to_lowercase()
+        .cmp(&right.to_lowercase())
+        .then_with(|| left.cmp(right))
+}
+
+fn compare_optional<T: Ord>(
+    left: Option<T>,
+    right: Option<T>,
+    direction: SortDirection,
+) -> Ordering {
+    match (left, right) {
+        (Some(left), Some(right)) => apply_direction(left.cmp(&right), direction),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+}
+
+fn compare_optional_custom<T>(
+    left: Option<T>,
+    right: Option<T>,
+    direction: SortDirection,
+    compare: impl Fn(&T, &T) -> Ordering,
+) -> Ordering {
+    match (left, right) {
+        (Some(left), Some(right)) => apply_direction(compare(&left, &right), direction),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+}
+
+fn compare_optional_text(left: Option<&str>, right: Option<&str>) -> Ordering {
+    match (left, right) {
+        (Some(left), Some(right)) => compare_text(left, right),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+}
+
+fn scope_rank(scope: InstallScope) -> u8 {
+    match scope {
+        InstallScope::Machine => 0,
+        InstallScope::CurrentUser => 1,
+    }
+}
+
+fn compare_versions(left: &str, right: &str) -> Ordering {
+    let left_parts = version_parts(left);
+    let right_parts = version_parts(right);
+    for (left_part, right_part) in left_parts.iter().zip(right_parts.iter()) {
+        let ordering = match (left_part, right_part) {
+            (VersionPart::Number(left), VersionPart::Number(right)) => left.cmp(right),
+            (VersionPart::Text(left), VersionPart::Text(right)) => compare_text(left, right),
+            (VersionPart::Number(_), VersionPart::Text(_)) => Ordering::Greater,
+            (VersionPart::Text(_), VersionPart::Number(_)) => Ordering::Less,
+        };
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+    }
+    left_parts.len().cmp(&right_parts.len())
+}
+
+enum VersionPart {
+    Number(u64),
+    Text(String),
+}
+
+fn version_parts(version: &str) -> Vec<VersionPart> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut numeric = None;
+    for character in version.chars() {
+        let is_numeric = character.is_ascii_digit();
+        if character.is_ascii_alphanumeric() {
+            if numeric.is_some_and(|numeric| numeric != is_numeric) {
+                push_version_part(&mut parts, &mut current, numeric.unwrap_or(false));
+            }
+            numeric = Some(is_numeric);
+            current.push(character);
+        } else if !current.is_empty() {
+            push_version_part(&mut parts, &mut current, numeric.unwrap_or(false));
+        }
+    }
+    if !current.is_empty() {
+        push_version_part(&mut parts, &mut current, numeric.unwrap_or(false));
+    }
+    parts
+}
+
+fn push_version_part(parts: &mut Vec<VersionPart>, current: &mut String, numeric: bool) {
+    let part = if numeric {
+        current
+            .parse::<u64>()
+            .map(VersionPart::Number)
+            .unwrap_or_else(|_| VersionPart::Text(current.clone()))
+    } else {
+        VersionPart::Text(current.clone())
+    };
+    parts.push(part);
+    current.clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use crate::{AppSource, RegistryHive, RegistryView};
+
+    use super::*;
+
+    fn app(id: &str, name: &str) -> InstalledApp {
+        InstalledApp {
+            id: id.to_string(),
+            name: name.to_string(),
+            version: None,
+            publisher: None,
+            install_location: None,
+            display_icon: None,
+            uninstall_string: None,
+            quiet_uninstall_string: None,
+            estimated_size_kb: None,
+            install_date: None,
+            source: AppSource::Registry {
+                hive: RegistryHive::LocalMachine,
+                view: RegistryView::Registry64,
+                key: id.to_string(),
+            },
+            install_scope: InstallScope::Machine,
+            system_component: false,
+            is_update: false,
+        }
+    }
+
+    fn names<'a>(apps: &'a [InstalledApp], indices: &[usize]) -> Vec<&'a str> {
+        indices
+            .iter()
+            .map(|&index| apps[index].name.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn hides_system_components_and_updates_by_default() {
+        let mut component = app("component", "Component");
+        component.system_component = true;
+        let mut update = app("update", "Update");
+        update.is_update = true;
+        let apps = vec![app("regular", "Regular"), component, update];
+
+        let hidden = query_app_indices(&apps, &AppFilter::new(), SortSpec::default());
+        assert_eq!(names(&apps, &hidden), ["Regular"]);
+
+        let filter = AppFilter {
+            include_system_and_updates: true,
+            ..AppFilter::new()
+        };
+        let shown = query_app_indices(&apps, &filter, SortSpec::default());
+        assert_eq!(names(&apps, &shown), ["Component", "Regular", "Update"]);
+    }
+
+    #[test]
+    fn search_requires_every_term_and_checks_multiple_fields() {
+        let mut first = app("first", "Contoso Editor");
+        first.publisher = Some("Contoso Labs".to_string());
+        first.version = Some("2.4.1".to_string());
+        first.install_location = Some(PathBuf::from(r"C:\Program Files\Contoso"));
+        let mut second = app("second", "Fabrikam Viewer");
+        second.publisher = Some("Fabrikam".to_string());
+        let apps = vec![first, second];
+
+        let filter = AppFilter {
+            query: "contoso editor 2.4".to_string(),
+            include_system_and_updates: false,
+        };
+        let matched = query_app_indices(&apps, &filter, SortSpec::default());
+        assert_eq!(names(&apps, &matched), ["Contoso Editor"]);
+
+        let filter = AppFilter {
+            query: "fabrikam viewer".to_string(),
+            ..AppFilter::new()
+        };
+        let matched = query_app_indices(&apps, &filter, SortSpec::default());
+        assert_eq!(names(&apps, &matched), ["Fabrikam Viewer"]);
+    }
+
+    #[test]
+    fn search_matches_install_location_and_source() {
+        let mut entry = app("entry", "Contoso Tool");
+        entry.install_location = Some(PathBuf::from(r"D:\Tools\Contoso"));
+        let msi = InstalledApp {
+            source: AppSource::Msi {
+                product_code: "{ABCDEF01-2345-6789-ABCD-EF0123456789}".to_string(),
+            },
+            ..app("msi", "Fabrikam Suite")
+        };
+        let apps = vec![entry, msi];
+
+        let filter = AppFilter {
+            query: r"d:\tools".to_string(),
+            ..AppFilter::new()
+        };
+        assert_eq!(
+            names(
+                &apps,
+                &query_app_indices(&apps, &filter, SortSpec::default())
+            ),
+            ["Contoso Tool"]
+        );
+
+        let filter = AppFilter {
+            query: "msi abcdef01".to_string(),
+            ..AppFilter::new()
+        };
+        assert_eq!(
+            names(
+                &apps,
+                &query_app_indices(&apps, &filter, SortSpec::default())
+            ),
+            ["Fabrikam Suite"]
+        );
+    }
+
+    #[test]
+    fn sorts_numeric_fields_and_keeps_missing_values_last() {
+        let mut small = app("small", "Small");
+        small.estimated_size_kb = Some(512);
+        let mut large = app("large", "Large");
+        large.estimated_size_kb = Some(20_480);
+        let missing = app("missing", "Missing");
+        let apps = vec![small, missing, large];
+
+        let ascending = SortSpec::new(AppSortKey::Size, SortDirection::Ascending);
+        assert_eq!(
+            names(
+                &apps,
+                &query_app_indices(&apps, &AppFilter::new(), ascending)
+            ),
+            ["Small", "Large", "Missing"]
+        );
+
+        let descending = SortSpec::new(AppSortKey::Size, SortDirection::Descending);
+        assert_eq!(
+            names(
+                &apps,
+                &query_app_indices(&apps, &AppFilter::new(), descending)
+            ),
+            ["Large", "Small", "Missing"]
+        );
+    }
+
+    #[test]
+    fn sorts_install_dates_chronologically() {
+        let mut older = app("older", "Older");
+        older.install_date = Some("20251231".to_string());
+        let mut newer = app("newer", "Newer");
+        newer.install_date = Some("20260102".to_string());
+        let mut invalid = app("invalid", "Invalid");
+        invalid.install_date = Some("20261340".to_string());
+        let missing = app("missing", "Missing");
+        let apps = vec![older, missing, newer, invalid];
+
+        let sort = SortSpec::new(AppSortKey::InstallDate, SortDirection::Ascending);
+        assert_eq!(
+            names(&apps, &query_app_indices(&apps, &AppFilter::new(), sort)),
+            ["Older", "Newer", "Invalid", "Missing"]
+        );
+    }
+
+    #[test]
+    fn compares_versions_naturally() {
+        let mut older = app("older", "Older");
+        older.version = Some("1.9.0".to_string());
+        let mut newer = app("newer", "Newer");
+        newer.version = Some("1.10.0".to_string());
+        let mut prerelease = app("pre", "Prerelease");
+        prerelease.version = Some("1.10.0-beta".to_string());
+        let apps = vec![older, newer, prerelease];
+
+        let sort = SortSpec::new(AppSortKey::Version, SortDirection::Ascending);
+        assert_eq!(
+            names(&apps, &query_app_indices(&apps, &AppFilter::new(), sort)),
+            ["Older", "Newer", "Prerelease"]
+        );
+    }
+
+    #[test]
+    fn sorts_by_publisher_and_scope_with_deterministic_ties() {
+        let mut alpha = app("b", "Alpha");
+        alpha.publisher = Some("beta".to_string());
+        let mut beta = app("a", "alpha");
+        beta.publisher = Some("Beta".to_string());
+        let mut gamma = app("c", "Gamma");
+        gamma.publisher = Some("alpha".to_string());
+        let mut current_user = app("d", "Delta");
+        current_user.install_scope = InstallScope::CurrentUser;
+        let apps = vec![alpha, beta, gamma, current_user];
+
+        let by_publisher = SortSpec::new(AppSortKey::Publisher, SortDirection::Ascending);
+        assert_eq!(
+            names(
+                &apps,
+                &query_app_indices(&apps, &AppFilter::new(), by_publisher)
+            ),
+            ["Gamma", "Alpha", "alpha", "Delta"]
+        );
+
+        let by_scope = SortSpec::new(AppSortKey::Scope, SortDirection::Ascending);
+        assert_eq!(
+            names(
+                &apps,
+                &query_app_indices(&apps, &AppFilter::new(), by_scope)
+            ),
+            ["Alpha", "alpha", "Gamma", "Delta"]
+        );
+    }
+
+    #[test]
+    fn parses_install_dates_in_both_supported_shapes() {
+        assert_eq!(parse_install_date("20260102"), Some(20_260_102));
+        assert_eq!(parse_install_date("2026-01-02"), Some(20_260_102));
+        assert_eq!(parse_install_date("20261302"), None);
+        assert_eq!(parse_install_date("not-a-date"), None);
+        assert_eq!(parse_install_date(""), None);
+    }
+}

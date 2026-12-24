@@ -1,0 +1,100 @@
+//! Semantic theme tokens and layout metrics used by the unis interface.
+
+use gpui_kit::component::{ActiveTheme as _, Theme};
+use gpui_kit::*;
+
+/// Semantic colors for unis surfaces, independent of the active GPUI theme.
+#[derive(Debug, Clone, Copy)]
+pub struct Tokens {
+    pub background: Hsla,
+    pub surface: Hsla,
+    pub border: Hsla,
+    pub text: Hsla,
+    pub text_muted: Hsla,
+    pub accent: Hsla,
+    pub accent_foreground: Hsla,
+    pub accent_subtle: Hsla,
+    pub danger: Hsla,
+    pub warning: Hsla,
+    pub success: Hsla,
+    pub muted: Hsla,
+    pub hover: Hsla,
+    pub selection: Hsla,
+    pub badge: Hsla,
+}
+
+impl Tokens {
+    pub fn from_theme(theme: &Theme) -> Self {
+        Self {
+            background: theme.background,
+            surface: theme.background,
+            border: theme.border,
+            text: theme.foreground,
+            text_muted: theme.muted_foreground,
+            accent: theme.primary,
+            accent_foreground: theme.primary_foreground,
+            accent_subtle: theme.accent,
+            danger: theme.danger,
+            warning: theme.warning,
+            success: theme.success,
+            muted: theme.muted,
+            hover: theme.list_hover,
+            selection: theme.list_active,
+            badge: theme.secondary,
+        }
+    }
+}
+
+/// Current semantic tokens for the application.
+pub fn tokens(cx: &App) -> Tokens {
+    Tokens::from_theme(cx.theme())
+}
+
+/// Shared spacing, typography, and sizing metrics.
+pub mod metrics {
+    use gpui_kit::*;
+
+    pub const SPACE_1: Pixels = px(4.);
+    pub const SPACE_2: Pixels = px(8.);
+    pub const SPACE_3: Pixels = px(12.);
+    pub const SPACE_4: Pixels = px(16.);
+    pub const SPACE_5: Pixels = px(20.);
+    pub const SPACE_6: Pixels = px(24.);
+
+    pub const RADIUS_SM: Pixels = px(4.);
+    pub const RADIUS_MD: Pixels = px(6.);
+    pub const RADIUS_LG: Pixels = px(10.);
+    pub const RADIUS_PILL: Pixels = px(999.);
+
+    pub const FONT_XS: Pixels = px(11.);
+    pub const FONT_SM: Pixels = px(12.);
+    pub const FONT_MD: Pixels = px(13.);
+    pub const FONT_LG: Pixels = px(15.);
+    pub const FONT_XL: Pixels = px(18.);
+    pub const FONT_2XL: Pixels = px(22.);
+
+    pub const ICON_SM: Pixels = px(14.);
+    pub const ICON_MD: Pixels = px(16.);
+    pub const ICON_LG: Pixels = px(28.);
+    pub const ICON_XL: Pixels = px(36.);
+
+    pub const AVATAR_SM: Pixels = px(24.);
+    pub const AVATAR_LG: Pixels = px(44.);
+
+    pub const TOOLBAR_HEIGHT: Pixels = px(52.);
+    pub const DETAILS_WIDTH: Pixels = px(312.);
+    pub const STATUS_BAR_HEIGHT: Pixels = px(28.);
+    pub const SEARCH_WIDTH: Pixels = px(320.);
+    pub const SEARCH_MIN_WIDTH: Pixels = px(180.);
+
+    pub const COL_NAME: Pixels = px(260.);
+    pub const COL_PUBLISHER: Pixels = px(180.);
+    pub const COL_VERSION: Pixels = px(100.);
+    pub const COL_SIZE: Pixels = px(92.);
+    pub const COL_INSTALL_DATE: Pixels = px(112.);
+    pub const COL_NAME_MIN: Pixels = px(160.);
+    pub const COL_PUBLISHER_MIN: Pixels = px(100.);
+    pub const COL_VERSION_MIN: Pixels = px(72.);
+    pub const COL_SIZE_MIN: Pixels = px(72.);
+    pub const COL_INSTALL_DATE_MIN: Pixels = px(88.);
+}

@@ -1,27 +1,53 @@
 //! GPUI interface for unis.
 
-use gpui_kit::base::StyledExt;
-use gpui_kit::component::label::Label;
+pub mod components;
+pub mod format;
+pub mod i18n;
+pub mod inventory;
+pub mod theme;
+
+pub use i18n::Locale;
+pub use inventory::{InventorySource, InventoryView, SystemInventorySource};
+
+use gpui_kit::component::{Theme, TitleBar};
 use gpui_kit::*;
-
-struct Root;
-
-impl Render for Root {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .v_flex()
-            .size_full()
-            .items_center()
-            .justify_center()
-            .child(Label::new("unis"))
-    }
-}
 
 /// Start the GUI event loop.
 pub fn run() {
-    gpui_kit::application().run(move |cx| {
-        gpui_kit::init(cx);
-        gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| cx.new(|_| Root))
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::AllAssets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            inventory::bind_keys(cx);
+
+            let available = cx
+                .primary_display()
+                .map(|display| display.visible_bounds().size);
+            let preferred = size(px(1200.), px(760.));
+            let initial = match available {
+                Some(available) => size(
+                    preferred.width.min(available.width * 0.94),
+                    preferred.height.min(available.height * 0.92),
+                ),
+                None => preferred,
+            };
+            let minimum = match available {
+                Some(available) => size(
+                    px(900.).min(available.width),
+                    px(560.).min(available.height),
+                ),
+                None => size(px(900.), px(560.)),
+            };
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::centered(None, initial, cx)),
+                window_min_size: Some(minimum),
+                ..TitleBar::window_options()
+            };
+            gpui_kit::open_window(options, cx, |window, cx| {
+                window.set_window_title("unis");
+                Theme::sync_system_appearance(Some(window), cx);
+                cx.new(|cx| InventoryView::new(window, cx))
+            })
             .detach_and_log_err(cx);
-    });
+        });
 }

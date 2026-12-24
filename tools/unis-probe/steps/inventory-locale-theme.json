@@ -1,0 +1,53 @@
+{
+  "about": "在最小窗口尺寸下切换深色/浅色主题与中英文，核对文案与主题状态。使用内存假数据。",
+  "window": [900, 560],
+  "fixture": "inventory",
+  "steps": [
+    {
+      "wait": 300,
+      "inspect": "inventory",
+      "label": "zh-light",
+      "expect": {
+        "locale": "zh-CN",
+        "dark": false,
+        "searchPlaceholder": "搜索名称、发布者、版本或位置"
+      },
+      "capture": "inventory-zh-light-900x560"
+    },
+    {
+      "control": { "theme": "dark" },
+      "wait": 100,
+      "inspect": "inventory",
+      "label": "zh-dark",
+      "expect": { "locale": "zh-CN", "dark": true },
+      "capture": "inventory-zh-dark-900x560"
+    },
+    {
+      "control": { "click": "language-toggle" },
+      "wait": 100,
+      "inspect": "inventory",
+      "label": "en-dark",
+      "expect": {
+        "locale": "en",
+        "dark": true,
+        "searchPlaceholder": "Search name, publisher, version, or location"
+      },
+      "capture": "inventory-en-dark-900x560"
+    },
+    {
+      "control": { "theme": "light" },
+      "wait": 100,
+      "inspect": "inventory",
+      "label": "en-light",
+      "expect": { "locale": "en", "dark": false },
+      "capture": "inventory-en-light-900x560"
+    },
+    {
+      "control": { "click": "language-toggle" },
+      "wait": 100,
+      "inspect": "inventory",
+      "label": "zh-again",
+      "expect": { "locale": "zh-CN", "dark": false }
+    }
+  ]
+}

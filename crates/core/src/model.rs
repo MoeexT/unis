@@ -24,6 +24,39 @@ pub struct InstalledApp {
     pub is_update: bool,
 }
 
+/// Field used to order the installed-application list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AppSortKey {
+    #[default]
+    Name,
+    Publisher,
+    Version,
+    Size,
+    InstallDate,
+    Scope,
+}
+
+/// Direction of the installed-application sort.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SortDirection {
+    #[default]
+    Ascending,
+    Descending,
+}
+
+/// Sort field together with its direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SortSpec {
+    pub key: AppSortKey,
+    pub direction: SortDirection,
+}
+
+impl SortSpec {
+    pub const fn new(key: AppSortKey, direction: SortDirection) -> Self {
+        Self { key, direction }
+    }
+}
+
 /// Whether the application is registered for one user or for the whole machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

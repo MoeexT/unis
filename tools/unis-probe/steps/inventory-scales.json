@@ -1,0 +1,67 @@
+{
+  "about": "在 900×560 最小窗口下依次切换 100/125/150/200% 缩放，确认搜索框、列表与详情面板保持可见且互不重叠。使用内存假数据。",
+  "window": [900, 560],
+  "fixture": "inventory",
+  "steps": [
+    {
+      "control": { "windowScale": 1.0 },
+      "wait": 100,
+      "inspect": "layout",
+      "label": "scale-100",
+      "expect": {
+        "searchWidthMin": 100,
+        "listWidthMin": 100,
+        "listHeightMin": 100,
+        "detailsWidthMin": 200,
+        "detailsHeightMin": 300,
+        "overlap": false
+      },
+      "capture": "inventory-scale-100"
+    },
+    {
+      "control": { "windowScale": 1.25 },
+      "wait": 100,
+      "inspect": "layout",
+      "label": "scale-125",
+      "expect": {
+        "searchWidthMin": 100,
+        "listWidthMin": 100,
+        "listHeightMin": 100,
+        "detailsWidthMin": 200,
+        "detailsHeightMin": 300,
+        "overlap": false
+      },
+      "capture": "inventory-scale-125"
+    },
+    {
+      "control": { "windowScale": 1.5 },
+      "wait": 100,
+      "inspect": "layout",
+      "label": "scale-150",
+      "expect": {
+        "searchWidthMin": 100,
+        "listWidthMin": 100,
+        "listHeightMin": 100,
+        "detailsWidthMin": 200,
+        "detailsHeightMin": 300,
+        "overlap": false
+      },
+      "capture": "inventory-scale-150"
+    },
+    {
+      "control": { "windowScale": 2.0 },
+      "wait": 100,
+      "inspect": "layout",
+      "label": "scale-200",
+      "expect": {
+        "searchWidthMin": 100,
+        "listWidthMin": 100,
+        "listHeightMin": 100,
+        "detailsWidthMin": 200,
+        "detailsHeightMin": 300,
+        "overlap": false
+      },
+      "capture": "inventory-scale-200"
+    }
+  ]
+}
