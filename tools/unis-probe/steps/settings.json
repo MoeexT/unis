@@ -1,0 +1,104 @@
+{
+  "about": "设置弹窗与持久化：使用内存假设置后端验证打开设置、切换语言与主题、显示系统组件与更新、恢复默认设置、确认与 Esc 关闭后的焦点，以及 100/125/150/200% 缩放下的布局。不读写真实设置。",
+  "window": [900, 560],
+  "fixture": "settings",
+  "steps": [
+    {
+      "wait": 300,
+      "inspect": "inventory",
+      "label": "defaults",
+      "expect": {
+        "locale": "zh-CN",
+        "dark": false,
+        "rows": 2,
+        "includeSystemAndUpdates": false
+      }
+    },
+    {
+      "control": { "click": "open-settings" },
+      "wait": 200,
+      "capture": "settings-zh-light-900x560"
+    },
+    {
+      "control": { "click": "settings-language-en" },
+      "wait": 100,
+      "inspect": "inventory",
+      "label": "language-en",
+      "expect": { "locale": "en", "dark": false }
+    },
+    {
+      "control": { "click": "settings-theme-dark" },
+      "wait": 100,
+      "inspect": "inventory",
+      "label": "theme-dark",
+      "expect": { "locale": "en", "dark": true },
+      "capture": "settings-en-dark-900x560"
+    },
+    {
+      "control": { "click": "settings-show-system-and-updates" },
+      "wait": 100,
+      "inspect": "inventory",
+      "label": "system-shown",
+      "expect": {
+        "locale": "en",
+        "dark": true,
+        "rows": 4,
+        "includeSystemAndUpdates": true
+      }
+    },
+    {
+      "control": { "click": "settings-reset" },
+      "wait": 200,
+      "inspect": "inventory",
+      "label": "reset",
+      "expect": {
+        "locale": "zh-CN",
+        "dark": false,
+        "rows": 2,
+        "includeSystemAndUpdates": false
+      }
+    },
+    {
+      "control": { "click": "settings-done" },
+      "wait": 100,
+      "inspect": "inventory",
+      "label": "done",
+      "expect": { "focus": "search" }
+    },
+    {
+      "control": { "click": "open-settings" },
+      "wait": 200
+    },
+    {
+      "control": { "keys": ["escape"] },
+      "wait": 100,
+      "inspect": "inventory",
+      "label": "escape-closed",
+      "expect": { "focus": "search" }
+    },
+    {
+      "control": { "click": "open-settings" },
+      "wait": 200
+    },
+    {
+      "control": { "windowScale": 1.0 },
+      "wait": 100,
+      "capture": "settings-scale-100"
+    },
+    {
+      "control": { "windowScale": 1.25 },
+      "wait": 100,
+      "capture": "settings-scale-125"
+    },
+    {
+      "control": { "windowScale": 1.5 },
+      "wait": 100,
+      "capture": "settings-scale-150"
+    },
+    {
+      "control": { "windowScale": 2.0 },
+      "wait": 100,
+      "capture": "settings-scale-200"
+    }
+  ]
+}

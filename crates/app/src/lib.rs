@@ -9,6 +9,7 @@ pub mod icons;
 pub mod inventory;
 pub mod leftover;
 pub mod occupancy;
+pub mod settings;
 pub mod uninstall;
 
 pub use backup::{
@@ -36,6 +37,7 @@ pub use leftover::{
 pub use occupancy::{
     check_occupancy, check_occupancy_with, check_selected_occupancy, check_selected_occupancy_with,
 };
+pub use settings::{load_ui_settings, reset_ui_settings, save_ui_settings};
 pub use uninstall::{
     NoopUninstallObserver, UninstallObserver, describe_uninstall_command, execute_uninstall,
     execute_uninstall_system, plan_uninstall, resolve_target,

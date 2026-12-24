@@ -6,7 +6,7 @@
 
 | 位置 | 内容 | 何时写入 | 如何移除 |
 | --- | --- | --- | --- |
-| `%APPDATA%\unis\settings.json` | 设置与界面偏好 | 用户修改设置时 | 设置中重置，或自卸载时删除 |
+| `%APPDATA%\unis\settings.json` | 界面语言、主题、系统组件显示与列宽 | 用户修改设置时 | 设置中重置，或自卸载时删除 |
 | `%LOCALAPPDATA%\unis\logs\` | 诊断日志（去除用户路径与账户名，按大小轮转） | 运行时 | 自卸载时删除 |
 | `%LOCALAPPDATA%\unis\cache\` | 图标与程序目录缓存 | 枚举时 | 可随时删除；自卸载时删除 |
 | `%LOCALAPPDATA%\unis\backups\<id>\` | 清理前的文件隔离区与注册表导出 | 清理前 | 用户在界面中删除或还原 |

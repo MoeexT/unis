@@ -11,6 +11,7 @@ pub mod msi;
 pub mod occupancy;
 pub mod process;
 pub mod registry;
+pub mod settings;
 pub mod snapshot;
 
 pub use backup::{
@@ -36,6 +37,7 @@ pub use process::{
     TimeoutDecision, WindowsProcessRunner,
 };
 pub use registry::{UninstallEntry, UninstallRegistry, WindowsRegistry};
+pub use settings::{FileSettingsStore, SettingsStore, default_settings_path, settings_path_with};
 pub use snapshot::{SnapshotLimits, SnapshotSource, WindowsSnapshotSource};
 
 /// Whether this build targets Windows.
@@ -114,6 +116,10 @@ pub enum PlatformError {
     BackupRollbackIncomplete,
     #[error("registry backup or restore failed (Windows error {code})")]
     BackupRegistry { code: u32 },
+    #[error("the settings location is unavailable or invalid")]
+    SettingsUnavailable,
+    #[error("reading or writing settings failed")]
+    SettingsIo,
 }
 
 #[cfg(windows)]

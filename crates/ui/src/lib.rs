@@ -11,8 +11,8 @@ pub mod theme;
 pub use actions::{AppActions, SystemActions};
 pub use i18n::Locale;
 pub use inventory::{
-    IconSource, InventorySource, InventoryView, NoopIconSource, SystemIconSource,
-    SystemInventorySource,
+    IconSource, InventorySource, InventoryView, NoopIconSource, SettingsBackend, SystemIconSource,
+    SystemInventorySource, SystemSettingsBackend,
 };
 pub use leftover::LeftoverPreviewView;
 

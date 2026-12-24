@@ -7,12 +7,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, SelectionKey, Sizable as _, Theme, ThemeMode,
-    TitleBar,
+    ActiveTheme as _, Disableable as _, FocusTrapElement as _, Icon, SelectionKey, Sizable as _,
+    Theme, ThemeMode, TitleBar,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex,
     input::{Input, InputEvent, InputState},
+    radio::Radio,
     status_bar::StatusBar,
     table::{Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState},
     v_flex,
@@ -25,9 +26,9 @@ use unis_app::{
     describe_uninstall_command,
 };
 use unis_core::{
-    AppFilter, AppSortKey, AppSource, BackupSummary, ExitOutcome, InstallScope, InstalledApp,
-    JobState, SortDirection, SortSpec, UninstallMode, UninstallPlan, UninstallResult,
-    query_app_indices,
+    AppFilter, AppLanguage, AppSortKey, AppSource, BackupSummary, ColumnWidths, ExitOutcome,
+    InstallScope, InstalledApp, JobState, SortDirection, SortSpec, ThemePreference, UiSettings,
+    UninstallMode, UninstallPlan, UninstallResult, query_app_indices,
 };
 
 use crate::actions::{AppActions, SystemActions, UninstallProgress};
@@ -78,9 +79,56 @@ impl IconSource for SystemIconSource {
     }
 }
 
+/// Background persistence for user-interface settings.
+pub trait SettingsBackend: Send + Sync + 'static {
+    fn load(&self) -> Result<UiSettings, String>;
+    fn save(&self, settings: &UiSettings) -> Result<(), String>;
+    fn reset(&self) -> Result<(), String>;
+}
+
+/// Persists settings in `%APPDATA%\unis\settings.json` through the app layer.
+pub struct SystemSettingsBackend;
+
+impl SettingsBackend for SystemSettingsBackend {
+    fn load(&self) -> Result<UiSettings, String> {
+        unis_app::load_ui_settings().map_err(|error| error.to_string())
+    }
+
+    fn save(&self, settings: &UiSettings) -> Result<(), String> {
+        unis_app::save_ui_settings(settings).map_err(|error| error.to_string())
+    }
+
+    fn reset(&self) -> Result<(), String> {
+        unis_app::reset_ui_settings().map_err(|error| error.to_string())
+    }
+}
+
+#[cfg(test)]
+struct NoopSettingsBackend;
+
+#[cfg(test)]
+impl SettingsBackend for NoopSettingsBackend {
+    fn load(&self) -> Result<UiSettings, String> {
+        Ok(UiSettings::default())
+    }
+
+    fn save(&self, _settings: &UiSettings) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn reset(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 /// Main window content: toolbar, virtualized list, details, and status bar.
 pub struct InventoryView {
     locale: Locale,
+    default_locale: Locale,
+    settings: UiSettings,
+    settings_backend: Arc<dyn SettingsBackend>,
+    settings_revision: u64,
+    settings_error: Option<SettingsError>,
     source: Arc<dyn InventorySource>,
     icon_source: Arc<dyn IconSource>,
     actions: Arc<dyn AppActions>,
@@ -102,7 +150,27 @@ pub struct InventoryView {
     _icon_task: Option<Task<()>>,
     _flow_task: Option<Task<()>>,
     _backup_task: Option<Task<()>>,
+    _settings_load_task: Option<Task<()>>,
+    _settings_save_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsErrorKind {
+    Load,
+    Save,
+    Reset,
+}
+
+#[derive(Debug, Clone)]
+struct SettingsError {
+    kind: SettingsErrorKind,
+    detail: String,
+}
+
+enum SettingsWrite {
+    Save(UiSettings),
+    Reset,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,6 +196,7 @@ struct BackupListState {
 }
 
 enum Modal {
+    Settings,
     UninstallConfirm {
         app: Box<InstalledApp>,
         mode: UninstallMode,
@@ -198,15 +267,18 @@ enum CleanupFlowEvent {
 impl InventoryView {
     /// Create the production view backed by the real system inventory.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::new_with_sources(
+        Self::build(
             window,
             cx,
             Arc::new(SystemInventorySource),
             Arc::new(SystemIconSource),
+            Arc::new(SystemActions),
             Locale::preferred(),
+            Arc::new(SystemSettingsBackend),
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn new_with_sources(
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -224,6 +296,7 @@ impl InventoryView {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn new_with_actions(
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -232,11 +305,56 @@ impl InventoryView {
         actions: Arc<dyn AppActions>,
         locale: Locale,
     ) -> Self {
+        Self::build(
+            window,
+            cx,
+            source,
+            icon_source,
+            actions,
+            locale,
+            Arc::new(NoopSettingsBackend),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_settings(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        source: Arc<dyn InventorySource>,
+        icon_source: Arc<dyn IconSource>,
+        actions: Arc<dyn AppActions>,
+        locale: Locale,
+        settings_backend: Arc<dyn SettingsBackend>,
+    ) -> Self {
+        Self::build(
+            window,
+            cx,
+            source,
+            icon_source,
+            actions,
+            locale,
+            settings_backend,
+        )
+    }
+
+    fn build(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        source: Arc<dyn InventorySource>,
+        icon_source: Arc<dyn IconSource>,
+        actions: Arc<dyn AppActions>,
+        locale: Locale,
+        settings_backend: Arc<dyn SettingsBackend>,
+    ) -> Self {
+        let default_locale = locale;
+        let settings = UiSettings::default();
         let strings = locale.strings();
         let search = cx
             .new(|cx| InputState::new(window, cx).placeholder(strings.search_placeholder.clone()));
         let table = cx.new(|cx| {
-            TableState::new(AppTable::new(locale), window, cx)
+            let mut delegate = AppTable::new(locale);
+            delegate.set_column_widths(settings.column_widths);
+            TableState::new(delegate, window, cx)
                 .sortable(true)
                 .col_movable(false)
                 .col_resizable(true)
@@ -279,12 +397,26 @@ impl InventoryView {
                     this.selected_id = None;
                     cx.notify();
                 }
+                TableEvent::ColumnWidthsChanged(widths) => {
+                    this.apply_column_widths(widths, cx);
+                }
                 _ => {}
             },
         );
+        let appearance_subscription = cx.observe_window_appearance(window, |this, window, cx| {
+            if this.settings.theme == ThemePreference::System {
+                apply_theme_preference(ThemePreference::System, Some(window), cx);
+                cx.notify();
+            }
+        });
 
         let mut view = Self {
             locale,
+            default_locale,
+            settings,
+            settings_backend,
+            settings_revision: 0,
+            settings_error: None,
             source,
             icon_source,
             actions,
@@ -306,8 +438,15 @@ impl InventoryView {
             _icon_task: None,
             _flow_task: None,
             _backup_task: None,
-            _subscriptions: vec![search_subscription, table_subscription],
+            _settings_load_task: None,
+            _settings_save_task: None,
+            _subscriptions: vec![
+                search_subscription,
+                table_subscription,
+                appearance_subscription,
+            ],
         };
+        view.load_settings(window, cx);
         view.reload(cx);
         view.refresh_backups(cx);
         view.search.update(cx, |input, cx| {
@@ -460,10 +599,72 @@ impl InventoryView {
         };
     }
 
-    fn toggle_locale(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.locale = self.locale.toggled();
-        let locale = self.locale;
-        let placeholder = self.locale.strings().search_placeholder.clone();
+    fn load_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let backend = self.settings_backend.clone();
+        let revision = self.settings_revision;
+        let task = cx
+            .background_executor()
+            .spawn(async move { backend.load() });
+        self._settings_load_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                if view.settings_revision != revision {
+                    return;
+                }
+                match result {
+                    Ok(settings) => {
+                        view.settings_error = None;
+                        view.apply_settings(settings, window, cx);
+                    }
+                    Err(detail) => {
+                        view.settings_error = Some(SettingsError {
+                            kind: SettingsErrorKind::Load,
+                            detail,
+                        });
+                        cx.notify();
+                    }
+                }
+            });
+        }));
+    }
+
+    fn apply_settings(
+        &mut self,
+        settings: UiSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let settings = settings.normalized();
+        let locale = settings
+            .language
+            .map(Locale::from)
+            .unwrap_or(self.default_locale);
+        let filter_changed =
+            self.settings.include_system_and_updates != settings.include_system_and_updates;
+        let widths_changed = self.settings.column_widths != settings.column_widths;
+        self.settings = settings;
+        self.update_locale(locale, window, cx);
+        apply_theme_preference(self.settings.theme, Some(window), cx);
+        self.filter.include_system_and_updates = self.settings.include_system_and_updates;
+        if filter_changed {
+            self.rebuild_rows(cx);
+        }
+        if widths_changed {
+            let widths = self.settings.column_widths;
+            self.table.update(cx, |table, cx| {
+                table.delegate_mut().set_column_widths(widths);
+                table.refresh(cx);
+            });
+        }
+        cx.notify();
+    }
+
+    fn update_locale(&mut self, locale: Locale, window: &mut Window, cx: &mut Context<Self>) {
+        if self.locale == locale {
+            return;
+        }
+        self.locale = locale;
+        let placeholder = locale.strings().search_placeholder.clone();
         self.search.update(cx, |input, cx| {
             input.set_placeholder(placeholder, window, cx);
         });
@@ -477,23 +678,147 @@ impl InventoryView {
         cx.notify();
     }
 
+    fn set_language_preference(
+        &mut self,
+        language: AppLanguage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.language = Some(language);
+        self.update_locale(Locale::from(language), window, cx);
+        self.note_settings_changed(cx);
+    }
+
+    fn set_theme_preference(
+        &mut self,
+        theme: ThemePreference,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.theme = theme;
+        apply_theme_preference(theme, Some(window), cx);
+        self.note_settings_changed(cx);
+    }
+
+    fn set_include_system_and_updates(&mut self, checked: bool, cx: &mut Context<Self>) {
+        if self.filter.include_system_and_updates == checked
+            && self.settings.include_system_and_updates == checked
+        {
+            return;
+        }
+        self.filter.include_system_and_updates = checked;
+        self.settings.include_system_and_updates = checked;
+        self.rebuild_rows(cx);
+        self.note_settings_changed(cx);
+    }
+
+    fn apply_column_widths(&mut self, widths: &[Pixels], cx: &mut Context<Self>) {
+        let Some(updated) = column_widths_from_pixels(widths) else {
+            return;
+        };
+        if updated == self.settings.column_widths {
+            return;
+        }
+        let needs_refresh = widths
+            .iter()
+            .zip(updated.to_array())
+            .any(|(width, normalized)| pixel_to_width(*width) != normalized);
+        self.settings.column_widths = updated;
+        self.table.update(cx, |table, cx| {
+            table.delegate_mut().set_column_widths(updated);
+            if needs_refresh {
+                table.refresh(cx);
+            }
+        });
+        self.note_settings_changed(cx);
+    }
+
+    fn reset_column_widths(&mut self, cx: &mut Context<Self>) {
+        let defaults = ColumnWidths::default();
+        if self.settings.column_widths == defaults {
+            return;
+        }
+        self.settings.column_widths = defaults;
+        self.table.update(cx, |table, cx| {
+            table.delegate_mut().set_column_widths(defaults);
+            table.refresh(cx);
+        });
+        self.note_settings_changed(cx);
+    }
+
+    fn reset_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_settings(UiSettings::default(), window, cx);
+        self.settings_revision = self.settings_revision.wrapping_add(1);
+        self.enqueue_settings_write(SettingsWrite::Reset, cx);
+        cx.notify();
+    }
+
+    fn note_settings_changed(&mut self, cx: &mut Context<Self>) {
+        self.settings_revision = self.settings_revision.wrapping_add(1);
+        let snapshot = self.settings.clone();
+        self.enqueue_settings_write(SettingsWrite::Save(snapshot), cx);
+        cx.notify();
+    }
+
+    fn enqueue_settings_write(&mut self, write: SettingsWrite, cx: &mut Context<Self>) {
+        let previous = self._settings_save_task.take();
+        let backend = self.settings_backend.clone();
+        self._settings_save_task = Some(cx.spawn(async move |this, cx| {
+            if let Some(previous) = previous {
+                previous.await;
+            }
+            let task = cx.background_executor().spawn(async move {
+                match write {
+                    SettingsWrite::Save(settings) => backend
+                        .save(&settings)
+                        .map_err(|detail| (SettingsErrorKind::Save, detail)),
+                    SettingsWrite::Reset => backend
+                        .reset()
+                        .map_err(|detail| (SettingsErrorKind::Reset, detail)),
+                }
+            });
+            let result = task.await;
+            let _ = this.update(cx, |view, cx| {
+                match result {
+                    Ok(()) => view.settings_error = None,
+                    Err((kind, detail)) => {
+                        view.settings_error = Some(SettingsError { kind, detail });
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn toggle_locale(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = self.locale.toggled();
+        self.set_language_preference(next.into(), window, cx);
+    }
+
     fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let next = if cx.theme().is_dark() {
-            ThemeMode::Light
+            ThemePreference::Light
         } else {
-            ThemeMode::Dark
+            ThemePreference::Dark
         };
-        Theme::change(next, Some(window), cx);
-        cx.notify();
+        self.set_theme_preference(next, window, cx);
     }
 
     fn clear_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.filter.query.clear();
+        let include_changed =
+            self.filter.include_system_and_updates || self.settings.include_system_and_updates;
         self.filter.include_system_and_updates = false;
+        if include_changed {
+            self.settings.include_system_and_updates = false;
+        }
         self.search.update(cx, |input, cx| {
             input.set_value("", window, cx);
         });
         self.rebuild_rows(cx);
+        if include_changed {
+            self.note_settings_changed(cx);
+        }
         self.search.update(cx, |input, cx| {
             input.focus(window, cx);
         });
@@ -504,6 +829,12 @@ impl InventoryView {
         self.search.update(cx, |input, cx| {
             input.focus(window, cx);
         });
+        cx.notify();
+    }
+
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.modal = Some(Modal::Settings);
+        self.modal_focus.focus(window, cx);
         cx.notify();
     }
 
@@ -1221,6 +1552,17 @@ impl InventoryView {
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.toggle_theme(window, cx);
                                 })),
+                        )
+                        .child(
+                            Button::new("open-settings")
+                                .ghost()
+                                .small()
+                                .icon(IconName::Settings)
+                                .tooltip(strings.settings_tooltip.clone())
+                                .accessibility_label(strings.settings.clone())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_settings(window, cx);
+                                })),
                         ),
                 ),
         )
@@ -1274,9 +1616,7 @@ impl InventoryView {
                     .label(strings.show_system_and_updates.clone())
                     .checked(self.filter.include_system_and_updates)
                     .on_click(cx.listener(|this, checked, _window, cx| {
-                        this.filter.include_system_and_updates = *checked;
-                        this.rebuild_rows(cx);
-                        cx.notify();
+                        this.set_include_system_and_updates(*checked, cx);
                     })),
             )
             .child(div().flex_1())
@@ -1880,6 +2220,7 @@ impl InventoryView {
         let modal = self.modal.as_ref()?;
         let tokens = theme::tokens(cx);
         let (width, card): (Pixels, AnyElement) = match modal {
+            Modal::Settings => (px(560.), self.render_settings_modal(strings, &tokens, cx)),
             Modal::UninstallConfirm { app, mode, plan } => (
                 px(520.),
                 self.render_uninstall_confirm(app, *mode, plan.as_ref(), strings, &tokens, cx),
@@ -1998,7 +2339,184 @@ impl InventoryView {
                         .flex_col()
                         .child(card),
                 )
+                .focus_trap("modal-backdrop", &self.modal_focus)
                 .into_any_element(),
+        )
+    }
+
+    fn render_settings_modal(
+        &self,
+        strings: &'static Strings,
+        tokens: &theme::Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut body = v_flex().w_full().gap(metrics::SPACE_4).child(
+            div()
+                .text_size(metrics::FONT_SM)
+                .text_color(tokens.text_muted)
+                .child(strings.settings_intro.clone()),
+        );
+        if let Some(error) = &self.settings_error {
+            let template = match error.kind {
+                SettingsErrorKind::Load => &strings.settings_load_error,
+                SettingsErrorKind::Save => &strings.settings_save_error,
+                SettingsErrorKind::Reset => &strings.settings_reset_error,
+            };
+            body = body.child(
+                h_flex()
+                    .id("settings-error")
+                    .test_support()
+                    .w_full()
+                    .items_start()
+                    .gap(metrics::SPACE_2)
+                    .rounded(metrics::RADIUS_MD)
+                    .border_1()
+                    .border_color(tokens.danger)
+                    .bg(tokens.muted)
+                    .px(metrics::SPACE_3)
+                    .py(metrics::SPACE_2)
+                    .child(
+                        Icon::new(IconName::TriangleAlert)
+                            .with_size(metrics::ICON_SM)
+                            .text_color(tokens.danger),
+                    )
+                    .child(div().flex_1().min_w_0().text_size(metrics::FONT_SM).child(
+                        Strings::fill(template, &[("detail", error.detail.as_str())]),
+                    )),
+            );
+        }
+
+        let language_controls = h_flex()
+            .flex_wrap()
+            .gap(metrics::SPACE_4)
+            .child(
+                Radio::new("settings-language-zh")
+                    .label(strings.language_zh_cn.clone())
+                    .checked(self.locale == Locale::ZhCn)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.set_language_preference(AppLanguage::ZhCn, window, cx);
+                    })),
+            )
+            .child(
+                Radio::new("settings-language-en")
+                    .label(strings.language_en.clone())
+                    .checked(self.locale == Locale::En)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.set_language_preference(AppLanguage::En, window, cx);
+                    })),
+            )
+            .into_any_element();
+        body = body.child(settings_section(
+            strings.settings_language.clone(),
+            strings.settings_language_hint.clone(),
+            language_controls,
+            tokens,
+        ));
+
+        let theme_controls = h_flex()
+            .flex_wrap()
+            .gap(metrics::SPACE_4)
+            .child(
+                Radio::new("settings-theme-system")
+                    .label(strings.theme_system.clone())
+                    .checked(self.settings.theme == ThemePreference::System)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.set_theme_preference(ThemePreference::System, window, cx);
+                    })),
+            )
+            .child(
+                Radio::new("settings-theme-light")
+                    .label(strings.theme_light.clone())
+                    .checked(self.settings.theme == ThemePreference::Light)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.set_theme_preference(ThemePreference::Light, window, cx);
+                    })),
+            )
+            .child(
+                Radio::new("settings-theme-dark")
+                    .label(strings.theme_dark.clone())
+                    .checked(self.settings.theme == ThemePreference::Dark)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.set_theme_preference(ThemePreference::Dark, window, cx);
+                    })),
+            )
+            .into_any_element();
+        body = body.child(settings_section(
+            strings.settings_theme.clone(),
+            strings.settings_theme_hint.clone(),
+            theme_controls,
+            tokens,
+        ));
+
+        let list_controls = Checkbox::new("settings-show-system-and-updates")
+            .label(strings.show_system_and_updates.clone())
+            .checked(self.settings.include_system_and_updates)
+            .on_click(cx.listener(|this, checked, _window, cx| {
+                this.set_include_system_and_updates(*checked, cx);
+            }))
+            .into_any_element();
+        body = body.child(settings_section(
+            strings.settings_list.clone(),
+            strings.settings_show_system_hint.clone(),
+            list_controls,
+            tokens,
+        ));
+
+        let column_controls = h_flex()
+            .w_full()
+            .justify_end()
+            .child(
+                Button::new("settings-reset-columns")
+                    .outline()
+                    .xsmall()
+                    .icon(IconName::RefreshCw)
+                    .label(strings.settings_reset_columns.clone())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.reset_column_widths(cx);
+                    })),
+            )
+            .into_any_element();
+        body = body.child(settings_section(
+            strings.settings_columns.clone(),
+            strings.settings_columns_hint.clone(),
+            column_controls,
+            tokens,
+        ));
+
+        let footer = h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap(metrics::SPACE_2)
+            .child(
+                Button::new("settings-reset")
+                    .outline()
+                    .small()
+                    .label(strings.settings_reset.clone())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.reset_settings(window, cx);
+                    })),
+            )
+            .child(
+                Button::new("settings-done")
+                    .primary()
+                    .small()
+                    .label(strings.settings_done.clone())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_modal(window, cx);
+                    })),
+            )
+            .into_any_element();
+        modal_frame(
+            strings.settings.clone(),
+            IconName::Settings,
+            tokens.accent,
+            tokens,
+            true,
+            strings.close.clone(),
+            scroll_body(body.into_any_element(), tokens),
+            footer,
+            cx,
         )
     }
 
@@ -3387,6 +3905,34 @@ fn supports_silent_uninstall(app: &InstalledApp) -> bool {
             .is_some_and(|value| !value.trim().is_empty())
 }
 
+fn apply_theme_preference(preference: ThemePreference, window: Option<&mut Window>, cx: &mut App) {
+    match preference {
+        ThemePreference::System => Theme::sync_system_appearance(window, cx),
+        ThemePreference::Light => Theme::change(ThemeMode::Light, window, cx),
+        ThemePreference::Dark => Theme::change(ThemeMode::Dark, window, cx),
+    }
+}
+
+fn pixel_to_width(pixels: Pixels) -> u16 {
+    let value = f32::from(pixels);
+    if !value.is_finite() {
+        0
+    } else {
+        value.round().clamp(0., f32::from(u16::MAX)) as u16
+    }
+}
+
+fn column_widths_from_pixels(widths: &[Pixels]) -> Option<ColumnWidths> {
+    if widths.len() < COLUMNS.len() {
+        return None;
+    }
+    let mut values = [0_u16; 5];
+    for (slot, width) in values.iter_mut().zip(widths) {
+        *slot = pixel_to_width(*width);
+    }
+    Some(ColumnWidths::from_array(values).clamped())
+}
+
 fn notice_presentation(tone: NoticeTone, tokens: &theme::Tokens) -> (IconName, Hsla) {
     match tone {
         NoticeTone::Info => (IconName::Info, tokens.accent),
@@ -3665,6 +4211,41 @@ fn modal_frame(
         .into_any_element()
 }
 
+fn settings_section(
+    title: String,
+    hint: String,
+    controls: AnyElement,
+    tokens: &theme::Tokens,
+) -> AnyElement {
+    v_flex()
+        .w_full()
+        .gap(metrics::SPACE_2)
+        .child(
+            div()
+                .text_size(metrics::FONT_SM)
+                .font_semibold()
+                .child(title),
+        )
+        .child(
+            v_flex()
+                .w_full()
+                .gap(metrics::SPACE_2)
+                .rounded(metrics::RADIUS_MD)
+                .border_1()
+                .border_color(tokens.border)
+                .px(metrics::SPACE_3)
+                .py(metrics::SPACE_3)
+                .child(
+                    div()
+                        .text_size(metrics::FONT_XS)
+                        .text_color(tokens.text_muted)
+                        .child(hint),
+                )
+                .child(controls),
+        )
+        .into_any_element()
+}
+
 fn detail_field(
     label: String,
     value: impl IntoElement,
@@ -3750,6 +4331,7 @@ fn texture_from_icon(icon: &AppIcon) -> Option<Arc<RenderImage>> {
 /// Table delegate over an immutable snapshot, keeping only visible indices.
 pub(crate) struct AppTable {
     locale: Locale,
+    column_widths: ColumnWidths,
     snapshot: Arc<[InstalledApp]>,
     icons: Arc<BTreeMap<String, Arc<RenderImage>>>,
     rows: Vec<usize>,
@@ -3762,6 +4344,7 @@ impl AppTable {
     fn new(locale: Locale) -> Self {
         Self {
             locale,
+            column_widths: ColumnWidths::default(),
             snapshot: Arc::from(Vec::new().into_boxed_slice()),
             icons: Arc::new(BTreeMap::new()),
             rows: Vec::new(),
@@ -3773,6 +4356,10 @@ impl AppTable {
 
     fn set_locale(&mut self, locale: Locale) {
         self.locale = locale;
+    }
+
+    fn set_column_widths(&mut self, widths: ColumnWidths) {
+        self.column_widths = widths.clamped();
     }
 
     fn set_icons(&mut self, icons: Arc<BTreeMap<String, Arc<RenderImage>>>) {
@@ -3833,6 +4420,17 @@ impl AppTable {
         self.rebuild_rows();
     }
 
+    fn column_width(&self, col: usize) -> Pixels {
+        let widths = self.column_widths.clamped();
+        px(f32::from(match col {
+            0 => widths.name,
+            1 => widths.publisher,
+            2 => widths.version,
+            3 => widths.size,
+            _ => widths.install_date,
+        }))
+    }
+
     fn cell_text(&self, row: usize, col: usize) -> Option<SharedString> {
         let app = self.app_at(row)?;
         let strings = self.locale.strings();
@@ -3872,25 +4470,30 @@ impl TableDelegate for AppTable {
         let sort = self.sort_indicator(key);
         match col {
             0 => Column::new("name", strings.col_name.clone())
-                .width(metrics::COL_NAME)
+                .width(self.column_width(0))
                 .min_width(metrics::COL_NAME_MIN)
+                .max_width(metrics::COL_NAME_MAX)
                 .sort(sort),
             1 => Column::new("publisher", strings.col_publisher.clone())
-                .width(metrics::COL_PUBLISHER)
+                .width(self.column_width(1))
                 .min_width(metrics::COL_PUBLISHER_MIN)
+                .max_width(metrics::COL_PUBLISHER_MAX)
                 .sort(sort),
             2 => Column::new("version", strings.col_version.clone())
-                .width(metrics::COL_VERSION)
+                .width(self.column_width(2))
                 .min_width(metrics::COL_VERSION_MIN)
+                .max_width(metrics::COL_VERSION_MAX)
                 .sort(sort),
             3 => Column::new("size", strings.col_size.clone())
-                .width(metrics::COL_SIZE)
+                .width(self.column_width(3))
                 .min_width(metrics::COL_SIZE_MIN)
+                .max_width(metrics::COL_SIZE_MAX)
                 .text_right()
                 .sort(sort),
             _ => Column::new("install_date", strings.col_install_date.clone())
-                .width(metrics::COL_INSTALL_DATE)
+                .width(self.column_width(4))
                 .min_width(metrics::COL_INSTALL_DATE_MIN)
+                .max_width(metrics::COL_INSTALL_DATE_MAX)
                 .sort(sort),
         }
     }
@@ -4106,18 +4709,19 @@ mod headless_tests {
         RestoreReport,
     };
     use unis_core::{
-        AppSource, BackupEntry, BackupManifest, BackupPayload, BackupSummary, ClassifiedLeftover,
-        ExitOutcome, InstallScope, InstalledApp, LeftoverCandidate, LeftoverClass, LeftoverReason,
-        LeftoverReport, LeftoverSource, LeftoverTarget, OwnershipEvidence, PathFacts,
-        PlannedUninstallCommand, RegistryHive, RegistryKeyRef, RegistryView, UninstallMode,
-        UninstallPlan, UninstallResult, UninstallSnapshot,
+        AppLanguage, AppSource, BackupEntry, BackupManifest, BackupPayload, BackupSummary,
+        ClassifiedLeftover, ColumnWidths, ExitOutcome, InstallScope, InstalledApp,
+        LeftoverCandidate, LeftoverClass, LeftoverReason, LeftoverReport, LeftoverSource,
+        LeftoverTarget, OwnershipEvidence, PathFacts, PlannedUninstallCommand, RegistryHive,
+        RegistryKeyRef, RegistryView, ThemePreference, UiSettings, UninstallMode, UninstallPlan,
+        UninstallResult, UninstallSnapshot,
     };
 
     use crate::actions::{AppActions, UninstallProgress};
 
     use super::{
         CleanupState, IconSource, InventorySource, InventoryView, Locale, Modal, NoopIconSource,
-        NoticeTone, bind_keys, cleanup_cancelled_message, texture_from_icon,
+        NoticeTone, SettingsBackend, bind_keys, cleanup_cancelled_message, texture_from_icon,
     };
 
     struct FakeSource {
@@ -4584,6 +5188,108 @@ mod headless_tests {
         })
     }
 
+    struct MemorySettingsState {
+        load: Result<UiSettings, String>,
+        saves: Vec<UiSettings>,
+        resets: usize,
+        save_error: Option<String>,
+    }
+
+    struct MemorySettingsBackend {
+        state: Mutex<MemorySettingsState>,
+    }
+
+    impl MemorySettingsBackend {
+        fn with_settings(settings: UiSettings) -> Self {
+            Self {
+                state: Mutex::new(MemorySettingsState {
+                    load: Ok(settings),
+                    saves: Vec::new(),
+                    resets: 0,
+                    save_error: None,
+                }),
+            }
+        }
+
+        fn default() -> Self {
+            Self::with_settings(UiSettings::default())
+        }
+
+        fn failing_load(error: &str) -> Self {
+            Self {
+                state: Mutex::new(MemorySettingsState {
+                    load: Err(error.to_string()),
+                    saves: Vec::new(),
+                    resets: 0,
+                    save_error: None,
+                }),
+            }
+        }
+
+        fn set_save_error(&self, error: Option<&str>) {
+            self.state.lock().save_error = error.map(str::to_string);
+        }
+
+        fn last_saved(&self) -> Option<UiSettings> {
+            self.state.lock().saves.last().cloned()
+        }
+
+        fn saved(&self) -> Vec<UiSettings> {
+            self.state.lock().saves.clone()
+        }
+
+        fn resets(&self) -> usize {
+            self.state.lock().resets
+        }
+    }
+
+    impl SettingsBackend for MemorySettingsBackend {
+        fn load(&self) -> Result<UiSettings, String> {
+            self.state.lock().load.clone()
+        }
+
+        fn save(&self, settings: &UiSettings) -> Result<(), String> {
+            let mut state = self.state.lock();
+            if let Some(error) = &state.save_error {
+                return Err(error.clone());
+            }
+            state.saves.push(settings.clone().normalized());
+            Ok(())
+        }
+
+        fn reset(&self) -> Result<(), String> {
+            self.state.lock().resets += 1;
+            Ok(())
+        }
+    }
+
+    fn open_view_with_settings(
+        cx: &mut TestAppContext,
+        source: FakeSource,
+        actions: Arc<FakeActions>,
+        locale: Locale,
+        settings: Arc<MemorySettingsBackend>,
+    ) -> (
+        gpui_kit::Entity<InventoryView>,
+        &mut gpui_kit::VisualTestContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            bind_keys(cx);
+        });
+        cx.add_window_view(move |window, cx| {
+            InventoryView::new_with_settings(
+                window,
+                cx,
+                Arc::new(source),
+                Arc::new(NoopIconSource),
+                actions,
+                locale,
+                settings,
+            )
+        })
+    }
+
     struct FakeIconSource {
         icons: Vec<AppIcon>,
     }
@@ -4776,6 +5482,444 @@ mod headless_tests {
             window.render_frame(cx);
         });
         cx.update(|_, cx| assert!(!cx.theme().is_dark()));
+    }
+
+    #[gpui_kit::test]
+    fn loads_saved_settings_and_applies_them(cx: &mut TestAppContext) {
+        let backend = Arc::new(MemorySettingsBackend::with_settings(UiSettings {
+            language: Some(AppLanguage::En),
+            theme: ThemePreference::Dark,
+            include_system_and_updates: true,
+            column_widths: ColumnWidths::from_array([320, 210, 140, 100, 150]),
+        }));
+        let (view, cx) = open_view_with_settings(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            Arc::new(FakeActions::new()),
+            Locale::ZhCn,
+            backend.clone(),
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|_, cx| assert!(cx.theme().is_dark()));
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.locale, Locale::En);
+            assert_eq!(view.settings.language, Some(AppLanguage::En));
+            assert_eq!(view.settings.theme, ThemePreference::Dark);
+            assert!(view.filter.include_system_and_updates);
+            let table = view.table.read(cx);
+            assert_eq!(table.delegate().rows_count(cx), 4);
+            assert_eq!(table.col_width(0), Some(px(320.)));
+            assert_eq!(table.col_width(1), Some(px(210.)));
+            assert_eq!(table.col_width(4), Some(px(150.)));
+            assert_eq!(
+                view.search.read(cx).presentation().placeholder().as_ref(),
+                "Search name, publisher, version, or location"
+            );
+        });
+        assert!(
+            backend.saved().is_empty(),
+            "loading settings must not rewrite the file"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn settings_dialog_updates_persists_and_resets_preferences(cx: &mut TestAppContext) {
+        let backend = Arc::new(MemorySettingsBackend::default());
+        let (view, cx) = open_view_with_settings(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            Arc::new(FakeActions::new()),
+            Locale::ZhCn,
+            backend.clone(),
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|window, cx| {
+            window.click("open-settings", cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, _| {
+            assert!(matches!(view.modal, Some(Modal::Settings)));
+        });
+        cx.update(|window, _| {
+            for id in [
+                "settings-language-zh",
+                "settings-language-en",
+                "settings-theme-system",
+                "settings-theme-light",
+                "settings-theme-dark",
+                "settings-show-system-and-updates",
+                "settings-reset-columns",
+                "settings-reset",
+                "settings-done",
+            ] {
+                assert!(window.try_find(id).is_some(), "{id} is missing");
+            }
+        });
+
+        cx.update(|window, cx| {
+            window.click("settings-language-en", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert_eq!(view.locale, Locale::En));
+        assert_eq!(
+            backend.last_saved().and_then(|settings| settings.language),
+            Some(AppLanguage::En)
+        );
+
+        cx.update(|window, cx| {
+            window.click("settings-theme-dark", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| assert!(cx.theme().is_dark()));
+        assert_eq!(
+            backend.last_saved().map(|settings| settings.theme),
+            Some(ThemePreference::Dark)
+        );
+
+        cx.update(|window, cx| {
+            window.click("settings-show-system-and-updates", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert!(view.filter.include_system_and_updates);
+            assert_eq!(view.table.read(cx).delegate().rows_count(cx), 4);
+        });
+        assert_eq!(
+            backend
+                .last_saved()
+                .map(|settings| settings.include_system_and_updates),
+            Some(true)
+        );
+
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.apply_column_widths(&[px(340.), px(220.), px(120.), px(100.), px(130.)], cx);
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            backend
+                .last_saved()
+                .map(|settings| settings.column_widths.to_array()),
+            Some([340, 220, 120, 100, 130])
+        );
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            window.click("settings-reset-columns", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            backend.last_saved().map(|settings| settings.column_widths),
+            Some(ColumnWidths::default())
+        );
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.table.read(cx).col_width(0), Some(px(260.)));
+        });
+
+        cx.update(|window, cx| {
+            window.click("settings-reset", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| assert!(!cx.theme().is_dark()));
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.locale, Locale::ZhCn);
+            assert_eq!(view.settings, UiSettings::default());
+            assert!(!view.filter.include_system_and_updates);
+            assert_eq!(view.table.read(cx).delegate().rows_count(cx), 2);
+            assert!(matches!(view.modal, Some(Modal::Settings)));
+            assert!(view.settings_error.is_none());
+        });
+        assert_eq!(backend.resets(), 1);
+
+        cx.update(|window, cx| {
+            window.click("settings-done", cx);
+            window.render_frame(cx);
+        });
+        cx.update(|window, cx| {
+            view.read_with(cx, |view, cx| {
+                assert!(view.modal.is_none());
+                assert!(view.search.read(cx).focus_handle(cx).is_focused(window));
+            });
+        });
+    }
+
+    #[gpui_kit::test]
+    fn title_bar_and_toolbar_changes_are_saved(cx: &mut TestAppContext) {
+        let backend = Arc::new(MemorySettingsBackend::default());
+        let (view, cx) = open_view_with_settings(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            Arc::new(FakeActions::new()),
+            Locale::ZhCn,
+            backend.clone(),
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+
+        cx.update(|window, cx| {
+            window.click("language-toggle", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            backend.last_saved().and_then(|settings| settings.language),
+            Some(AppLanguage::En)
+        );
+
+        cx.update(|window, cx| {
+            window.click("theme-toggle", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            backend.last_saved().map(|settings| settings.theme),
+            Some(ThemePreference::Dark)
+        );
+
+        cx.update(|window, cx| {
+            window.click("show-system-and-updates", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            backend
+                .last_saved()
+                .map(|settings| settings.include_system_and_updates),
+            Some(true)
+        );
+        cx.update(|window, cx| {
+            window.click("show-system-and-updates", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert!(!view.filter.include_system_and_updates);
+            assert_eq!(view.table.read(cx).delegate().rows_count(cx), 2);
+        });
+        assert_eq!(
+            backend
+                .last_saved()
+                .map(|settings| settings.include_system_and_updates),
+            Some(false)
+        );
+    }
+
+    #[gpui_kit::test]
+    fn column_widths_are_clamped_and_persisted(cx: &mut TestAppContext) {
+        let backend = Arc::new(MemorySettingsBackend::default());
+        let (view, cx) = open_view_with_settings(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            Arc::new(FakeActions::new()),
+            Locale::En,
+            backend.clone(),
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.apply_column_widths(&[px(9_999.), px(-5.), px(120.), px(100.), px(130.)], cx);
+            });
+        });
+        cx.run_until_parked();
+        let saved = backend.last_saved().expect("widths saved");
+        assert_eq!(saved.column_widths.to_array(), [600, 100, 120, 100, 130]);
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.settings.column_widths.to_array(),
+                [600, 100, 120, 100, 130]
+            );
+            let table = view.table.read(cx);
+            assert_eq!(table.col_width(0), Some(px(600.)));
+            assert_eq!(table.col_width(1), Some(px(100.)));
+        });
+
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.apply_column_widths(&[px(300.), px(200.), px(120.), px(100.), px(130.)], cx);
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            backend
+                .last_saved()
+                .map(|settings| settings.column_widths.to_array()),
+            Some([300, 200, 120, 100, 130])
+        );
+    }
+
+    #[gpui_kit::test]
+    fn settings_errors_fall_back_without_blocking_the_interface(cx: &mut TestAppContext) {
+        let backend = Arc::new(MemorySettingsBackend::failing_load("settings unreadable"));
+        let (view, cx) = open_view_with_settings(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            Arc::new(FakeActions::new()),
+            Locale::En,
+            backend.clone(),
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.locale, Locale::En);
+            assert!(view.settings_error.is_some());
+            assert_eq!(view.table.read(cx).delegate().rows_count(cx), 2);
+        });
+        cx.update(|window, cx| {
+            window.click("open-settings", cx);
+            window.render_frame(cx);
+        });
+        cx.update(|window, _| assert!(window.try_find("settings-error").is_some()));
+        cx.update(|window, cx| {
+            window.click("modal-close", cx);
+            window.render_frame(cx);
+        });
+
+        backend.set_save_error(Some("access denied"));
+        cx.update(|window, cx| {
+            window.click("theme-toggle", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|_, cx| assert!(cx.theme().is_dark()));
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.settings.theme, ThemePreference::Dark);
+            assert!(view.settings_error.is_some());
+        });
+        cx.update(|window, cx| {
+            window.click("open-settings", cx);
+            window.render_frame(cx);
+        });
+        cx.update(|window, _| assert!(window.try_find("settings-error").is_some()));
+
+        backend.set_save_error(None);
+        cx.update(|window, cx| {
+            window.click("settings-theme-light", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.settings.theme, ThemePreference::Light);
+            assert!(view.settings_error.is_none());
+            assert!(matches!(view.modal, Some(Modal::Settings)));
+            assert!(view.table.read(cx).delegate().rows_count(cx) == 2);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn escape_closes_settings_and_traps_focus(cx: &mut TestAppContext) {
+        let backend = Arc::new(MemorySettingsBackend::default());
+        let (view, cx) = open_view_with_settings(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            Arc::new(FakeActions::new()),
+            Locale::En,
+            backend,
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|window, cx| {
+            window.click("open-settings", cx);
+            window.render_frame(cx);
+        });
+        for _ in 0..8 {
+            cx.simulate_keystrokes("tab");
+        }
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(
+                !view
+                    .read(cx)
+                    .search
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window),
+                "focus must not escape to the background while settings are open"
+            );
+        });
+        cx.simulate_keystrokes("escape");
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|window, cx| {
+            view.read_with(cx, |view, cx| {
+                assert!(view.modal.is_none());
+                assert!(view.search.read(cx).focus_handle(cx).is_focused(window));
+            });
+        });
+    }
+
+    #[gpui_kit::test]
+    fn settings_dialog_fits_at_supported_scales(cx: &mut TestAppContext) {
+        let backend = Arc::new(MemorySettingsBackend::default());
+        let (view, cx) = open_view_with_settings(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            Arc::new(FakeActions::new()),
+            Locale::En,
+            backend,
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|window, cx| {
+            window.click("open-settings", cx);
+            window.render_frame(cx);
+        });
+        let handle = cx.windows()[0];
+        for (locale_id, expected_locale) in [
+            ("settings-language-en", Locale::En),
+            ("settings-language-zh", Locale::ZhCn),
+        ] {
+            cx.simulate_window_scale_factor_change(handle, 1.0);
+            cx.simulate_window_resize(handle, size(px(900.), px(560.)));
+            cx.update(|window, cx| {
+                window.render_frame(cx);
+                window.click(locale_id, cx);
+                window.render_frame(cx);
+            });
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| assert_eq!(view.locale, expected_locale));
+
+            for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+                cx.simulate_window_scale_factor_change(handle, scale);
+                cx.simulate_window_resize(handle, size(px(900.), px(560.)));
+                cx.update(|window, cx| {
+                    window.render_frame(cx);
+                    let card = window.find("modal-card").bounds();
+                    assert!(card.origin.x >= px(0.) && card.origin.y >= px(0.));
+                    assert!(card.origin.x + card.size.width <= px(901.));
+                    assert!(card.origin.y + card.size.height <= px(561.));
+                    for id in [
+                        "settings-language-en",
+                        "settings-language-zh",
+                        "settings-theme-system",
+                        "settings-reset",
+                        "settings-done",
+                    ] {
+                        let control = window.find(id).bounds();
+                        assert!(control.size.width > px(0.), "{id} visible at {scale}");
+                        assert!(
+                            control.origin.x + control.size.width <= px(901.),
+                            "{id} inside width at {scale}"
+                        );
+                        assert!(
+                            control.origin.y + control.size.height <= px(561.),
+                            "{id} inside height at {scale}"
+                        );
+                    }
+                });
+            }
+        }
+        view.read_with(cx, |view, _| {
+            assert!(matches!(view.modal, Some(Modal::Settings)));
+        });
     }
 
     #[gpui_kit::test]

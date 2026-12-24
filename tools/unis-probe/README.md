@@ -5,11 +5,11 @@
 ## 当前字段
 
 - `window`：逻辑窗口尺寸 `[宽, 高]`。
-- `fixture`：`inventory` 表示使用虚构的内存程序清单（Contoso、Fabrikam、系统组件、更新各一条），`inventory-icons` 在同一清单上为 Contoso 提供有效图标、Fabrikam 缺图以核对首字母回退；`leftover-preview` 使用虚构的残留报告（可安全清理的安装目录 2 MB 与卸载注册表项各一条、需确认的应用数据目录 4 KB、受保护的重解析点 1 KB）；`uninstall-flow` 在同一清单上接入内存假动作后端，Contoso 卸载成功后返回该残留报告并由清理动作返回虚构备份；`uninstall-cancel` 让假卸载停在等待卸载器退出阶段，用于核对取消等待与 `wait_cancelled` 结果；`uninstall-cleanup-cancel` 让假清理停在移入隔离区的阶段，用于核对清理进度、取消清理中状态与已还原的取消结果；`backups` 提供两个虚构隔离区备份（一个有冲突的 Contoso 备份与一个 Fabrikam 备份）及假还原/删除结果。所有 fixture 都不读取真实注册表、不执行真实卸载、不扫描或修改真实系统，不把真实机器数据带进场景或截图。
+- `fixture`：`inventory` 表示使用虚构的内存程序清单（Contoso、Fabrikam、系统组件、更新各一条），`inventory-icons` 在同一清单上为 Contoso 提供有效图标、Fabrikam 缺图以核对首字母回退；`leftover-preview` 使用虚构的残留报告（可安全清理的安装目录 2 MB 与卸载注册表项各一条、需确认的应用数据目录 4 KB、受保护的重解析点 1 KB）；`uninstall-flow` 在同一清单上接入内存假动作后端，Contoso 卸载成功后返回该残留报告并由清理动作返回虚构备份；`uninstall-cancel` 让假卸载停在等待卸载器退出阶段，用于核对取消等待与 `wait_cancelled` 结果；`uninstall-cleanup-cancel` 让假清理停在移入隔离区的阶段，用于核对清理进度、取消清理中状态与已还原的取消结果；`backups` 提供两个虚构隔离区备份（一个有冲突的 Contoso 备份与一个 Fabrikam 备份）及假还原/删除结果；`settings` 在 `inventory` 清单上接入内存假设置后端，用于核对设置弹窗、即时应用、保存与恢复默认。所有 fixture 都不读取真实注册表、不执行真实卸载、不扫描或修改真实系统，不把真实机器数据带进场景或截图。
 - `control`：
   - `query`：替换搜索框内容。
   - `showSystemAndUpdates`：切换“显示系统组件与更新”。
-  - `click`：点击带 `test_support()` 的控件标识，例如 `clear-filters`、`language-toggle`、`theme-toggle`。
+  - `click`：点击带 `test_support()` 的控件标识，例如 `clear-filters`、`language-toggle`、`theme-toggle`、`open-settings`。
   - `locale`：切换当前场景的语言（`zh-CN` 或 `en`），用于没有标题栏语言按钮的组件场景。
   - `theme`：`light` 或 `dark`。
   - `keys`：按顺序发送按键，例如 `enter`、`ctrl-f`。
@@ -32,3 +32,4 @@
 - `uninstall-progress-cancel.json`：在等待卸载器退出时点击“取消等待”，核对取消中状态、不可通过 Esc 关闭、结果说明以及不发起残留扫描。
 - `cleanup-progress-cancel.json`：清理残留时核对阶段与完成数、点击“取消清理”后的取消中状态与不可通过 Esc 关闭，以及回到残留预览后的已还原说明且不出现成功通知。
 - `backups-restore.json`：验证备份状态入口、备份列表、还原冲突与显式覆盖、永久删除备份的二次确认，以及中英文/深色主题。
+- `settings.json`：打开设置弹窗，切换语言、主题与系统组件显示，恢复默认设置，确认关闭与 Esc 后回到搜索框，并核对 100/125/150/200% 缩放。

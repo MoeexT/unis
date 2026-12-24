@@ -55,6 +55,14 @@ pub fn tokens(cx: &App) -> Tokens {
 /// Shared spacing, typography, and sizing metrics.
 pub mod metrics {
     use gpui_kit::*;
+    use unis_core::{
+        INSTALL_DATE_COLUMN_DEFAULT_WIDTH, INSTALL_DATE_COLUMN_MAX_WIDTH,
+        INSTALL_DATE_COLUMN_MIN_WIDTH, NAME_COLUMN_DEFAULT_WIDTH, NAME_COLUMN_MAX_WIDTH,
+        NAME_COLUMN_MIN_WIDTH, PUBLISHER_COLUMN_DEFAULT_WIDTH, PUBLISHER_COLUMN_MAX_WIDTH,
+        PUBLISHER_COLUMN_MIN_WIDTH, SIZE_COLUMN_DEFAULT_WIDTH, SIZE_COLUMN_MAX_WIDTH,
+        SIZE_COLUMN_MIN_WIDTH, VERSION_COLUMN_DEFAULT_WIDTH, VERSION_COLUMN_MAX_WIDTH,
+        VERSION_COLUMN_MIN_WIDTH,
+    };
 
     pub const SPACE_1: Pixels = px(4.);
     pub const SPACE_2: Pixels = px(8.);
@@ -89,14 +97,19 @@ pub mod metrics {
     pub const SEARCH_WIDTH: Pixels = px(320.);
     pub const SEARCH_MIN_WIDTH: Pixels = px(180.);
 
-    pub const COL_NAME: Pixels = px(260.);
-    pub const COL_PUBLISHER: Pixels = px(180.);
-    pub const COL_VERSION: Pixels = px(100.);
-    pub const COL_SIZE: Pixels = px(92.);
-    pub const COL_INSTALL_DATE: Pixels = px(112.);
-    pub const COL_NAME_MIN: Pixels = px(160.);
-    pub const COL_PUBLISHER_MIN: Pixels = px(100.);
-    pub const COL_VERSION_MIN: Pixels = px(72.);
-    pub const COL_SIZE_MIN: Pixels = px(72.);
-    pub const COL_INSTALL_DATE_MIN: Pixels = px(88.);
+    pub const COL_NAME: Pixels = px(NAME_COLUMN_DEFAULT_WIDTH as f32);
+    pub const COL_PUBLISHER: Pixels = px(PUBLISHER_COLUMN_DEFAULT_WIDTH as f32);
+    pub const COL_VERSION: Pixels = px(VERSION_COLUMN_DEFAULT_WIDTH as f32);
+    pub const COL_SIZE: Pixels = px(SIZE_COLUMN_DEFAULT_WIDTH as f32);
+    pub const COL_INSTALL_DATE: Pixels = px(INSTALL_DATE_COLUMN_DEFAULT_WIDTH as f32);
+    pub const COL_NAME_MIN: Pixels = px(NAME_COLUMN_MIN_WIDTH as f32);
+    pub const COL_PUBLISHER_MIN: Pixels = px(PUBLISHER_COLUMN_MIN_WIDTH as f32);
+    pub const COL_VERSION_MIN: Pixels = px(VERSION_COLUMN_MIN_WIDTH as f32);
+    pub const COL_SIZE_MIN: Pixels = px(SIZE_COLUMN_MIN_WIDTH as f32);
+    pub const COL_INSTALL_DATE_MIN: Pixels = px(INSTALL_DATE_COLUMN_MIN_WIDTH as f32);
+    pub const COL_NAME_MAX: Pixels = px(NAME_COLUMN_MAX_WIDTH as f32);
+    pub const COL_PUBLISHER_MAX: Pixels = px(PUBLISHER_COLUMN_MAX_WIDTH as f32);
+    pub const COL_VERSION_MAX: Pixels = px(VERSION_COLUMN_MAX_WIDTH as f32);
+    pub const COL_SIZE_MAX: Pixels = px(SIZE_COLUMN_MAX_WIDTH as f32);
+    pub const COL_INSTALL_DATE_MAX: Pixels = px(INSTALL_DATE_COLUMN_MAX_WIDTH as f32);
 }

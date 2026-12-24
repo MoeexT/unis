@@ -10,6 +10,7 @@ pub mod leftover;
 pub mod leftover_preview;
 pub mod model;
 pub mod occupancy;
+pub mod settings;
 pub mod snapshot;
 pub mod uninstall;
 pub mod uninstall_plan;
@@ -47,6 +48,14 @@ pub use occupancy::{
     OccupancyCounts, OccupancyReport, OccupancyState, OccupancyUnknownReason, OccupierKind,
     OccupyingProcess, PathInspection, PathInspectionOutcome, TargetOccupancy, evaluate_occupancy,
     filesystem_paths_for_occupancy, normalize_processes,
+};
+pub use settings::{
+    AppLanguage, ColumnWidths, INSTALL_DATE_COLUMN_DEFAULT_WIDTH, INSTALL_DATE_COLUMN_MAX_WIDTH,
+    INSTALL_DATE_COLUMN_MIN_WIDTH, NAME_COLUMN_DEFAULT_WIDTH, NAME_COLUMN_MAX_WIDTH,
+    NAME_COLUMN_MIN_WIDTH, PUBLISHER_COLUMN_DEFAULT_WIDTH, PUBLISHER_COLUMN_MAX_WIDTH,
+    PUBLISHER_COLUMN_MIN_WIDTH, SIZE_COLUMN_DEFAULT_WIDTH, SIZE_COLUMN_MAX_WIDTH,
+    SIZE_COLUMN_MIN_WIDTH, ThemePreference, UiSettings, VERSION_COLUMN_DEFAULT_WIDTH,
+    VERSION_COLUMN_MAX_WIDTH, VERSION_COLUMN_MIN_WIDTH,
 };
 pub use snapshot::{
     ChangedFilesystemEntry, ChangedRegistryEntry, FilesystemKind, FilesystemSnapshotEntry,

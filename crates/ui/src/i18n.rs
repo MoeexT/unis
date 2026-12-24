@@ -3,6 +3,7 @@
 use std::sync::LazyLock;
 
 use serde::Deserialize;
+use unis_core::AppLanguage;
 
 static ZH_CN: LazyLock<Strings> = LazyLock::new(|| {
     Strings::parse(include_str!("../../../locales/zh-CN.json")).expect("zh-CN locale is valid")
@@ -68,6 +69,24 @@ impl Locale {
     }
 }
 
+impl From<AppLanguage> for Locale {
+    fn from(language: AppLanguage) -> Self {
+        match language {
+            AppLanguage::ZhCn => Locale::ZhCn,
+            AppLanguage::En => Locale::En,
+        }
+    }
+}
+
+impl From<Locale> for AppLanguage {
+    fn from(locale: Locale) -> Self {
+        match locale {
+            Locale::ZhCn => AppLanguage::ZhCn,
+            Locale::En => AppLanguage::En,
+        }
+    }
+}
+
 /// All user-facing texts of the interface.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -80,6 +99,28 @@ pub struct Strings {
     pub switch_language: String,
     pub switch_language_short: String,
     pub toggle_theme: String,
+    pub settings: String,
+    pub settings_tooltip: String,
+    pub settings_intro: String,
+    pub settings_language: String,
+    pub settings_language_hint: String,
+    pub language_zh_cn: String,
+    pub language_en: String,
+    pub settings_theme: String,
+    pub settings_theme_hint: String,
+    pub theme_system: String,
+    pub theme_light: String,
+    pub theme_dark: String,
+    pub settings_list: String,
+    pub settings_show_system_hint: String,
+    pub settings_columns: String,
+    pub settings_columns_hint: String,
+    pub settings_reset_columns: String,
+    pub settings_reset: String,
+    pub settings_done: String,
+    pub settings_load_error: String,
+    pub settings_save_error: String,
+    pub settings_reset_error: String,
     pub col_name: String,
     pub col_publisher: String,
     pub col_version: String,
@@ -361,5 +402,7 @@ mod tests {
         assert_eq!(Locale::parse("fr"), None);
         assert_eq!(Locale::ZhCn.toggled(), Locale::En);
         assert_eq!(Locale::En.toggled(), Locale::ZhCn);
+        assert_eq!(Locale::from(AppLanguage::En), Locale::En);
+        assert_eq!(AppLanguage::from(Locale::ZhCn), AppLanguage::ZhCn);
     }
 }
