@@ -29,6 +29,7 @@ rustup default stable-x86_64-pc-windows-msvc
 ```bash
 cargo run -p unis                  # 启动 GUI
 cargo run -p unis -- list --json   # CLI
+powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1  # 便携版与安装器
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace

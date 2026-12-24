@@ -46,7 +46,7 @@
    - 从上一版本覆盖安装 → 设置与备份仍在 → 新版本可启动
    - 便携版可直接运行且不写注册表（除设置/日志外）
    - CLI 的 `--json` 输出与退出码符合契约
-4. **构建**：x64（后续 ARM64）生成便携 exe 与安装包；记录 SHA-256。
+4. **构建**：x64（后续 ARM64）运行 `powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1` 生成便携 exe 与安装包；脚本输出到 `dist/`，包含 `unis-<版本>-x64.exe`、`unis-<版本>-x64-setup.exe`、`LICENSE` 与 `SHA256SUMS.txt`。可用 `-Version`、`-Iscc`、`-OutputDir` 和 `-SkipBuild` 调整。
 5. **签名**：发布前确定是否使用 minisign 签名更新包与校验文件；Authenticode 证书可选，用于减少 SmartScreen 与杀毒软件误报。
 6. **发布**：打 `vX.Y.Z` 标签 → 发布工作流校验标签与 `Cargo.toml` 版本一致 → 跑完整检查 → 构建、冒烟 → 创建 GitHub Release，附 SHA-256、更新说明与校验方式。
 7. **发布后**：可选跑 VirusTotal 并把结果链接写进 Release 说明；需要时提交 WinGet 清单。
@@ -58,7 +58,7 @@
 - 默认当前用户安装到 `%LOCALAPPDATA%\Programs\unis`，不请求管理员；安装对话框提供"为所有用户安装"选项（`PrivilegesRequired=lowest` + `PrivilegesRequiredOverridesAllowed=dialog`）。
 - 安装器只写：程序文件、开始菜单快捷方式（可选）、`HKCU\...\Uninstall\unis` 卸载项；所有用户的安装写 `HKLM` 卸载项。
 - 静默安装：`unis-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`；更新时加 `/NOREDIRECTIONGUARD`（Arke 的 RedirectionGuard 处理）；需要时加 `/LAUNCH`。
-- 卸载：先执行 `unis.exe --uninstall --quiet` 处理应用自己的数据（服务、凭据、备份等），再由 Inno 卸载器删除程序文件与卸载项；静默参数 `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART`。
+- 卸载：Inno 卸载器删除程序文件、快捷方式和卸载项；静默参数 `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART`。应用自己写入的数据由自卸载命令清理，再交给 Inno 卸载器。
 - 安装器与卸载器均支持 SHA-256；启用更新签名后同时提供 minisign 校验文件。
 - 不选 NSIS：Tauri 模板可用，但界面与深色模式需要更多手工脚本；Inno 的内置能力更省维护成本。
 
