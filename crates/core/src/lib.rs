@@ -2,11 +2,13 @@
 //!
 //! This crate does not depend on GPUI, Win32 or the rest of the workspace.
 
+pub mod icon;
 pub mod inventory;
 pub mod model;
 pub mod uninstall;
 pub mod uninstall_plan;
 
+pub use icon::{IconLocation, expand_environment_variables, parse_icon_location};
 pub use inventory::{
     AppFilter, compare_apps, parse_install_date, query_app_indices, sort_app_indices,
 };

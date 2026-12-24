@@ -4,10 +4,14 @@
 //! `unis-platform` without knowing about GPUI or command-line parsing.
 
 pub mod elevation;
+pub mod icons;
 pub mod inventory;
 pub mod uninstall;
 
 pub use elevation::{ELEVATED_FLAG, run_elevated_request, run_elevated_request_with};
+pub use icons::{
+    AppIcon, app_icon_candidates, app_icon_candidates_with, load_app_icons, load_app_icons_with,
+};
 pub use inventory::{
     installed_apps_from_entries, installed_apps_from_sources, list_installed, list_installed_from,
 };

@@ -7,7 +7,10 @@ pub mod inventory;
 pub mod theme;
 
 pub use i18n::Locale;
-pub use inventory::{InventorySource, InventoryView, SystemInventorySource};
+pub use inventory::{
+    IconSource, InventorySource, InventoryView, NoopIconSource, SystemIconSource,
+    SystemInventorySource,
+};
 
 use gpui_kit::component::{Theme, TitleBar};
 use gpui_kit::*;

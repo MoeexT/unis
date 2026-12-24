@@ -1,11 +1,27 @@
 //! Small presentation pieces shared across views.
 
+use std::sync::Arc;
+
 use gpui_kit::assets::IconName;
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::*;
 
 use crate::theme::{self, metrics};
+
+/// Application icon tile showing the decoded icon or an avatar fallback.
+pub fn app_icon(name: &str, icon: Option<&Arc<RenderImage>>, size: Pixels, cx: &App) -> AnyElement {
+    let Some(icon) = icon else {
+        return app_avatar(name, size, cx).into_any_element();
+    };
+    div()
+        .size(size)
+        .flex_shrink_0()
+        .rounded(metrics::RADIUS_MD)
+        .overflow_hidden()
+        .child(img(icon.clone()).size_full().object_fit(ObjectFit::Contain))
+        .into_any_element()
+}
 
 /// Rounded tile with the application's first letter until real icons are loaded.
 pub fn app_avatar(name: &str, size: Pixels, cx: &App) -> impl IntoElement {

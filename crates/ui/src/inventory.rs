@@ -1,5 +1,6 @@
 //! Installed-application list, search, sorting, and details view.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
@@ -17,12 +18,13 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use unis_app::AppIcon;
 use unis_core::{
     AppFilter, AppSortKey, AppSource, InstallScope, InstalledApp, SortDirection, SortSpec,
     query_app_indices,
 };
 
-use crate::components::{app_avatar, flag_badge, pane_heading, pill, state_icon};
+use crate::components::{app_icon, flag_badge, pane_heading, pill, state_icon};
 use crate::format::{format_install_date, format_size_kb};
 use crate::i18n::{Locale, Strings};
 use crate::theme::{self, metrics};
@@ -44,37 +46,67 @@ impl InventorySource for SystemInventorySource {
     }
 }
 
+/// Background source for decoded application icons.
+pub trait IconSource: Send + Sync + 'static {
+    /// Load icons for the snapshot; runs off the UI thread.
+    fn load(&self, apps: Arc<[InstalledApp]>) -> Vec<AppIcon>;
+}
+
+/// Icon source used by tests and views that do not display icons.
+pub struct NoopIconSource;
+
+impl IconSource for NoopIconSource {
+    fn load(&self, _apps: Arc<[InstalledApp]>) -> Vec<AppIcon> {
+        Vec::new()
+    }
+}
+
+/// Loads decoded icons from the Windows Shell with the on-disk cache.
+pub struct SystemIconSource;
+
+impl IconSource for SystemIconSource {
+    fn load(&self, apps: Arc<[InstalledApp]>) -> Vec<AppIcon> {
+        unis_app::load_app_icons(&apps)
+    }
+}
+
 /// Main window content: toolbar, virtualized list, details, and status bar.
 pub struct InventoryView {
     locale: Locale,
     source: Arc<dyn InventorySource>,
+    icon_source: Arc<dyn IconSource>,
     search: Entity<InputState>,
     table: Entity<TableState<AppTable>>,
     snapshot: Option<Arc<[InstalledApp]>>,
+    icons: Arc<BTreeMap<String, Arc<RenderImage>>>,
     filter: AppFilter,
     selected_id: Option<String>,
     loading: bool,
     error: Option<String>,
     generation: u64,
+    icon_generation: u64,
     _load_task: Option<Task<()>>,
+    _icon_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl InventoryView {
     /// Create the production view backed by the real system inventory.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::new_with_source(
+        Self::new_with_sources(
             window,
             cx,
             Arc::new(SystemInventorySource),
+            Arc::new(SystemIconSource),
             Locale::preferred(),
         )
     }
 
-    pub(crate) fn new_with_source(
+    pub(crate) fn new_with_sources(
         window: &mut Window,
         cx: &mut Context<Self>,
         source: Arc<dyn InventorySource>,
+        icon_source: Arc<dyn IconSource>,
         locale: Locale,
     ) -> Self {
         let strings = locale.strings();
@@ -130,15 +162,19 @@ impl InventoryView {
         let mut view = Self {
             locale,
             source,
+            icon_source,
             search,
             table,
             snapshot: None,
+            icons: Arc::new(BTreeMap::new()),
             filter: AppFilter::new(),
             selected_id: None,
             loading: false,
             error: None,
             generation: 0,
+            icon_generation: 0,
             _load_task: None,
+            _icon_task: None,
             _subscriptions: vec![search_subscription, table_subscription],
         };
         view.reload(cx);
@@ -182,7 +218,9 @@ impl InventoryView {
         let filter = self.filter.clone();
         self.snapshot = Some(snapshot.clone());
         self.table.update(cx, |table, cx| {
-            table.delegate_mut().replace_snapshot(snapshot, filter);
+            table
+                .delegate_mut()
+                .replace_snapshot(snapshot.clone(), filter);
             table.refresh(cx);
             let target = previous_id
                 .as_deref()
@@ -194,6 +232,41 @@ impl InventoryView {
             }
         });
         self.normalize_selection(cx);
+        self.reload_icons(snapshot, cx);
+        cx.notify();
+    }
+
+    fn reload_icons(&mut self, snapshot: Arc<[InstalledApp]>, cx: &mut Context<Self>) {
+        self.icon_generation = self.icon_generation.wrapping_add(1);
+        let generation = self.icon_generation;
+        let source = self.icon_source.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { source.load(snapshot) });
+        self._icon_task = Some(cx.spawn(async move |this, cx| {
+            let loaded = task.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.icon_generation != generation {
+                    return;
+                }
+                view.apply_icons(loaded, cx);
+            });
+        }));
+    }
+
+    fn apply_icons(&mut self, loaded: Vec<AppIcon>, cx: &mut Context<Self>) {
+        let mut icons = BTreeMap::new();
+        for icon in loaded {
+            if let Some(texture) = texture_from_icon(&icon) {
+                icons.insert(icon.app_id, texture);
+            }
+        }
+        let icons = Arc::new(icons);
+        self.icons = icons.clone();
+        self.table.update(cx, |table, cx| {
+            table.delegate_mut().set_icons(icons);
+            table.refresh(cx);
+        });
         cx.notify();
     }
 
@@ -830,7 +903,12 @@ impl InventoryView {
                 h_flex()
                     .items_start()
                     .gap(metrics::SPACE_3)
-                    .child(app_avatar(&app.name, metrics::AVATAR_LG, cx))
+                    .child(app_icon(
+                        &app.name,
+                        self.icons.get(&app.id),
+                        metrics::AVATAR_LG,
+                        cx,
+                    ))
                     .child(
                         v_flex()
                             .flex_1()
@@ -1030,10 +1108,32 @@ const COLUMNS: [AppSortKey; 5] = [
     AppSortKey::InstallDate,
 ];
 
+fn texture_from_icon(icon: &AppIcon) -> Option<Arc<RenderImage>> {
+    let expected = (icon.width as usize)
+        .checked_mul(icon.height as usize)?
+        .checked_mul(4)?;
+    if icon.width == 0
+        || icon.height == 0
+        || icon.width > 1024
+        || icon.height > 1024
+        || icon.rgba.len() != expected
+    {
+        return None;
+    }
+    let mut bgra = icon.rgba.clone();
+    for pixel in bgra.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    let buffer = image::RgbaImage::from_raw(icon.width, icon.height, bgra)?;
+    let frame = image::Frame::new(buffer);
+    Some(Arc::new(RenderImage::new(vec![frame])))
+}
+
 /// Table delegate over an immutable snapshot, keeping only visible indices.
 pub(crate) struct AppTable {
     locale: Locale,
     snapshot: Arc<[InstalledApp]>,
+    icons: Arc<BTreeMap<String, Arc<RenderImage>>>,
     rows: Vec<usize>,
     filter: AppFilter,
     sort: SortSpec,
@@ -1045,6 +1145,7 @@ impl AppTable {
         Self {
             locale,
             snapshot: Arc::from(Vec::new().into_boxed_slice()),
+            icons: Arc::new(BTreeMap::new()),
             rows: Vec::new(),
             filter: AppFilter::new(),
             sort: SortSpec::default(),
@@ -1054,6 +1155,10 @@ impl AppTable {
 
     fn set_locale(&mut self, locale: Locale) {
         self.locale = locale;
+    }
+
+    fn set_icons(&mut self, icons: Arc<BTreeMap<String, Arc<RenderImage>>>) {
+        self.icons = icons;
     }
 
     fn replace_snapshot(&mut self, snapshot: Arc<[InstalledApp]>, filter: AppFilter) {
@@ -1217,7 +1322,12 @@ impl TableDelegate for AppTable {
                 .items_center()
                 .gap(metrics::SPACE_2)
                 .min_w_0()
-                .child(app_avatar(&app.name, metrics::AVATAR_SM, cx))
+                .child(app_icon(
+                    &app.name,
+                    self.icons.get(&app.id),
+                    metrics::AVATAR_SM,
+                    cx,
+                ))
                 .child(div().min_w_0().flex_1().truncate().child(app.name.clone()))
                 .when(app.system_component, |this| {
                     this.child(flag_badge(
@@ -1370,9 +1480,13 @@ mod headless_tests {
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{Focusable as _, TestAppContext, px, size};
     use parking_lot::Mutex;
+    use unis_app::AppIcon;
     use unis_core::{AppSource, InstallScope, InstalledApp, RegistryHive, RegistryView};
 
-    use super::{InventorySource, InventoryView, Locale, bind_keys};
+    use super::{
+        IconSource, InventorySource, InventoryView, Locale, NoopIconSource, bind_keys,
+        texture_from_icon,
+    };
 
     struct FakeSource {
         results: Mutex<VecDeque<Result<Vec<InstalledApp>, String>>>,
@@ -1462,8 +1576,99 @@ mod headless_tests {
             bind_keys(cx);
         });
         cx.add_window_view(move |window, cx| {
-            InventoryView::new_with_source(window, cx, Arc::new(source), locale)
+            InventoryView::new_with_sources(
+                window,
+                cx,
+                Arc::new(source),
+                Arc::new(NoopIconSource),
+                locale,
+            )
         })
+    }
+
+    struct FakeIconSource {
+        icons: Vec<AppIcon>,
+    }
+
+    impl IconSource for FakeIconSource {
+        fn load(&self, _apps: Arc<[InstalledApp]>) -> Vec<AppIcon> {
+            self.icons.clone()
+        }
+    }
+
+    fn open_view_with_icons(
+        cx: &mut TestAppContext,
+        source: FakeSource,
+        icons: Vec<AppIcon>,
+        locale: Locale,
+    ) -> (
+        gpui_kit::Entity<InventoryView>,
+        &mut gpui_kit::VisualTestContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            bind_keys(cx);
+        });
+        cx.add_window_view(move |window, cx| {
+            InventoryView::new_with_sources(
+                window,
+                cx,
+                Arc::new(source),
+                Arc::new(FakeIconSource { icons }),
+                locale,
+            )
+        })
+    }
+
+    #[test]
+    fn icon_textures_convert_rgba_to_bgra_and_reject_invalid_buffers() {
+        let icon = AppIcon {
+            app_id: "contoso".to_string(),
+            width: 2,
+            height: 1,
+            rgba: vec![10, 20, 30, 255, 1, 2, 3, 4],
+        };
+        let texture = texture_from_icon(&icon).expect("valid icon");
+        assert_eq!(texture.frame_count(), 1);
+        assert_eq!(
+            texture.as_bytes(0).expect("frame bytes"),
+            &[30, 20, 10, 255, 3, 2, 1, 4]
+        );
+
+        let invalid = AppIcon {
+            rgba: vec![0; 3],
+            ..icon
+        };
+        assert!(texture_from_icon(&invalid).is_none());
+    }
+
+    #[gpui_kit::test]
+    fn loads_icons_in_background_and_keeps_avatar_fallback(cx: &mut TestAppContext) {
+        let icons = vec![
+            AppIcon {
+                app_id: "contoso".to_string(),
+                width: 2,
+                height: 2,
+                rgba: [200, 100, 50, 255].repeat(4),
+            },
+            AppIcon {
+                app_id: "fabrikam".to_string(),
+                width: 2,
+                height: 2,
+                rgba: vec![0; 3],
+            },
+        ];
+        let (view, cx) =
+            open_view_with_icons(cx, FakeSource::ok(fixture_apps()), icons, Locale::En);
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.icons.len(), 1);
+            assert!(view.icons.contains_key("contoso"));
+            assert!(!view.icons.contains_key("fabrikam"));
+            assert_eq!(view.table.read(cx).delegate().rows_count(cx), 2);
+            assert_eq!(view.selected_id.as_deref(), Some("contoso"));
+        });
     }
 
     #[gpui_kit::test]

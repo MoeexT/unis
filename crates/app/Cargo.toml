@@ -12,6 +12,7 @@ unis-core.workspace = true
 unis-platform.workspace = true
 
 [dev-dependencies]
+parking_lot.workspace = true
 tempfile.workspace = true
 
 [lints.rust]

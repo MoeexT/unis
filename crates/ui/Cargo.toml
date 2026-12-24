@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 gpui-kit.workspace = true
+image.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 unis-app.workspace = true

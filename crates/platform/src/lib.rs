@@ -4,6 +4,7 @@
 //! only `PlatformError::Unsupported` so shared crates can still be checked.
 
 pub mod elevation;
+pub mod icons;
 pub mod msi;
 pub mod process;
 pub mod registry;
@@ -13,6 +14,10 @@ pub use elevation::{
     create_elevation_request, create_elevation_request_in, ipc_directory, read_elevation_request,
     read_elevation_request_in, read_elevation_response, remove_ipc_file, result_path_for,
     write_elevation_response,
+};
+pub use icons::{
+    FileIconCache, IconCache, IconExtractor, IconImage, WindowsIconExtractor,
+    default_icon_cache_dir, icon_cache_dir_with,
 };
 pub use msi::{MsiProduct, MsiProductSource, WindowsMsiProducts};
 pub use process::{
@@ -53,6 +58,16 @@ pub enum PlatformError {
     InvalidElevationResponse,
     #[error("IPC error: {reason}")]
     Ipc { reason: &'static str },
+    #[error("no icon could be extracted from the file")]
+    IconNotFound,
+    #[error("icon extraction failed (Windows error {code})")]
+    IconExtract { code: u32 },
+    #[error("the icon data could not be decoded")]
+    IconDecode,
+    #[error("the extracted icon has an invalid size or pixel buffer")]
+    IconInvalid,
+    #[error("the icon cache could not be read or written")]
+    IconCache,
 }
 
 #[cfg(windows)]
