@@ -34,8 +34,10 @@ pub use occupancy::{
     check_occupancy, check_occupancy_with, check_selected_occupancy, check_selected_occupancy_with,
 };
 pub use uninstall::{
-    NoopUninstallObserver, UninstallObserver, execute_uninstall, plan_uninstall, resolve_target,
+    NoopUninstallObserver, UninstallObserver, describe_uninstall_command, execute_uninstall,
+    execute_uninstall_system, plan_uninstall, resolve_target,
 };
+pub use unis_platform::{RestorePlan, RestorePlanItem, RestoreReport};
 
 /// Errors surfaced by application use cases.
 #[derive(Debug, thiserror::Error)]

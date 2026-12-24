@@ -25,6 +25,7 @@ use crate::theme::{self, metrics};
 pub struct LeftoverPreviewView {
     session: LeftoverPreviewSession,
     locale: Locale,
+    embedded: bool,
 }
 
 impl LeftoverPreviewView {
@@ -33,7 +34,17 @@ impl LeftoverPreviewView {
     }
 
     pub fn from_session(session: LeftoverPreviewSession, locale: Locale) -> Self {
-        Self { session, locale }
+        Self {
+            session,
+            locale,
+            embedded: false,
+        }
+    }
+
+    /// Omit the heading when the preview is hosted inside a titled dialog.
+    pub fn embedded(mut self) -> Self {
+        self.embedded = true;
+        self
     }
 
     pub fn session(&self) -> &LeftoverPreviewSession {
@@ -334,29 +345,32 @@ impl LeftoverPreviewView {
         }
         let selection_bar = self.render_selection_bar(&summary, counts, strings, cx);
 
+        let mut header = v_flex().gap(metrics::SPACE_1);
+        if !self.embedded {
+            header = header.child(
+                div()
+                    .text_size(metrics::FONT_XL)
+                    .font_semibold()
+                    .child(heading),
+            );
+        }
+        let header = header.child(
+            div()
+                .text_size(metrics::FONT_SM)
+                .text_color(tokens.text_muted)
+                .child(summary_text),
+        );
+
         v_flex()
             .id("leftover-preview")
             .test_support()
             .w_full()
+            .h_full()
+            .min_h_0()
             .max_h_full()
             .overflow_y_scroll()
             .gap(metrics::SPACE_3)
-            .child(
-                v_flex()
-                    .gap(metrics::SPACE_1)
-                    .child(
-                        div()
-                            .text_size(metrics::FONT_XL)
-                            .font_semibold()
-                            .child(heading),
-                    )
-                    .child(
-                        div()
-                            .text_size(metrics::FONT_SM)
-                            .text_color(tokens.text_muted)
-                            .child(summary_text),
-                    ),
-            )
+            .child(header)
             .when(!empty, |this| this.child(selection_bar))
             .when(empty, |this| {
                 this.child(self.render_empty(strings, &tokens))

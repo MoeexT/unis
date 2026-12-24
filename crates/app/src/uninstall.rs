@@ -10,7 +10,7 @@ use unis_core::{
 };
 use unis_platform::{
     ElevatedRunOutcome, ElevationBroker, PlatformError, ProcessObserver, ProcessRunOutcome,
-    ProcessRunner, ProcessSpec, TimeoutDecision,
+    ProcessRunner, ProcessSpec, TimeoutDecision, WindowsElevationBroker, WindowsProcessRunner,
 };
 
 use crate::AppError;
@@ -165,6 +165,57 @@ pub fn execute_uninstall(
                 Err(error.into())
             }
         }
+    }
+}
+
+/// Execute an uninstall plan with the real Windows process runner and
+/// elevation broker.
+pub fn execute_uninstall_system(
+    plan: &UninstallPlan,
+    timeout: Option<Duration>,
+    observer: &mut dyn UninstallObserver,
+) -> Result<UninstallResult, AppError> {
+    execute_uninstall(
+        plan,
+        &WindowsProcessRunner,
+        &WindowsElevationBroker,
+        timeout,
+        observer,
+    )
+}
+
+/// Format the command line an uninstall plan will run, for preview in the UI.
+pub fn describe_uninstall_command(plan: &UninstallPlan) -> String {
+    match &plan.command {
+        PlannedUninstallCommand::Msi { product_code } => {
+            let mut command = format!("msiexec.exe /x {product_code}");
+            if plan.mode == UninstallMode::Silent {
+                command.push_str(" /qn /norestart");
+            }
+            command
+        }
+        PlannedUninstallCommand::Exe { program, args } => {
+            let mut command = display_argument(program);
+            for argument in args {
+                command.push(' ');
+                command.push_str(&display_argument(argument));
+            }
+            command
+        }
+    }
+}
+
+fn display_argument(argument: &str) -> String {
+    if argument.is_empty() {
+        return "\"\"".to_string();
+    }
+    if argument
+        .chars()
+        .any(|character| matches!(character, ' ' | '\t' | '"'))
+    {
+        format!("\"{}\"", argument.replace('"', "\\\""))
+    } else {
+        argument.to_string()
     }
 }
 

@@ -18,18 +18,23 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use unis_app::AppIcon;
+use unis_app::{
+    AppIcon, LeftoverPreviewSession, RestorePlan, RestoreReport, describe_uninstall_command,
+};
 use unis_core::{
-    AppFilter, AppSortKey, AppSource, InstallScope, InstalledApp, SortDirection, SortSpec,
+    AppFilter, AppSortKey, AppSource, BackupManifest, BackupSummary, ExitOutcome, InstallScope,
+    InstalledApp, SortDirection, SortSpec, UninstallMode, UninstallPlan, UninstallResult,
     query_app_indices,
 };
 
+use crate::actions::{AppActions, SystemActions};
 use crate::components::{app_icon, flag_badge, pane_heading, pill, state_icon};
-use crate::format::{format_install_date, format_size_kb};
+use crate::format::{format_install_date, format_size_bytes, format_size_kb};
 use crate::i18n::{Locale, Strings};
+use crate::leftover::{LeftoverPreviewView, target_label};
 use crate::theme::{self, metrics};
 
-actions!(unis_inventory, [FocusSearch]);
+actions!(unis_inventory, [FocusSearch, CloseModal, UninstallSelected]);
 
 /// Background source for the installed-application snapshot.
 pub trait InventorySource: Send + Sync + 'static {
@@ -75,6 +80,7 @@ pub struct InventoryView {
     locale: Locale,
     source: Arc<dyn InventorySource>,
     icon_source: Arc<dyn IconSource>,
+    actions: Arc<dyn AppActions>,
     search: Entity<InputState>,
     table: Entity<TableState<AppTable>>,
     snapshot: Option<Arc<[InstalledApp]>>,
@@ -85,9 +91,79 @@ pub struct InventoryView {
     error: Option<String>,
     generation: u64,
     icon_generation: u64,
+    backups: BackupListState,
+    backup_generation: u64,
+    modal: Option<Modal>,
+    modal_focus: FocusHandle,
     _load_task: Option<Task<()>>,
     _icon_task: Option<Task<()>>,
+    _flow_task: Option<Task<()>>,
+    _backup_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoticeTone {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+#[derive(Clone)]
+enum CleanupState {
+    Idle,
+    Failed(String),
+}
+
+#[derive(Default)]
+struct BackupListState {
+    loading: bool,
+    items: Option<Vec<BackupSummary>>,
+    error: Option<String>,
+}
+
+enum Modal {
+    UninstallConfirm {
+        app: Box<InstalledApp>,
+        mode: UninstallMode,
+        plan: Result<UninstallPlan, String>,
+    },
+    Busy {
+        title: String,
+        message: String,
+    },
+    Notice {
+        tone: NoticeTone,
+        title: String,
+        body: String,
+        show_backups: bool,
+    },
+    UninstallResult {
+        app_name: String,
+        result: UninstallResult,
+    },
+    Leftovers {
+        view: Entity<LeftoverPreviewView>,
+        app_name: String,
+        reboot_required: bool,
+        cleanup: CleanupState,
+    },
+    CleanupConfirm {
+        view: Entity<LeftoverPreviewView>,
+        app_name: String,
+        reboot_required: bool,
+    },
+    Backups {
+        error: Option<String>,
+    },
+    RestoreConfirm {
+        plan: RestorePlan,
+        overwrite: bool,
+    },
+    DeleteBackupConfirm {
+        backup: BackupSummary,
+    },
 }
 
 impl InventoryView {
@@ -109,6 +185,24 @@ impl InventoryView {
         icon_source: Arc<dyn IconSource>,
         locale: Locale,
     ) -> Self {
+        Self::new_with_actions(
+            window,
+            cx,
+            source,
+            icon_source,
+            Arc::new(SystemActions),
+            locale,
+        )
+    }
+
+    pub(crate) fn new_with_actions(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        source: Arc<dyn InventorySource>,
+        icon_source: Arc<dyn IconSource>,
+        actions: Arc<dyn AppActions>,
+        locale: Locale,
+    ) -> Self {
         let strings = locale.strings();
         let search = cx
             .new(|cx| InputState::new(window, cx).placeholder(strings.search_placeholder.clone()));
@@ -118,6 +212,7 @@ impl InventoryView {
                 .col_movable(false)
                 .col_resizable(true)
         });
+        let modal_focus = cx.focus_handle();
 
         let search_subscription = cx.subscribe_in(
             &search,
@@ -163,6 +258,7 @@ impl InventoryView {
             locale,
             source,
             icon_source,
+            actions,
             search,
             table,
             snapshot: None,
@@ -173,11 +269,18 @@ impl InventoryView {
             error: None,
             generation: 0,
             icon_generation: 0,
+            backups: BackupListState::default(),
+            backup_generation: 0,
+            modal: None,
+            modal_focus,
             _load_task: None,
             _icon_task: None,
+            _flow_task: None,
+            _backup_task: None,
             _subscriptions: vec![search_subscription, table_subscription],
         };
         view.reload(cx);
+        view.refresh_backups(cx);
         view.search.update(cx, |input, cx| {
             input.focus(window, cx);
         });
@@ -208,6 +311,37 @@ impl InventoryView {
                         cx.notify();
                     }
                 }
+            });
+        }));
+        cx.notify();
+    }
+
+    fn refresh_backups(&mut self, cx: &mut Context<Self>) {
+        self.backup_generation = self.backup_generation.wrapping_add(1);
+        let generation = self.backup_generation;
+        self.backups.loading = true;
+        self.backups.error = None;
+        let actions = self.actions.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { actions.list_backups() });
+        self._backup_task = Some(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.backup_generation != generation {
+                    return;
+                }
+                view.backups.loading = false;
+                match result {
+                    Ok(items) => {
+                        view.backups.items = Some(items);
+                        view.backups.error = None;
+                    }
+                    Err(error) => {
+                        view.backups.error = Some(error);
+                    }
+                }
+                cx.notify();
             });
         }));
         cx.notify();
@@ -299,15 +433,18 @@ impl InventoryView {
 
     fn toggle_locale(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.locale = self.locale.toggled();
+        let locale = self.locale;
         let placeholder = self.locale.strings().search_placeholder.clone();
         self.search.update(cx, |input, cx| {
             input.set_placeholder(placeholder, window, cx);
         });
-        let locale = self.locale;
         self.table.update(cx, |table, cx| {
             table.delegate_mut().set_locale(locale);
             table.refresh(cx);
         });
+        if let Some(Modal::Leftovers { view, .. }) = &self.modal {
+            view.update(cx, |view, cx| view.set_locale(locale, cx));
+        }
         cx.notify();
     }
 
@@ -338,6 +475,513 @@ impl InventoryView {
         self.search.update(cx, |input, cx| {
             input.focus(window, cx);
         });
+        cx.notify();
+    }
+
+    fn open_uninstall_dialog(
+        &mut self,
+        app: InstalledApp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mode = if supports_silent_uninstall(&app) {
+            UninstallMode::Silent
+        } else {
+            UninstallMode::Interactive
+        };
+        let plan = self.actions.plan_uninstall(&app, mode);
+        self.modal = Some(Modal::UninstallConfirm {
+            app: Box::new(app),
+            mode,
+            plan,
+        });
+        self.modal_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.modal = None;
+        self.search.update(cx, |input, cx| {
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn dismiss_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(modal) = self.modal.take() else {
+            return;
+        };
+        if matches!(modal, Modal::Busy { .. }) {
+            self.modal = Some(modal);
+            return;
+        }
+        self.modal = match modal {
+            Modal::CleanupConfirm {
+                view,
+                app_name,
+                reboot_required,
+            } => Some(Modal::Leftovers {
+                view,
+                app_name,
+                reboot_required,
+                cleanup: CleanupState::Idle,
+            }),
+            Modal::RestoreConfirm { .. } | Modal::DeleteBackupConfirm { .. } => {
+                Some(Modal::Backups { error: None })
+            }
+            _ => None,
+        };
+        if self.modal.is_some() {
+            self.modal_focus.focus(window, cx);
+        } else {
+            self.search.update(cx, |input, cx| {
+                input.focus(window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    fn uninstall_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal.is_some() || self.search.read(cx).focus_handle(cx).is_focused(window) {
+            return;
+        }
+        let selected = {
+            let table = self.table.read(cx);
+            table
+                .selected_row()
+                .and_then(|row| table.delegate().app_at(row))
+                .cloned()
+        };
+        if let Some(app) = selected {
+            self.open_uninstall_dialog(app, window, cx);
+        }
+    }
+
+    fn set_uninstall_mode(&mut self, mode: UninstallMode, cx: &mut Context<Self>) {
+        let Some(app) = self.modal.as_ref().and_then(|modal| match modal {
+            Modal::UninstallConfirm { app, .. } => Some(app.as_ref().clone()),
+            _ => None,
+        }) else {
+            return;
+        };
+        let plan = self.actions.plan_uninstall(&app, mode);
+        if let Some(Modal::UninstallConfirm {
+            mode: current,
+            plan: current_plan,
+            ..
+        }) = &mut self.modal
+        {
+            *current = mode;
+            *current_plan = plan;
+        }
+        cx.notify();
+    }
+
+    fn confirm_uninstall(&mut self, cx: &mut Context<Self>) {
+        let Some(Modal::UninstallConfirm { app, plan, .. }) = self.modal.take() else {
+            return;
+        };
+        let strings = self.locale.strings();
+        let plan = match plan {
+            Ok(plan) => plan,
+            Err(error) => {
+                self.modal = Some(Modal::Notice {
+                    tone: NoticeTone::Error,
+                    title: strings.uninstall_result_title_error.clone(),
+                    body: Strings::fill(&strings.uninstall_plan_error, &[("detail", &error)]),
+                    show_backups: false,
+                });
+                cx.notify();
+                return;
+            }
+        };
+        self.modal = Some(Modal::Busy {
+            title: Strings::fill(&strings.uninstall_running_title, &[("app", &app.name)]),
+            message: strings.uninstall_running_body.clone(),
+        });
+        let actions = self.actions.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { actions.execute_uninstall(&plan) });
+        self._flow_task = Some(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |view, cx| view.finish_uninstall(*app, result, cx));
+        }));
+        cx.notify();
+    }
+
+    fn finish_uninstall(
+        &mut self,
+        app: InstalledApp,
+        result: Result<UninstallResult, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.reload(cx);
+        match result {
+            Ok(outcome)
+                if matches!(
+                    outcome.outcome,
+                    ExitOutcome::Success | ExitOutcome::SuccessRebootRequired
+                ) =>
+            {
+                let reboot_required = outcome.outcome == ExitOutcome::SuccessRebootRequired;
+                let strings = self.locale.strings();
+                self.modal = Some(Modal::Busy {
+                    title: Strings::fill(&strings.uninstall_scanning_title, &[("app", &app.name)]),
+                    message: strings.uninstall_scanning_body.clone(),
+                });
+                let actions = self.actions.clone();
+                let scan_app = app.clone();
+                let task = cx
+                    .background_executor()
+                    .spawn(async move { actions.scan_leftovers(&scan_app) });
+                self._flow_task = Some(cx.spawn(async move |this, cx| {
+                    let scan = task.await;
+                    let _ = this.update(cx, |view, cx| {
+                        view.finish_leftover_scan(app, scan, reboot_required, cx);
+                    });
+                }));
+            }
+            Ok(outcome) => {
+                self.modal = Some(Modal::UninstallResult {
+                    app_name: app.name,
+                    result: outcome,
+                });
+            }
+            Err(error) => {
+                let strings = self.locale.strings();
+                self.modal = Some(Modal::Notice {
+                    tone: NoticeTone::Error,
+                    title: strings.uninstall_result_title_error.clone(),
+                    body: error,
+                    show_backups: false,
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    fn finish_leftover_scan(
+        &mut self,
+        app: InstalledApp,
+        scan: Result<LeftoverPreviewSession, String>,
+        reboot_required: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let strings = self.locale.strings();
+        match scan {
+            Ok(session) => {
+                let locale = self.locale;
+                let view =
+                    cx.new(|_| LeftoverPreviewView::from_session(session, locale).embedded());
+                let subscription = cx.observe(&view, |_, _, cx| cx.notify());
+                self._subscriptions.push(subscription);
+                self.modal = Some(Modal::Leftovers {
+                    view,
+                    app_name: app.name,
+                    reboot_required,
+                    cleanup: CleanupState::Idle,
+                });
+            }
+            Err(error) => {
+                self.modal = Some(Modal::Notice {
+                    tone: NoticeTone::Warning,
+                    title: strings.uninstall_scan_failed_title.clone(),
+                    body: Strings::fill(&strings.uninstall_scan_failed_body, &[("detail", &error)]),
+                    show_backups: false,
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    fn request_cleanup(&mut self, cx: &mut Context<Self>) {
+        let Some(Modal::Leftovers {
+            view,
+            app_name,
+            reboot_required,
+            ..
+        }) = &self.modal
+        else {
+            return;
+        };
+        if view.read(cx).session().summary().selected_count == 0 {
+            return;
+        }
+        let view = view.clone();
+        let app_name = app_name.clone();
+        let reboot_required = *reboot_required;
+        self.modal = Some(Modal::CleanupConfirm {
+            view,
+            app_name,
+            reboot_required,
+        });
+        cx.notify();
+    }
+
+    fn cancel_cleanup(&mut self, cx: &mut Context<Self>) {
+        let Some(Modal::CleanupConfirm {
+            view,
+            app_name,
+            reboot_required,
+        }) = self.modal.take()
+        else {
+            return;
+        };
+        self.modal = Some(Modal::Leftovers {
+            view,
+            app_name,
+            reboot_required,
+            cleanup: CleanupState::Idle,
+        });
+        cx.notify();
+    }
+
+    fn confirm_cleanup(&mut self, cx: &mut Context<Self>) {
+        let Some(Modal::CleanupConfirm {
+            view,
+            app_name,
+            reboot_required,
+        }) = self.modal.take()
+        else {
+            return;
+        };
+        let session = view.read(cx).session().clone();
+        if session.summary().selected_count == 0 {
+            self.modal = Some(Modal::Leftovers {
+                view,
+                app_name,
+                reboot_required,
+                cleanup: CleanupState::Idle,
+            });
+            cx.notify();
+            return;
+        }
+        let strings = self.locale.strings();
+        let leftovers = view.clone();
+        self.modal = Some(Modal::Busy {
+            title: strings.leftover_cleaning_title.clone(),
+            message: strings.leftover_cleaning_body.clone(),
+        });
+        let actions = self.actions.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { actions.clean_leftovers(&session) });
+        self._flow_task = Some(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |view, cx| {
+                view.finish_cleanup(leftovers, app_name, reboot_required, result, cx);
+            });
+        }));
+        cx.notify();
+    }
+
+    fn finish_cleanup(
+        &mut self,
+        leftovers: Entity<LeftoverPreviewView>,
+        app_name: String,
+        reboot_required: bool,
+        result: Result<BackupManifest, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let strings = self.locale.strings();
+        match result {
+            Ok(manifest) => {
+                self.reload(cx);
+                self.refresh_backups(cx);
+                self.modal = Some(Modal::Notice {
+                    tone: NoticeTone::Success,
+                    title: strings.leftover_cleanup_done_title.clone(),
+                    body: Strings::fill(
+                        &strings.leftover_cleanup_done_body,
+                        &[
+                            ("backup", &manifest.id),
+                            ("count", &manifest.entries.len().to_string()),
+                            ("size", &format_size_bytes(manifest.total_size_bytes())),
+                        ],
+                    ),
+                    show_backups: true,
+                });
+            }
+            Err(error) => {
+                self.modal = Some(Modal::Leftovers {
+                    view: leftovers,
+                    app_name,
+                    reboot_required,
+                    cleanup: CleanupState::Failed(error),
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    fn open_backups(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.modal = Some(Modal::Backups { error: None });
+        self.modal_focus.focus(window, cx);
+        self.refresh_backups(cx);
+    }
+
+    fn back_to_backups(&mut self, cx: &mut Context<Self>) {
+        self.modal = Some(Modal::Backups { error: None });
+        cx.notify();
+    }
+
+    fn begin_restore(&mut self, backup_id: String, cx: &mut Context<Self>) {
+        let strings = self.locale.strings();
+        self.modal = Some(Modal::Busy {
+            title: strings.backup_preparing_title.clone(),
+            message: strings.backup_preparing_body.clone(),
+        });
+        let actions = self.actions.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { actions.prepare_restore(&backup_id) });
+        self._flow_task = Some(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |view, cx| view.finish_prepare_restore(result, cx));
+        }));
+        cx.notify();
+    }
+
+    fn finish_prepare_restore(
+        &mut self,
+        result: Result<RestorePlan, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let strings = self.locale.strings();
+        match result {
+            Ok(plan) => {
+                self.modal = Some(Modal::RestoreConfirm {
+                    plan,
+                    overwrite: false,
+                });
+            }
+            Err(error) => {
+                self.modal = Some(Modal::Backups {
+                    error: Some(Strings::fill(
+                        &strings.backups_action_error,
+                        &[("detail", &error)],
+                    )),
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    fn set_restore_overwrite(&mut self, checked: bool, cx: &mut Context<Self>) {
+        if let Some(Modal::RestoreConfirm { overwrite, .. }) = &mut self.modal {
+            *overwrite = checked;
+            cx.notify();
+        }
+    }
+
+    fn confirm_restore(&mut self, cx: &mut Context<Self>) {
+        let Some(Modal::RestoreConfirm { plan, overwrite }) = self.modal.take() else {
+            return;
+        };
+        let backup_id = plan.manifest.id;
+        let strings = self.locale.strings();
+        self.modal = Some(Modal::Busy {
+            title: strings.restore_running_title.clone(),
+            message: strings.restore_running_body.clone(),
+        });
+        let actions = self.actions.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { actions.restore_backup(&backup_id, overwrite) });
+        self._flow_task = Some(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |view, cx| view.finish_restore(result, cx));
+        }));
+        cx.notify();
+    }
+
+    fn finish_restore(&mut self, result: Result<RestoreReport, String>, cx: &mut Context<Self>) {
+        let strings = self.locale.strings();
+        match result {
+            Ok(report) => {
+                self.reload(cx);
+                self.refresh_backups(cx);
+                self.modal = Some(Modal::Notice {
+                    tone: NoticeTone::Success,
+                    title: strings.restore_success_title.clone(),
+                    body: Strings::fill(
+                        &strings.restore_success_body,
+                        &[
+                            ("count", &report.restored_count.to_string()),
+                            ("overwritten", &report.overwritten_count.to_string()),
+                        ],
+                    ),
+                    show_backups: false,
+                });
+            }
+            Err(error) => {
+                self.modal = Some(Modal::Backups {
+                    error: Some(Strings::fill(
+                        &strings.backups_action_error,
+                        &[("detail", &error)],
+                    )),
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    fn request_delete_backup(&mut self, backup: BackupSummary, cx: &mut Context<Self>) {
+        self.modal = Some(Modal::DeleteBackupConfirm { backup });
+        cx.notify();
+    }
+
+    fn confirm_delete_backup(&mut self, cx: &mut Context<Self>) {
+        let Some(Modal::DeleteBackupConfirm { backup }) = self.modal.take() else {
+            return;
+        };
+        let backup_id = backup.id;
+        let strings = self.locale.strings();
+        self.modal = Some(Modal::Busy {
+            title: strings.delete_running_title.clone(),
+            message: strings.delete_running_body.clone(),
+        });
+        let actions = self.actions.clone();
+        let task_backup_id = backup_id.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { actions.delete_backup(&task_backup_id) });
+        self._flow_task = Some(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |view, cx| {
+                view.finish_delete_backup(backup_id, result, cx);
+            });
+        }));
+        cx.notify();
+    }
+
+    fn finish_delete_backup(
+        &mut self,
+        backup_id: String,
+        result: Result<(), String>,
+        cx: &mut Context<Self>,
+    ) {
+        let strings = self.locale.strings();
+        match result {
+            Ok(()) => {
+                self.refresh_backups(cx);
+                self.modal = Some(Modal::Notice {
+                    tone: NoticeTone::Success,
+                    title: strings.delete_success_title.clone(),
+                    body: Strings::fill(&strings.delete_success_body, &[("id", &backup_id)]),
+                    show_backups: false,
+                });
+            }
+            Err(error) => {
+                self.modal = Some(Modal::Backups {
+                    error: Some(Strings::fill(
+                        &strings.backups_action_error,
+                        &[("detail", &error)],
+                    )),
+                });
+            }
+        }
         cx.notify();
     }
 
@@ -413,6 +1057,13 @@ impl InventoryView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let tokens = theme::tokens(cx);
+        let backup_label = match self.backups.items.as_deref() {
+            Some(items) if !items.is_empty() => Strings::fill(
+                &strings.backups_button_count,
+                &[("count", &items.len().to_string())],
+            ),
+            _ => strings.backups.clone(),
+        };
         h_flex()
             .id("inventory-toolbar")
             .test_support()
@@ -455,6 +1106,16 @@ impl InventoryView {
             )
             .child(div().flex_1())
             .child(
+                Button::new("open-backups")
+                    .outline()
+                    .small()
+                    .icon(IconName::ArchiveRestore)
+                    .label(backup_label)
+                    .tooltip(strings.backups_tooltip.clone())
+                    .accessibility_label(strings.backups_tooltip.clone())
+                    .on_click(cx.listener(|this, _, window, cx| this.open_backups(window, cx))),
+            )
+            .child(
                 Button::new("refresh-list")
                     .outline()
                     .small()
@@ -472,12 +1133,20 @@ impl InventoryView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let strings = self.locale.strings();
         let tokens = theme::tokens(cx);
+        let modal = self.render_modal(strings, cx);
         v_flex()
             .id("unis-inventory")
             .key_context("UnisInventory")
             .test_support()
+            .relative()
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
                 this.focus_search(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CloseModal, window, cx| {
+                this.dismiss_modal(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &UninstallSelected, window, cx| {
+                this.uninstall_selected(window, cx);
             }))
             .size_full()
             .bg(tokens.background)
@@ -493,6 +1162,7 @@ impl InventoryView {
                     .child(self.render_content(strings, cx)),
             )
             .child(self.render_status_bar(strings, cx))
+            .when_some(modal, |this, modal| this.child(modal))
     }
 
     fn render_content(&mut self, strings: &'static Strings, cx: &mut Context<Self>) -> AnyElement {
@@ -794,8 +1464,12 @@ impl InventoryView {
                     .child(pane_heading(strings.details_title.clone(), cx)),
             )
             .child(match selected {
-                Some(app) => self
-                    .render_app_details(strings, &app, cx)
+                Some(app) => v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(self.render_app_details(strings, &app, cx))
+                    .child(self.render_details_actions(strings, &app, cx))
                     .into_any_element(),
                 None => self.render_details_empty(strings, cx).into_any_element(),
             })
@@ -989,6 +1663,1315 @@ impl InventoryView {
             )
     }
 
+    fn render_details_actions(
+        &self,
+        strings: &'static Strings,
+        app: &InstalledApp,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let tokens = theme::tokens(cx);
+        let app = app.clone();
+        let accessibility_label =
+            Strings::fill(&strings.uninstall_dialog_title, &[("app", &app.name)]);
+        v_flex()
+            .id("details-actions")
+            .test_support()
+            .flex_shrink_0()
+            .w_full()
+            .px(metrics::SPACE_4)
+            .py(metrics::SPACE_3)
+            .border_t_1()
+            .border_color(tokens.border)
+            .child(
+                Button::new("uninstall-app")
+                    .warning()
+                    .small()
+                    .w_full()
+                    .icon(IconName::Broom)
+                    .label(strings.uninstall_action.clone())
+                    .tooltip(strings.uninstall_action_tooltip.clone())
+                    .accessibility_label(accessibility_label)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_uninstall_dialog(app.clone(), window, cx);
+                    })),
+            )
+    }
+
+    fn render_modal(
+        &self,
+        strings: &'static Strings,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let modal = self.modal.as_ref()?;
+        let tokens = theme::tokens(cx);
+        let (width, card): (Pixels, AnyElement) = match modal {
+            Modal::UninstallConfirm { app, mode, plan } => (
+                px(520.),
+                self.render_uninstall_confirm(app, *mode, plan.as_ref(), strings, &tokens, cx),
+            ),
+            Modal::Busy { title, message } => {
+                (px(440.), render_busy_modal(title, message, &tokens))
+            }
+            Modal::Notice {
+                tone,
+                title,
+                body,
+                show_backups,
+            } => (
+                px(460.),
+                self.render_notice_modal(*tone, title, body, *show_backups, strings, &tokens, cx),
+            ),
+            Modal::UninstallResult { app_name, result } => (
+                px(480.),
+                self.render_uninstall_result(app_name, result, strings, &tokens, cx),
+            ),
+            Modal::Leftovers {
+                view,
+                app_name,
+                reboot_required,
+                cleanup,
+            } => (
+                px(780.),
+                self.render_leftovers_modal(
+                    view,
+                    app_name,
+                    *reboot_required,
+                    cleanup,
+                    strings,
+                    &tokens,
+                    cx,
+                ),
+            ),
+            Modal::CleanupConfirm {
+                view,
+                app_name,
+                reboot_required,
+            } => (
+                px(540.),
+                self.render_cleanup_confirm(view, app_name, *reboot_required, strings, &tokens, cx),
+            ),
+            Modal::Backups { error } => (
+                px(760.),
+                self.render_backups_modal(error.as_deref(), strings, &tokens, cx),
+            ),
+            Modal::RestoreConfirm { plan, overwrite } => (
+                px(580.),
+                self.render_restore_confirm(plan, *overwrite, strings, &tokens, cx),
+            ),
+            Modal::DeleteBackupConfirm { backup } => (
+                px(500.),
+                self.render_delete_backup_confirm(backup, strings, &tokens, cx),
+            ),
+        };
+        Some(
+            div()
+                .id("modal-backdrop")
+                .test_support()
+                .track_focus(&self.modal_focus)
+                .key_context("UnisModal")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(metrics::SPACE_4)
+                .bg(tokens.overlay)
+                .occlude()
+                .child(
+                    div()
+                        .id("modal-card")
+                        .test_support()
+                        .w(width)
+                        .max_w(relative(0.94))
+                        .max_h(relative(0.92))
+                        .min_h_0()
+                        .overflow_hidden()
+                        .rounded(metrics::RADIUS_LG)
+                        .border_1()
+                        .border_color(tokens.border)
+                        .bg(tokens.surface)
+                        .text_color(tokens.text)
+                        .flex()
+                        .flex_col()
+                        .child(card),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_uninstall_confirm(
+        &self,
+        app: &InstalledApp,
+        mode: UninstallMode,
+        plan: Result<&UninstallPlan, &String>,
+        strings: &'static Strings,
+        tokens: &theme::Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mono_font = cx.theme().mono_font_family.clone();
+        let silent_available = supports_silent_uninstall(app);
+        let mode_hint = match mode {
+            UninstallMode::Interactive => strings.uninstall_mode_interactive_hint.clone(),
+            UninstallMode::Silent => strings.uninstall_mode_silent_hint.clone(),
+        };
+        let mut plan_section = v_flex().w_full().gap(metrics::SPACE_2).child(
+            div()
+                .text_size(metrics::FONT_XS)
+                .font_semibold()
+                .text_color(tokens.text_muted)
+                .child(strings.uninstall_plan_label.clone()),
+        );
+        let confirm_enabled = match plan {
+            Ok(plan) => {
+                plan_section = plan_section
+                    .child(
+                        div()
+                            .w_full()
+                            .rounded(metrics::RADIUS_SM)
+                            .bg(tokens.muted)
+                            .px(metrics::SPACE_3)
+                            .py(metrics::SPACE_2)
+                            .font_family(mono_font)
+                            .text_size(metrics::FONT_SM)
+                            .child(describe_uninstall_command(plan)),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(metrics::SPACE_1)
+                            .child(
+                                Icon::new(if plan.requires_elevation {
+                                    IconName::ShieldCheck
+                                } else {
+                                    IconName::Info
+                                })
+                                .with_size(metrics::ICON_SM)
+                                .text_color(tokens.text_muted),
+                            )
+                            .child(
+                                div()
+                                    .text_size(metrics::FONT_XS)
+                                    .text_color(tokens.text_muted)
+                                    .child(if plan.requires_elevation {
+                                        strings.uninstall_elevation_required.clone()
+                                    } else {
+                                        strings.uninstall_elevation_not_required.clone()
+                                    }),
+                            ),
+                    );
+                true
+            }
+            Err(error) => {
+                plan_section = plan_section.child(
+                    div()
+                        .text_size(metrics::FONT_SM)
+                        .text_color(tokens.danger)
+                        .child(Strings::fill(
+                            &strings.uninstall_plan_error,
+                            &[("detail", error.as_str())],
+                        )),
+                );
+                false
+            }
+        };
+        let interactive_selected = mode == UninstallMode::Interactive;
+        let silent_selected = mode == UninstallMode::Silent;
+        let interactive_button = if interactive_selected {
+            Button::new("uninstall-mode-interactive")
+                .primary()
+                .small()
+                .label(strings.uninstall_mode_interactive.clone())
+        } else {
+            Button::new("uninstall-mode-interactive")
+                .outline()
+                .small()
+                .label(strings.uninstall_mode_interactive.clone())
+        }
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.set_uninstall_mode(UninstallMode::Interactive, cx);
+        }));
+        let silent_button = if silent_selected {
+            Button::new("uninstall-mode-silent")
+                .primary()
+                .small()
+                .label(strings.uninstall_mode_silent.clone())
+        } else {
+            Button::new("uninstall-mode-silent")
+                .outline()
+                .small()
+                .label(strings.uninstall_mode_silent.clone())
+        }
+        .disabled(!silent_available)
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.set_uninstall_mode(UninstallMode::Silent, cx);
+        }));
+        let body = v_flex()
+            .w_full()
+            .gap(metrics::SPACE_3)
+            .child(
+                div()
+                    .text_size(metrics::FONT_MD)
+                    .text_color(tokens.text_muted)
+                    .child(strings.uninstall_dialog_intro.clone()),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap(metrics::SPACE_2)
+                    .child(
+                        h_flex()
+                            .gap(metrics::SPACE_2)
+                            .child(interactive_button)
+                            .child(silent_button),
+                    )
+                    .child(
+                        div()
+                            .text_size(metrics::FONT_XS)
+                            .text_color(tokens.text_muted)
+                            .child(mode_hint),
+                    )
+                    .when(!silent_available, |this| {
+                        this.child(
+                            div()
+                                .text_size(metrics::FONT_XS)
+                                .text_color(tokens.text_muted)
+                                .child(strings.uninstall_silent_unavailable.clone()),
+                        )
+                    }),
+            )
+            .child(plan_section);
+        let footer = h_flex()
+            .gap(metrics::SPACE_2)
+            .child(
+                Button::new("uninstall-cancel")
+                    .outline()
+                    .small()
+                    .label(strings.uninstall_cancel.clone())
+                    .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx))),
+            )
+            .child(
+                Button::new("uninstall-confirm")
+                    .danger()
+                    .small()
+                    .label(strings.uninstall_confirm.clone())
+                    .disabled(!confirm_enabled)
+                    .on_click(cx.listener(|this, _, _, cx| this.confirm_uninstall(cx))),
+            )
+            .into_any_element();
+        modal_frame(
+            Strings::fill(&strings.uninstall_dialog_title, &[("app", &app.name)]),
+            IconName::Broom,
+            tokens.warning,
+            tokens,
+            true,
+            strings.close.clone(),
+            scroll_body(body.into_any_element(), tokens),
+            footer,
+            cx,
+        )
+    }
+
+    fn render_notice_modal(
+        &self,
+        tone: NoticeTone,
+        title: &str,
+        body: &str,
+        show_backups: bool,
+        strings: &'static Strings,
+        tokens: &theme::Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (icon, color) = notice_presentation(tone, tokens);
+        let content = div()
+            .text_size(metrics::FONT_MD)
+            .text_color(tokens.text)
+            .child(body.to_string())
+            .into_any_element();
+        let footer = h_flex()
+            .gap(metrics::SPACE_2)
+            .when(show_backups, |this| {
+                this.child(
+                    Button::new("notice-view-backups")
+                        .outline()
+                        .small()
+                        .icon(IconName::ArchiveRestore)
+                        .label(strings.view_backups.clone())
+                        .on_click(cx.listener(|this, _, window, cx| this.open_backups(window, cx))),
+                )
+            })
+            .child(
+                Button::new("modal-ok")
+                    .primary()
+                    .small()
+                    .label(strings.close.clone())
+                    .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx))),
+            )
+            .into_any_element();
+        modal_frame(
+            title.to_string(),
+            icon,
+            color,
+            tokens,
+            true,
+            strings.close.clone(),
+            scroll_body(content, tokens),
+            footer,
+            cx,
+        )
+    }
+
+    fn render_uninstall_result(
+        &self,
+        app_name: &str,
+        result: &UninstallResult,
+        strings: &'static Strings,
+        tokens: &theme::Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (tone, title, body) = match result.outcome {
+            ExitOutcome::Success => (
+                NoticeTone::Success,
+                strings.uninstall_result_title_success.clone(),
+                Strings::fill(&strings.uninstall_result_body_success, &[("app", app_name)]),
+            ),
+            ExitOutcome::SuccessRebootRequired => (
+                NoticeTone::Warning,
+                strings.uninstall_result_title_reboot.clone(),
+                Strings::fill(
+                    &strings.uninstall_result_body_reboot,
+                    &[
+                        ("app", app_name),
+                        ("code", &result.exit_code.unwrap_or(3010).to_string()),
+                    ],
+                ),
+            ),
+            ExitOutcome::UserCancelled => (
+                NoticeTone::Info,
+                strings.uninstall_result_title_cancelled.clone(),
+                Strings::fill(
+                    &strings.uninstall_result_body_cancelled,
+                    &[("app", app_name)],
+                ),
+            ),
+            ExitOutcome::TimedOut => (
+                NoticeTone::Warning,
+                strings.uninstall_result_title_timeout.clone(),
+                Strings::fill(&strings.uninstall_result_body_timeout, &[("app", app_name)]),
+            ),
+            ExitOutcome::Failed => {
+                let body = match result.exit_code {
+                    Some(code) => Strings::fill(
+                        &strings.uninstall_result_body_failed,
+                        &[("app", app_name), ("code", &code.to_string())],
+                    ),
+                    None => Strings::fill(
+                        &strings.uninstall_result_body_failed_unknown,
+                        &[("app", app_name)],
+                    ),
+                };
+                (
+                    NoticeTone::Error,
+                    strings.uninstall_result_title_failed.clone(),
+                    body,
+                )
+            }
+        };
+        let (icon, color) = notice_presentation(tone, tokens);
+        let content = div()
+            .text_size(metrics::FONT_MD)
+            .text_color(tokens.text)
+            .child(body)
+            .into_any_element();
+        let footer = Button::new("modal-ok")
+            .primary()
+            .small()
+            .label(strings.close.clone())
+            .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx)))
+            .into_any_element();
+        modal_frame(
+            title,
+            icon,
+            color,
+            tokens,
+            true,
+            strings.close.clone(),
+            scroll_body(content, tokens),
+            footer,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_leftovers_modal(
+        &self,
+        view: &Entity<LeftoverPreviewView>,
+        app_name: &str,
+        reboot_required: bool,
+        cleanup: &CleanupState,
+        strings: &'static Strings,
+        tokens: &theme::Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let summary = view.read(cx).session().summary();
+        let mut alerts = Vec::new();
+        if reboot_required {
+            alerts.push(
+                h_flex()
+                    .id("leftover-reboot-warning")
+                    .test_support()
+                    .items_start()
+                    .gap(metrics::SPACE_2)
+                    .rounded(metrics::RADIUS_MD)
+                    .border_1()
+                    .border_color(tokens.warning)
+                    .bg(tokens.muted)
+                    .px(metrics::SPACE_3)
+                    .py(metrics::SPACE_2)
+                    .child(
+                        Icon::new(IconName::TriangleAlert)
+                            .with_size(metrics::ICON_SM)
+                            .text_color(tokens.warning),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(metrics::FONT_SM)
+                            .child(Strings::fill(
+                                &strings.uninstall_result_body_reboot_short,
+                                &[("app", app_name)],
+                            )),
+                    )
+                    .into_any_element(),
+            );
+        }
+        if let CleanupState::Failed(error) = cleanup {
+            alerts.push(
+                h_flex()
+                    .id("leftover-cleanup-error")
+                    .test_support()
+                    .items_start()
+                    .gap(metrics::SPACE_2)
+                    .rounded(metrics::RADIUS_MD)
+                    .border_1()
+                    .border_color(tokens.danger)
+                    .px(metrics::SPACE_3)
+                    .py(metrics::SPACE_2)
+                    .child(
+                        Icon::new(IconName::CircleAlert)
+                            .with_size(metrics::ICON_SM)
+                            .text_color(tokens.danger),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(metrics::FONT_SM)
+                            .text_color(tokens.danger)
+                            .child(Strings::fill(
+                                &strings.leftover_cleanup_error,
+                                &[("detail", error)],
+                            )),
+                    )
+                    .into_any_element(),
+            );
+        }
+        let footer = h_flex()
+            .gap(metrics::SPACE_2)
+            .child(
+                Button::new("leftover-done")
+                    .outline()
+                    .small()
+                    .label(strings.leftover_cleanup_done.clone())
+                    .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx))),
+            )
+            .child(
+                Button::new("clean-leftovers")
+                    .warning()
+                    .small()
+                    .label(strings.leftover_cleanup_action.clone())
+                    .disabled(summary.selected_count == 0)
+                    .on_click(cx.listener(|this, _, _, cx| this.request_cleanup(cx))),
+            )
+            .into_any_element();
+        let body = div()
+            .id("leftover-modal-body")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_hidden()
+            .px(metrics::SPACE_5)
+            .py(metrics::SPACE_4)
+            .child(
+                v_flex()
+                    .size_full()
+                    .min_h_0()
+                    .gap(metrics::SPACE_3)
+                    .children(alerts)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_hidden()
+                            .child(view.clone()),
+                    ),
+            )
+            .into_any_element();
+        modal_frame(
+            Strings::fill(&strings.leftover_heading, &[("app", app_name)]),
+            IconName::Sparkles,
+            tokens.accent,
+            tokens,
+            true,
+            strings.close.clone(),
+            body,
+            footer,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_cleanup_confirm(
+        &self,
+        view: &Entity<LeftoverPreviewView>,
+        app_name: &str,
+        reboot_required: bool,
+        strings: &'static Strings,
+        tokens: &theme::Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mono_font = cx.theme().mono_font_family.clone();
+        let session = view.read(cx).session();
+        let summary = session.summary();
+        let selected_targets: Vec<String> = session
+            .preview()
+            .items
+            .iter()
+            .filter(|item| session.selection().is_selected(&item.key()))
+            .take(5)
+            .map(|item| target_label(&item.target))
+            .collect();
+        let remaining = summary
+            .selected_count
+            .saturating_sub(selected_targets.len());
+        let mut body = v_flex()
+            .w_full()
+            .gap(metrics::SPACE_3)
+            .child(
+                div()
+                    .text_size(metrics::FONT_MD)
+                    .text_color(tokens.text)
+                    .child(Strings::fill(
+                        &strings.leftover_cleanup_confirm_body,
+                        &[
+                            ("count", &summary.selected_count.to_string()),
+                            ("size", &format_size_bytes(summary.selected_bytes)),
+                        ],
+                    )),
+            )
+            .child(
+                div()
+                    .text_size(metrics::FONT_SM)
+                    .text_color(tokens.text_muted)
+                    .child(Strings::fill(
+                        &strings.leftover_cleanup_confirm_breakdown,
+                        &[
+                            ("safe", &summary.selected_safe.to_string()),
+                            ("review", &summary.selected_review.to_string()),
+                        ],
+                    )),
+            );
+        if reboot_required {
+            body = body.child(
+                h_flex()
+                    .items_start()
+                    .gap(metrics::SPACE_2)
+                    .rounded(metrics::RADIUS_MD)
+                    .border_1()
+                    .border_color(tokens.warning)
+                    .bg(tokens.muted)
+                    .px(metrics::SPACE_3)
+                    .py(metrics::SPACE_2)
+                    .child(
+                        Icon::new(IconName::TriangleAlert)
+                            .with_size(metrics::ICON_SM)
+                            .text_color(tokens.warning),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(metrics::FONT_SM)
+                            .child(Strings::fill(
+                                &strings.uninstall_result_body_reboot_short,
+                                &[("app", app_name)],
+                            )),
+                    ),
+            );
+        }
+        if !selected_targets.is_empty() {
+            let mut targets = v_flex()
+                .w_full()
+                .gap(metrics::SPACE_1)
+                .rounded(metrics::RADIUS_MD)
+                .border_1()
+                .border_color(tokens.border)
+                .bg(tokens.muted)
+                .px(metrics::SPACE_3)
+                .py(metrics::SPACE_2);
+            for target in selected_targets {
+                targets = targets.child(
+                    div()
+                        .w_full()
+                        .font_family(mono_font.clone())
+                        .text_size(metrics::FONT_SM)
+                        .truncate()
+                        .child(target),
+                );
+            }
+            if remaining > 0 {
+                targets = targets.child(
+                    div()
+                        .text_size(metrics::FONT_XS)
+                        .text_color(tokens.text_muted)
+                        .child(Strings::fill(
+                            &strings.leftover_cleanup_more,
+                            &[("count", &remaining.to_string())],
+                        )),
+                );
+            }
+            body = body.child(targets);
+        }
+        body = body.child(
+            h_flex()
+                .items_start()
+                .gap(metrics::SPACE_2)
+                .rounded(metrics::RADIUS_MD)
+                .border_1()
+                .border_color(tokens.border)
+                .px(metrics::SPACE_3)
+                .py(metrics::SPACE_2)
+                .child(
+                    Icon::new(IconName::ShieldCheck)
+                        .with_size(metrics::ICON_SM)
+                        .text_color(tokens.accent),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(metrics::FONT_SM)
+                        .text_color(tokens.text_muted)
+                        .child(strings.leftover_cleanup_confirm_backup_hint.clone()),
+                ),
+        );
+        let footer = h_flex()
+            .gap(metrics::SPACE_2)
+            .child(
+                Button::new("leftover-cleanup-back")
+                    .outline()
+                    .small()
+                    .label(strings.leftover_cleanup_back.clone())
+                    .on_click(cx.listener(|this, _, _, cx| this.cancel_cleanup(cx))),
+            )
+            .child(
+                Button::new("leftover-cleanup-confirm")
+                    .warning()
+                    .small()
+                    .label(strings.leftover_cleanup_confirm_action.clone())
+                    .on_click(cx.listener(|this, _, _, cx| this.confirm_cleanup(cx))),
+            )
+            .into_any_element();
+        modal_frame(
+            strings.leftover_cleanup_confirm_title.clone(),
+            IconName::TriangleAlert,
+            tokens.warning,
+            tokens,
+            true,
+            strings.close.clone(),
+            scroll_body(body.into_any_element(), tokens),
+            footer,
+            cx,
+        )
+    }
+
+    fn render_backups_modal(
+        &self,
+        action_error: Option<&str>,
+        strings: &'static Strings,
+        tokens: &theme::Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mono_font = cx.theme().mono_font_family.clone();
+        let mut body = v_flex().w_full().gap(metrics::SPACE_3);
+        if let Some(error) = action_error {
+            body = body.child(
+                h_flex()
+                    .id("backups-error-banner")
+                    .test_support()
+                    .items_start()
+                    .gap(metrics::SPACE_2)
+                    .rounded(metrics::RADIUS_MD)
+                    .border_1()
+                    .border_color(tokens.danger)
+                    .px(metrics::SPACE_3)
+                    .py(metrics::SPACE_2)
+                    .child(
+                        Icon::new(IconName::CircleAlert)
+                            .with_size(metrics::ICON_SM)
+                            .text_color(tokens.danger),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(metrics::FONT_SM)
+                            .text_color(tokens.danger)
+                            .child(error.to_string()),
+                    ),
+            );
+        }
+        match &self.backups.items {
+            None if self.backups.loading => {
+                body = body.child(
+                    v_flex()
+                        .id("backups-loading")
+                        .test_support()
+                        .w_full()
+                        .items_center()
+                        .gap(metrics::SPACE_2)
+                        .py(metrics::SPACE_6)
+                        .child(
+                            Icon::new(IconName::LoaderCircle)
+                                .with_size(metrics::ICON_LG)
+                                .text_color(tokens.text_muted),
+                        )
+                        .child(
+                            div()
+                                .text_size(metrics::FONT_MD)
+                                .text_color(tokens.text_muted)
+                                .child(strings.backups_loading.clone()),
+                        ),
+                );
+            }
+            None => {
+                let error = self
+                    .backups
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| strings.backups_error.clone());
+                body = body.child(
+                    v_flex()
+                        .id("backups-error")
+                        .test_support()
+                        .w_full()
+                        .items_center()
+                        .gap(metrics::SPACE_2)
+                        .py(metrics::SPACE_5)
+                        .child(state_icon(
+                            IconName::CircleAlert,
+                            tokens.danger,
+                            metrics::ICON_LG,
+                        ))
+                        .child(
+                            div()
+                                .max_w(px(420.))
+                                .text_center()
+                                .text_size(metrics::FONT_SM)
+                                .text_color(tokens.text_muted)
+                                .child(Strings::fill(
+                                    &strings.backups_error,
+                                    &[("detail", &error)],
+                                )),
+                        )
+                        .child(
+                            Button::new("backups-retry")
+                                .outline()
+                                .small()
+                                .label(strings.backups_retry.clone())
+                                .on_click(cx.listener(|this, _, _, cx| this.refresh_backups(cx))),
+                        ),
+                );
+            }
+            Some(items) if items.is_empty() => {
+                body = body.child(
+                    v_flex()
+                        .id("backups-empty")
+                        .test_support()
+                        .w_full()
+                        .items_center()
+                        .gap(metrics::SPACE_2)
+                        .py(metrics::SPACE_6)
+                        .child(state_icon(
+                            IconName::ArchiveRestore,
+                            tokens.text_muted,
+                            metrics::ICON_XL,
+                        ))
+                        .child(
+                            div()
+                                .text_size(metrics::FONT_LG)
+                                .font_semibold()
+                                .child(strings.backups_empty_title.clone()),
+                        )
+                        .child(
+                            div()
+                                .max_w(px(420.))
+                                .text_center()
+                                .text_size(metrics::FONT_MD)
+                                .text_color(tokens.text_muted)
+                                .child(strings.backups_empty_body.clone()),
+                        ),
+                );
+            }
+            Some(items) => {
+                let total_bytes = items.iter().fold(0_u64, |total, backup| {
+                    total.saturating_add(backup.total_size_bytes)
+                });
+                body = body.child(
+                    div()
+                        .text_size(metrics::FONT_SM)
+                        .text_color(tokens.text_muted)
+                        .child(Strings::fill(
+                            &strings.backups_summary,
+                            &[
+                                ("count", &items.len().to_string()),
+                                ("size", &format_size_bytes(total_bytes)),
+                            ],
+                        )),
+                );
+                if let Some(error) = &self.backups.error {
+                    body = body.child(
+                        h_flex()
+                            .id("backups-refresh-error")
+                            .test_support()
+                            .items_start()
+                            .gap(metrics::SPACE_2)
+                            .rounded(metrics::RADIUS_MD)
+                            .border_1()
+                            .border_color(tokens.warning)
+                            .px(metrics::SPACE_3)
+                            .py(metrics::SPACE_2)
+                            .child(
+                                Icon::new(IconName::TriangleAlert)
+                                    .with_size(metrics::ICON_SM)
+                                    .text_color(tokens.warning),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_size(metrics::FONT_SM)
+                                    .text_color(tokens.warning)
+                                    .child(Strings::fill(
+                                        &strings.backups_error,
+                                        &[("detail", error)],
+                                    )),
+                            ),
+                    );
+                }
+                for (index, backup) in items.iter().enumerate() {
+                    let app_name = backup
+                        .app_name
+                        .clone()
+                        .filter(|value| !value.trim().is_empty())
+                        .unwrap_or_else(|| strings.backup_unknown_app.clone());
+                    let summary = Strings::fill(
+                        &strings.backup_summary_line,
+                        &[
+                            ("count", &backup.entry_count.to_string()),
+                            ("size", &format_size_bytes(backup.total_size_bytes)),
+                        ],
+                    );
+                    let backup_id = Strings::fill(&strings.backup_id_line, &[("id", &backup.id)]);
+                    let restore_id = backup.id.clone();
+                    let delete_backup = backup.clone();
+                    body = body.child(
+                        h_flex()
+                            .id(format!("backup-row-{index}"))
+                            .test_support()
+                            .w_full()
+                            .items_center()
+                            .gap(metrics::SPACE_3)
+                            .rounded(metrics::RADIUS_MD)
+                            .border_1()
+                            .border_color(tokens.border)
+                            .px(metrics::SPACE_3)
+                            .py(metrics::SPACE_3)
+                            .child(
+                                Icon::new(IconName::ArchiveRestore)
+                                    .with_size(metrics::ICON_MD)
+                                    .text_color(tokens.accent),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(metrics::SPACE_1)
+                                    .child(
+                                        div()
+                                            .text_size(metrics::FONT_MD)
+                                            .font_semibold()
+                                            .truncate()
+                                            .child(app_name),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap(metrics::SPACE_2)
+                                            .child(pill(summary, tokens.muted, tokens.text_muted))
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .font_family(mono_font.clone())
+                                                    .text_size(metrics::FONT_XS)
+                                                    .text_color(tokens.text_muted)
+                                                    .truncate()
+                                                    .child(backup_id),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .gap(metrics::SPACE_2)
+                                    .child(
+                                        Button::new(format!("backup-restore-{index}"))
+                                            .outline()
+                                            .small()
+                                            .icon(IconName::ArchiveRestore)
+                                            .label(strings.backup_restore.clone())
+                                            .tooltip(strings.backup_restore_tooltip.clone())
+                                            .accessibility_label(
+                                                strings.backup_restore_tooltip.clone(),
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.begin_restore(restore_id.clone(), cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(format!("backup-delete-{index}"))
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::Trash)
+                                            .label(strings.backup_delete.clone())
+                                            .tooltip(strings.backup_delete_tooltip.clone())
+                                            .accessibility_label(
+                                                strings.backup_delete_tooltip.clone(),
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.request_delete_backup(
+                                                    delete_backup.clone(),
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
+                            ),
+                    );
+                }
+            }
+        }
+        let footer = h_flex()
+            .gap(metrics::SPACE_2)
+            .child(
+                Button::new("backups-refresh")
+                    .outline()
+                    .small()
+                    .icon(IconName::RefreshCw)
+                    .label(strings.backups_refresh.clone())
+                    .loading(self.backups.loading)
+                    .disabled(self.backups.loading)
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh_backups(cx))),
+            )
+            .child(
+                Button::new("modal-ok")
+                    .primary()
+                    .small()
+                    .label(strings.close.clone())
+                    .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx))),
+            )
+            .into_any_element();
+        modal_frame(
+            strings.backups_title.clone(),
+            IconName::ArchiveRestore,
+            tokens.accent,
+            tokens,
+            true,
+            strings.close.clone(),
+            scroll_body(body.into_any_element(), tokens),
+            footer,
+            cx,
+        )
+    }
+
+    fn render_restore_confirm(
+        &self,
+        plan: &RestorePlan,
+        overwrite: bool,
+        strings: &'static Strings,
+        tokens: &theme::Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mono_font = cx.theme().mono_font_family.clone();
+        let conflicts = plan.conflict_count();
+        let app_name = plan
+            .manifest
+            .app_name
+            .clone()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| strings.backup_unknown_app.clone());
+        let mut body = v_flex()
+            .w_full()
+            .gap(metrics::SPACE_3)
+            .child(div().text_size(metrics::FONT_MD).child(Strings::fill(
+                &strings.restore_confirm_body,
+                &[("count", &plan.items.len().to_string())],
+            )))
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap(metrics::SPACE_1)
+                    .rounded(metrics::RADIUS_MD)
+                    .bg(tokens.muted)
+                    .px(metrics::SPACE_3)
+                    .py(metrics::SPACE_2)
+                    .child(
+                        div()
+                            .text_size(metrics::FONT_SM)
+                            .font_semibold()
+                            .child(app_name),
+                    )
+                    .child(
+                        div()
+                            .font_family(mono_font.clone())
+                            .text_size(metrics::FONT_XS)
+                            .text_color(tokens.text_muted)
+                            .truncate()
+                            .child(Strings::fill(
+                                &strings.backup_id_line,
+                                &[("id", &plan.manifest.id)],
+                            )),
+                    ),
+            );
+        if conflicts > 0 {
+            body = body.child(
+                h_flex()
+                    .id("restore-conflict-warning")
+                    .test_support()
+                    .items_start()
+                    .gap(metrics::SPACE_2)
+                    .rounded(metrics::RADIUS_MD)
+                    .border_1()
+                    .border_color(tokens.warning)
+                    .px(metrics::SPACE_3)
+                    .py(metrics::SPACE_2)
+                    .child(
+                        Icon::new(IconName::TriangleAlert)
+                            .with_size(metrics::ICON_SM)
+                            .text_color(tokens.warning),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(metrics::FONT_SM)
+                            .child(Strings::fill(
+                                &strings.restore_conflict_warning,
+                                &[("count", &conflicts.to_string())],
+                            )),
+                    ),
+            );
+        } else {
+            body = body.child(
+                h_flex()
+                    .items_start()
+                    .gap(metrics::SPACE_2)
+                    .rounded(metrics::RADIUS_MD)
+                    .border_1()
+                    .border_color(tokens.border)
+                    .px(metrics::SPACE_3)
+                    .py(metrics::SPACE_2)
+                    .child(
+                        Icon::new(IconName::CircleCheck)
+                            .with_size(metrics::ICON_SM)
+                            .text_color(tokens.success),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(metrics::FONT_SM)
+                            .text_color(tokens.text_muted)
+                            .child(strings.restore_conflict_none.clone()),
+                    ),
+            );
+        }
+        let visible_items = plan.items.iter().take(5).collect::<Vec<_>>();
+        let mut items_box = v_flex()
+            .w_full()
+            .gap(metrics::SPACE_1)
+            .rounded(metrics::RADIUS_MD)
+            .border_1()
+            .border_color(tokens.border)
+            .px(metrics::SPACE_3)
+            .py(metrics::SPACE_2);
+        for item in &visible_items {
+            items_box = items_box.child(
+                h_flex()
+                    .items_center()
+                    .gap(metrics::SPACE_2)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_family(mono_font.clone())
+                            .text_size(metrics::FONT_XS)
+                            .truncate()
+                            .child(target_label(&item.target)),
+                    )
+                    .when(item.exists, |this| {
+                        this.child(pill(
+                            strings.restore_conflict_badge.clone(),
+                            tokens.muted,
+                            tokens.warning,
+                        ))
+                    }),
+            );
+        }
+        let remaining = plan.items.len().saturating_sub(visible_items.len());
+        if remaining > 0 {
+            items_box = items_box.child(
+                div()
+                    .text_size(metrics::FONT_XS)
+                    .text_color(tokens.text_muted)
+                    .child(Strings::fill(
+                        &strings.leftover_cleanup_more,
+                        &[("count", &remaining.to_string())],
+                    )),
+            );
+        }
+        body = body.child(items_box);
+        if conflicts > 0 {
+            body = body.child(
+                Checkbox::new("restore-overwrite")
+                    .label(strings.restore_overwrite.clone())
+                    .checked(overwrite)
+                    .on_click(cx.listener(|this, checked, _window, cx| {
+                        this.set_restore_overwrite(*checked, cx);
+                    })),
+            );
+        }
+        let confirm_label = if conflicts > 0 {
+            strings.restore_overwrite_action.clone()
+        } else {
+            strings.restore_confirm_action.clone()
+        };
+        let confirm_button = if conflicts > 0 {
+            Button::new("restore-confirm").warning().small()
+        } else {
+            Button::new("restore-confirm").primary().small()
+        }
+        .label(confirm_label)
+        .disabled(conflicts > 0 && !overwrite)
+        .on_click(cx.listener(|this, _, _, cx| this.confirm_restore(cx)));
+        let footer = h_flex()
+            .gap(metrics::SPACE_2)
+            .child(
+                Button::new("restore-back")
+                    .outline()
+                    .small()
+                    .label(strings.back_to_backups.clone())
+                    .on_click(cx.listener(|this, _, _, cx| this.back_to_backups(cx))),
+            )
+            .child(confirm_button)
+            .into_any_element();
+        modal_frame(
+            strings.restore_confirm_title.clone(),
+            IconName::ArchiveRestore,
+            if conflicts > 0 {
+                tokens.warning
+            } else {
+                tokens.accent
+            },
+            tokens,
+            true,
+            strings.close.clone(),
+            scroll_body(body.into_any_element(), tokens),
+            footer,
+            cx,
+        )
+    }
+
+    fn render_delete_backup_confirm(
+        &self,
+        backup: &BackupSummary,
+        strings: &'static Strings,
+        tokens: &theme::Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let app_name = backup
+            .app_name
+            .clone()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| strings.backup_unknown_app.clone());
+        let body = v_flex()
+            .w_full()
+            .gap(metrics::SPACE_3)
+            .child(
+                h_flex()
+                    .items_start()
+                    .gap(metrics::SPACE_2)
+                    .rounded(metrics::RADIUS_MD)
+                    .border_1()
+                    .border_color(tokens.warning)
+                    .bg(tokens.muted)
+                    .px(metrics::SPACE_3)
+                    .py(metrics::SPACE_2)
+                    .child(
+                        Icon::new(IconName::TriangleAlert)
+                            .with_size(metrics::ICON_SM)
+                            .text_color(tokens.warning),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(metrics::FONT_SM)
+                            .child(Strings::fill(
+                                &strings.delete_backup_confirm_body,
+                                &[
+                                    ("app", &app_name),
+                                    ("id", &backup.id),
+                                    ("count", &backup.entry_count.to_string()),
+                                    ("size", &format_size_bytes(backup.total_size_bytes)),
+                                ],
+                            )),
+                    ),
+            )
+            .into_any_element();
+        let footer = h_flex()
+            .gap(metrics::SPACE_2)
+            .child(
+                Button::new("delete-backup-back")
+                    .outline()
+                    .small()
+                    .label(strings.back_to_backups.clone())
+                    .on_click(cx.listener(|this, _, _, cx| this.back_to_backups(cx))),
+            )
+            .child(
+                Button::new("delete-backup-confirm")
+                    .danger()
+                    .small()
+                    .label(strings.delete_backup_confirm_action.clone())
+                    .on_click(cx.listener(|this, _, _, cx| this.confirm_delete_backup(cx))),
+            )
+            .into_any_element();
+        modal_frame(
+            strings.delete_backup_confirm_title.clone(),
+            IconName::Trash,
+            tokens.danger,
+            tokens,
+            true,
+            strings.close.clone(),
+            scroll_body(body, tokens),
+            footer,
+            cx,
+        )
+    }
+
     fn render_status_bar(
         &self,
         strings: &'static Strings,
@@ -1019,6 +3002,26 @@ impl InventoryView {
         } else {
             String::new()
         };
+        let backup_status = if self.backups.loading && self.backups.items.is_none() {
+            strings.status_backups_loading.clone()
+        } else {
+            match &self.backups.items {
+                Some(items) if items.is_empty() => strings.status_backups_empty.clone(),
+                Some(items) => {
+                    let total_bytes = items.iter().fold(0_u64, |total, backup| {
+                        total.saturating_add(backup.total_size_bytes)
+                    });
+                    Strings::fill(
+                        &strings.status_backups_summary,
+                        &[
+                            ("count", &items.len().to_string()),
+                            ("size", &format_size_bytes(total_bytes)),
+                        ],
+                    )
+                }
+                None => strings.status_backups_error.clone(),
+            }
+        };
         StatusBar::new()
             .h(metrics::STATUS_BAR_HEIGHT)
             .flex_shrink_0()
@@ -1033,10 +3036,13 @@ impl InventoryView {
                     .child(left),
             )
             .right(
-                div()
+                h_flex()
+                    .items_center()
+                    .gap(metrics::SPACE_3)
                     .text_size(metrics::FONT_XS)
                     .text_color(tokens.text_muted)
-                    .child(right),
+                    .child(backup_status)
+                    .when(!right.is_empty(), |this| this.child(right)),
             )
     }
 }
@@ -1045,6 +3051,144 @@ impl Render for InventoryView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.render(window, cx)
     }
+}
+
+fn supports_silent_uninstall(app: &InstalledApp) -> bool {
+    matches!(app.source, AppSource::Msi { .. })
+        || app
+            .quiet_uninstall_string
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+}
+
+fn notice_presentation(tone: NoticeTone, tokens: &theme::Tokens) -> (IconName, Hsla) {
+    match tone {
+        NoticeTone::Info => (IconName::Info, tokens.accent),
+        NoticeTone::Success => (IconName::CircleCheck, tokens.success),
+        NoticeTone::Warning => (IconName::TriangleAlert, tokens.warning),
+        NoticeTone::Error => (IconName::OctagonAlert, tokens.danger),
+    }
+}
+
+fn render_busy_modal(title: &str, message: &str, tokens: &theme::Tokens) -> AnyElement {
+    v_flex()
+        .w_full()
+        .min_h_0()
+        .child(
+            h_flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap(metrics::SPACE_2)
+                .px(metrics::SPACE_5)
+                .py(metrics::SPACE_4)
+                .border_b_1()
+                .border_color(tokens.border)
+                .child(
+                    Icon::new(IconName::LoaderCircle)
+                        .with_size(metrics::ICON_MD)
+                        .text_color(tokens.accent),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(metrics::FONT_XL)
+                        .font_semibold()
+                        .truncate()
+                        .child(title.to_string()),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .px(metrics::SPACE_5)
+                .py(metrics::SPACE_5)
+                .text_size(metrics::FONT_MD)
+                .text_color(tokens.text_muted)
+                .child(message.to_string()),
+        )
+        .into_any_element()
+}
+
+fn scroll_body(content: AnyElement, _tokens: &theme::Tokens) -> AnyElement {
+    div()
+        .id("modal-scroll-body")
+        .test_support()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .overflow_y_scroll()
+        .px(metrics::SPACE_5)
+        .py(metrics::SPACE_4)
+        .child(content)
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn modal_frame(
+    title: String,
+    icon: IconName,
+    color: Hsla,
+    tokens: &theme::Tokens,
+    closable: bool,
+    close_label: String,
+    body: AnyElement,
+    footer: AnyElement,
+    cx: &mut Context<InventoryView>,
+) -> AnyElement {
+    v_flex()
+        .size_full()
+        .min_h_0()
+        .child(
+            h_flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap(metrics::SPACE_2)
+                .px(metrics::SPACE_5)
+                .py(metrics::SPACE_4)
+                .border_b_1()
+                .border_color(tokens.border)
+                .child(
+                    Icon::new(icon)
+                        .with_size(metrics::ICON_MD)
+                        .text_color(color),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(metrics::FONT_XL)
+                        .font_semibold()
+                        .truncate()
+                        .child(title),
+                )
+                .when(closable, |this| {
+                    this.child(
+                        Button::new("modal-close")
+                            .ghost()
+                            .small()
+                            .icon(IconName::X)
+                            .accessibility_label(close_label)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.close_modal(window, cx)),
+                            ),
+                    )
+                }),
+        )
+        .child(body)
+        .child(
+            h_flex()
+                .flex_shrink_0()
+                .w_full()
+                .justify_end()
+                .gap(metrics::SPACE_2)
+                .px(metrics::SPACE_5)
+                .py(metrics::SPACE_4)
+                .border_t_1()
+                .border_color(tokens.border)
+                .child(footer),
+        )
+        .into_any_element()
 }
 
 fn detail_field(
@@ -1392,11 +3536,12 @@ pub fn bind_keys(cx: &mut App) {
     let focus_search = "cmd-f";
     #[cfg(not(target_os = "macos"))]
     let focus_search = "ctrl-f";
-    cx.bind_keys([KeyBinding::new(
-        focus_search,
-        FocusSearch,
-        Some("UnisInventory"),
-    )]);
+    cx.bind_keys([
+        KeyBinding::new(focus_search, FocusSearch, Some("UnisInventory")),
+        KeyBinding::new("escape", CloseModal, Some("UnisInventory")),
+        KeyBinding::new("escape", CloseModal, Some("UnisModal")),
+        KeyBinding::new("delete", UninstallSelected, Some("UnisInventory")),
+    ]);
 }
 
 #[cfg(test)]
@@ -1480,12 +3625,20 @@ mod headless_tests {
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{Focusable as _, TestAppContext, px, size};
     use parking_lot::Mutex;
-    use unis_app::AppIcon;
-    use unis_core::{AppSource, InstallScope, InstalledApp, RegistryHive, RegistryView};
+    use unis_app::{AppIcon, LeftoverPreviewSession, RestorePlan, RestorePlanItem, RestoreReport};
+    use unis_core::{
+        AppSource, BackupEntry, BackupManifest, BackupPayload, BackupSummary, ClassifiedLeftover,
+        ExitOutcome, InstallScope, InstalledApp, LeftoverCandidate, LeftoverClass, LeftoverReason,
+        LeftoverReport, LeftoverSource, LeftoverTarget, OwnershipEvidence, PathFacts,
+        PlannedUninstallCommand, RegistryHive, RegistryKeyRef, RegistryView, UninstallMode,
+        UninstallPlan, UninstallResult,
+    };
+
+    use crate::actions::AppActions;
 
     use super::{
-        IconSource, InventorySource, InventoryView, Locale, NoopIconSource, bind_keys,
-        texture_from_icon,
+        CleanupState, IconSource, InventorySource, InventoryView, Locale, Modal, NoopIconSource,
+        NoticeTone, bind_keys, texture_from_icon,
     };
 
     struct FakeSource {
@@ -1513,6 +3666,283 @@ mod headless_tests {
                 .pop_front()
                 .unwrap_or_else(|| Ok(Vec::new()))
         }
+    }
+
+    struct FakeActionState {
+        calls: Vec<String>,
+        plan_error: Option<String>,
+        execute: Result<UninstallResult, String>,
+        scan: Result<LeftoverPreviewSession, String>,
+        clean: Result<BackupManifest, String>,
+        backups: Result<Vec<BackupSummary>, String>,
+        restore_plan: Result<RestorePlan, String>,
+        restore: Result<RestoreReport, String>,
+        delete: Result<(), String>,
+    }
+
+    struct FakeActions {
+        state: Mutex<FakeActionState>,
+    }
+
+    impl FakeActions {
+        fn new() -> Self {
+            let manifest = cleanup_manifest();
+            Self {
+                state: Mutex::new(FakeActionState {
+                    calls: Vec::new(),
+                    plan_error: None,
+                    execute: Ok(uninstall_result(ExitOutcome::Success, Some(0))),
+                    scan: Ok(leftover_session()),
+                    clean: Ok(manifest.clone()),
+                    backups: Ok(vec![
+                        backup_summary("1700000000-contoso", Some("Contoso Editor"), 2, 4096),
+                        backup_summary("1700000100-fabrikam", None, 1, 512),
+                    ]),
+                    restore_plan: Ok(RestorePlan {
+                        manifest: manifest.clone(),
+                        items: vec![RestorePlanItem {
+                            target: LeftoverTarget::FileSystem(PathBuf::from(
+                                r"C:\Program Files\Contoso",
+                            )),
+                            exists: false,
+                        }],
+                    }),
+                    restore: Ok(RestoreReport {
+                        backup_id: manifest.id.clone(),
+                        restored_count: 1,
+                        overwritten_count: 0,
+                    }),
+                    delete: Ok(()),
+                }),
+            }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.state.lock().calls.clone()
+        }
+
+        fn set_plan_error(&self, error: &str) {
+            self.state.lock().plan_error = Some(error.to_string());
+        }
+
+        fn set_execute_result(&self, result: Result<UninstallResult, String>) {
+            self.state.lock().execute = result;
+        }
+
+        fn set_clean_result(&self, result: Result<BackupManifest, String>) {
+            self.state.lock().clean = result;
+        }
+
+        fn set_backups_result(&self, result: Result<Vec<BackupSummary>, String>) {
+            self.state.lock().backups = result;
+        }
+
+        fn set_restore_plan_result(&self, result: Result<RestorePlan, String>) {
+            self.state.lock().restore_plan = result;
+        }
+
+        fn set_restore_result(&self, result: Result<RestoreReport, String>) {
+            self.state.lock().restore = result;
+        }
+
+        fn set_delete_result(&self, result: Result<(), String>) {
+            self.state.lock().delete = result;
+        }
+    }
+
+    impl AppActions for FakeActions {
+        fn plan_uninstall(
+            &self,
+            app: &InstalledApp,
+            mode: UninstallMode,
+        ) -> Result<UninstallPlan, String> {
+            let mut state = self.state.lock();
+            state.calls.push(format!("plan:{}:{mode:?}", app.id));
+            if let Some(error) = &state.plan_error {
+                return Err(error.clone());
+            }
+            Ok(UninstallPlan {
+                app_id: app.id.clone(),
+                app_name: app.name.clone(),
+                mode,
+                command: PlannedUninstallCommand::Exe {
+                    program: r"C:\Program Files\Contoso\uninstall.exe".to_string(),
+                    args: if mode == UninstallMode::Silent {
+                        vec!["/S".to_string()]
+                    } else {
+                        Vec::new()
+                    },
+                },
+                requires_elevation: true,
+            })
+        }
+
+        fn execute_uninstall(&self, plan: &UninstallPlan) -> Result<UninstallResult, String> {
+            let mut state = self.state.lock();
+            state.calls.push(format!("execute:{}", plan.app_id));
+            state.execute.clone()
+        }
+
+        fn scan_leftovers(&self, app: &InstalledApp) -> Result<LeftoverPreviewSession, String> {
+            let mut state = self.state.lock();
+            state.calls.push(format!("scan:{}", app.id));
+            state.scan.clone()
+        }
+
+        fn clean_leftovers(
+            &self,
+            _session: &LeftoverPreviewSession,
+        ) -> Result<BackupManifest, String> {
+            let mut state = self.state.lock();
+            state.calls.push("clean".to_string());
+            state.clean.clone()
+        }
+
+        fn list_backups(&self) -> Result<Vec<BackupSummary>, String> {
+            let mut state = self.state.lock();
+            state.calls.push("list_backups".to_string());
+            state.backups.clone()
+        }
+
+        fn prepare_restore(&self, backup_id: &str) -> Result<RestorePlan, String> {
+            let mut state = self.state.lock();
+            state.calls.push(format!("prepare_restore:{backup_id}"));
+            state.restore_plan.clone()
+        }
+
+        fn restore_backup(
+            &self,
+            backup_id: &str,
+            overwrite_existing: bool,
+        ) -> Result<RestoreReport, String> {
+            let mut state = self.state.lock();
+            state
+                .calls
+                .push(format!("restore:{backup_id}:{overwrite_existing}"));
+            state.restore.clone()
+        }
+
+        fn delete_backup(&self, backup_id: &str) -> Result<(), String> {
+            let mut state = self.state.lock();
+            state.calls.push(format!("delete:{backup_id}"));
+            state.delete.clone()
+        }
+    }
+
+    fn uninstall_result(outcome: ExitOutcome, exit_code: Option<u32>) -> UninstallResult {
+        UninstallResult {
+            app_id: "contoso".to_string(),
+            app_name: "Contoso Editor".to_string(),
+            mode: UninstallMode::Silent,
+            outcome,
+            exit_code,
+            elevated: true,
+            process_left_running: false,
+        }
+    }
+
+    fn backup_summary(
+        id: &str,
+        app_name: Option<&str>,
+        entry_count: usize,
+        total_size_bytes: u64,
+    ) -> BackupSummary {
+        BackupSummary {
+            id: id.to_string(),
+            created_at: 1_700_000_000,
+            app_name: app_name.map(str::to_string),
+            entry_count,
+            total_size_bytes,
+        }
+    }
+
+    fn cleanup_manifest() -> BackupManifest {
+        let mut manifest = BackupManifest::new("1700000000-contoso", 1_700_000_000);
+        manifest.app_id = Some("contoso".to_string());
+        manifest.app_name = Some("Contoso Editor".to_string());
+        manifest.entries.push(BackupEntry {
+            target: LeftoverTarget::FileSystem(PathBuf::from(r"C:\Program Files\Contoso")),
+            captured_at: 1_700_000_000,
+            payload: BackupPayload::File {
+                stored_path: "files/0001".to_string(),
+                size_bytes: 2 * 1024 * 1024,
+                sha256: unis_core::sha256_hex(b"contoso"),
+                modified_unix: None,
+            },
+        });
+        manifest
+    }
+
+    fn leftover_report() -> LeftoverReport {
+        fn item(
+            target: LeftoverTarget,
+            source: LeftoverSource,
+            ownership: OwnershipEvidence,
+            classification: LeftoverClass,
+            reason: LeftoverReason,
+            size: Option<u64>,
+        ) -> ClassifiedLeftover {
+            ClassifiedLeftover {
+                candidate: LeftoverCandidate {
+                    target,
+                    source,
+                    ownership,
+                    path_facts: Some(PathFacts::default()),
+                },
+                classification,
+                reason,
+                observed_size_bytes: size,
+            }
+        }
+        LeftoverReport {
+            app_id: "contoso".to_string(),
+            app_name: "Contoso Editor".to_string(),
+            items: vec![
+                item(
+                    LeftoverTarget::FileSystem(PathBuf::from(r"C:\Program Files\Contoso")),
+                    LeftoverSource::InstallLocation,
+                    OwnershipEvidence::RegisteredInstallLocation,
+                    LeftoverClass::SafeToClean,
+                    LeftoverReason::RegisteredInstallLocation,
+                    Some(2 * 1024 * 1024),
+                ),
+                item(
+                    LeftoverTarget::RegistryKey(RegistryKeyRef::new(
+                        RegistryHive::CurrentUser,
+                        RegistryView::Registry64,
+                        r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Contoso",
+                    )),
+                    LeftoverSource::UninstallRegistryKey,
+                    OwnershipEvidence::RegisteredUninstallEntry,
+                    LeftoverClass::SafeToClean,
+                    LeftoverReason::RegisteredUninstallKey,
+                    None,
+                ),
+                item(
+                    LeftoverTarget::FileSystem(PathBuf::from(
+                        r"C:\Users\Contoso\AppData\Local\Contoso",
+                    )),
+                    LeftoverSource::ApplicationData,
+                    OwnershipEvidence::NameMatch,
+                    LeftoverClass::NeedsReview,
+                    LeftoverReason::NameMatchRequiresReview,
+                    Some(4096),
+                ),
+                item(
+                    LeftoverTarget::FileSystem(PathBuf::from(r"C:\Program Files\Contoso\link")),
+                    LeftoverSource::InstallLocation,
+                    OwnershipEvidence::RegisteredInstallLocation,
+                    LeftoverClass::Protected,
+                    LeftoverReason::ReparsePoint,
+                    Some(1024),
+                ),
+            ],
+            diff: None,
+        }
+    }
+
+    fn leftover_session() -> LeftoverPreviewSession {
+        LeftoverPreviewSession::from_report(&leftover_report())
     }
 
     fn app(id: &str, name: &str) -> InstalledApp {
@@ -1581,6 +4011,31 @@ mod headless_tests {
                 cx,
                 Arc::new(source),
                 Arc::new(NoopIconSource),
+                locale,
+            )
+        })
+    }
+
+    fn open_view_with_actions(
+        cx: &mut TestAppContext,
+        source: FakeSource,
+        actions: Arc<FakeActions>,
+        locale: Locale,
+    ) -> (
+        gpui_kit::Entity<InventoryView>,
+        &mut gpui_kit::VisualTestContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            bind_keys(cx);
+        });
+        cx.add_window_view(move |window, cx| {
+            InventoryView::new_with_actions(
+                window,
+                cx,
+                Arc::new(source),
+                Arc::new(NoopIconSource),
+                actions,
                 locale,
             )
         })
@@ -1880,6 +4335,704 @@ mod headless_tests {
         }
         view.read_with(cx, |view, cx| {
             assert_eq!(view.table.read(cx).delegate().rows_count(cx), 2);
+        });
+    }
+
+    fn begin_uninstall(cx: &mut gpui_kit::VisualTestContext) {
+        cx.update(|window, cx| {
+            window.click("uninstall-app", cx);
+            window.render_frame(cx);
+        });
+    }
+
+    fn run_uninstall(cx: &mut gpui_kit::VisualTestContext) {
+        cx.update(|window, cx| {
+            window.click("uninstall-confirm", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+    }
+
+    #[gpui_kit::test]
+    fn uninstall_dialog_builds_plan_and_switches_mode(cx: &mut TestAppContext) {
+        let actions = Arc::new(FakeActions::new());
+        let (view, cx) = open_view_with_actions(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            actions.clone(),
+            Locale::ZhCn,
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+
+        begin_uninstall(cx);
+        view.read_with(cx, |view, _| match &view.modal {
+            Some(Modal::UninstallConfirm { app, mode, plan }) => {
+                assert_eq!(app.id, "contoso");
+                assert_eq!(*mode, UninstallMode::Silent);
+                let plan = plan.as_ref().expect("plan");
+                assert_eq!(plan.mode, UninstallMode::Silent);
+                assert!(plan.requires_elevation);
+            }
+            _ => panic!("expected uninstall confirmation"),
+        });
+        cx.update(|window, _| {
+            assert!(window.try_find("uninstall-confirm").is_some());
+            assert!(window.try_find("uninstall-mode-interactive").is_some());
+            assert!(window.try_find("uninstall-mode-silent").is_some());
+        });
+
+        cx.update(|window, cx| {
+            window.click("uninstall-mode-interactive", cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, _| match &view.modal {
+            Some(Modal::UninstallConfirm { mode, plan, .. }) => {
+                assert_eq!(*mode, UninstallMode::Interactive);
+                assert_eq!(
+                    plan.as_ref().expect("plan").mode,
+                    UninstallMode::Interactive
+                );
+            }
+            _ => panic!("expected uninstall confirmation"),
+        });
+        let calls: Vec<String> = actions
+            .calls()
+            .into_iter()
+            .filter(|call| call.starts_with("plan:"))
+            .collect();
+        assert_eq!(
+            calls,
+            vec![
+                "plan:contoso:Silent".to_string(),
+                "plan:contoso:Interactive".to_string()
+            ]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn plan_error_keeps_dialog_open_and_blocks_execution(cx: &mut TestAppContext) {
+        let actions = Arc::new(FakeActions::new());
+        actions.set_plan_error("the application has no usable uninstall command");
+        let (view, cx) = open_view_with_actions(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            actions.clone(),
+            Locale::En,
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        begin_uninstall(cx);
+        cx.update(|window, cx| {
+            window.click("uninstall-confirm", cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, _| match &view.modal {
+            Some(Modal::UninstallConfirm { plan, .. }) => {
+                assert!(plan.is_err());
+            }
+            _ => panic!("expected uninstall confirmation"),
+        });
+        assert!(
+            !actions
+                .calls()
+                .iter()
+                .any(|call| call.starts_with("execute:"))
+        );
+    }
+
+    #[gpui_kit::test]
+    fn uninstall_flow_scans_and_cleans_only_after_confirmation(cx: &mut TestAppContext) {
+        let actions = Arc::new(FakeActions::new());
+        let (view, cx) = open_view_with_actions(
+            cx,
+            FakeSource::sequence([
+                Ok(fixture_apps()),
+                Ok(Vec::new()),
+                Ok(Vec::new()),
+                Ok(Vec::new()),
+            ]),
+            actions.clone(),
+            Locale::En,
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        begin_uninstall(cx);
+        run_uninstall(cx);
+
+        view.read_with(cx, |view, cx| match &view.modal {
+            Some(Modal::Leftovers {
+                view: preview,
+                app_name,
+                reboot_required,
+                cleanup,
+            }) => {
+                assert_eq!(app_name, "Contoso Editor");
+                assert!(!reboot_required);
+                assert!(matches!(cleanup, CleanupState::Idle));
+                assert_eq!(preview.read(cx).session().summary().selected_count, 2);
+            }
+            _ => panic!("expected leftovers preview"),
+        });
+        let calls = actions.calls();
+        assert!(calls.contains(&"execute:contoso".to_string()));
+        assert!(calls.contains(&"scan:contoso".to_string()));
+        assert!(!calls.contains(&"clean".to_string()));
+
+        cx.update(|window, cx| {
+            window.click("clean-leftovers", cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, _| {
+            assert!(matches!(view.modal, Some(Modal::CleanupConfirm { .. })));
+        });
+        assert!(!actions.calls().contains(&"clean".to_string()));
+        cx.update(|window, _| {
+            assert!(window.try_find("leftover-cleanup-confirm").is_some());
+            assert!(window.try_find("leftover-cleanup-back").is_some());
+        });
+
+        cx.update(|window, cx| {
+            window.click("leftover-cleanup-back", cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, _| {
+            assert!(matches!(view.modal, Some(Modal::Leftovers { .. })));
+        });
+        cx.update(|window, cx| {
+            window.click("clean-leftovers", cx);
+            window.render_frame(cx);
+            window.click("leftover-cleanup-confirm", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, _| match &view.modal {
+            Some(Modal::Notice { tone, title, .. }) => {
+                assert_eq!(*tone, NoticeTone::Success);
+                assert_eq!(title, "Leftovers cleaned");
+            }
+            _ => panic!("expected cleanup success notice"),
+        });
+        assert_eq!(
+            actions
+                .calls()
+                .iter()
+                .filter(|call| call.as_str() == "clean")
+                .count(),
+            1
+        );
+    }
+
+    #[gpui_kit::test]
+    fn cleanup_failure_returns_to_preview_with_error(cx: &mut TestAppContext) {
+        let actions = Arc::new(FakeActions::new());
+        actions.set_clean_result(Err("Contoso data is in use".to_string()));
+        let (view, cx) =
+            open_view_with_actions(cx, FakeSource::ok(fixture_apps()), actions, Locale::En);
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        begin_uninstall(cx);
+        run_uninstall(cx);
+        cx.update(|window, cx| {
+            window.click("clean-leftovers", cx);
+            window.render_frame(cx);
+            window.click("leftover-cleanup-confirm", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, cx| match &view.modal {
+            Some(Modal::Leftovers {
+                cleanup: CleanupState::Failed(error),
+                view: preview,
+                ..
+            }) => {
+                assert_eq!(error, "Contoso data is in use");
+                assert_eq!(preview.read(cx).session().summary().selected_count, 2);
+            }
+            _ => panic!("expected leftover preview with failure"),
+        });
+        cx.update(|window, _| {
+            assert!(window.try_find("leftover-cleanup-error").is_some());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn cancelled_uninstall_shows_result_without_scanning(cx: &mut TestAppContext) {
+        let actions = Arc::new(FakeActions::new());
+        actions.set_execute_result(Ok(uninstall_result(ExitOutcome::UserCancelled, Some(1602))));
+        let (view, cx) = open_view_with_actions(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            actions.clone(),
+            Locale::En,
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        begin_uninstall(cx);
+        run_uninstall(cx);
+        view.read_with(cx, |view, _| match &view.modal {
+            Some(Modal::UninstallResult { result, .. }) => {
+                assert_eq!(result.outcome, ExitOutcome::UserCancelled);
+                assert_eq!(result.exit_code, Some(1602));
+            }
+            _ => panic!("expected uninstall result"),
+        });
+        assert!(!actions.calls().iter().any(|call| call.starts_with("scan:")));
+    }
+
+    #[gpui_kit::test]
+    fn reboot_required_uninstall_keeps_reboot_banner_in_leftovers(cx: &mut TestAppContext) {
+        let actions = Arc::new(FakeActions::new());
+        actions.set_execute_result(Ok(uninstall_result(
+            ExitOutcome::SuccessRebootRequired,
+            Some(3010),
+        )));
+        let (view, cx) =
+            open_view_with_actions(cx, FakeSource::ok(fixture_apps()), actions, Locale::En);
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        begin_uninstall(cx);
+        run_uninstall(cx);
+        view.read_with(cx, |view, _| match &view.modal {
+            Some(Modal::Leftovers {
+                reboot_required, ..
+            }) => assert!(*reboot_required),
+            _ => panic!("expected leftovers preview"),
+        });
+        cx.update(|window, _| {
+            assert!(window.try_find("leftover-reboot-warning").is_some());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn uninstall_and_cleanup_dialogs_fit_at_supported_scales(cx: &mut TestAppContext) {
+        let actions = Arc::new(FakeActions::new());
+        let (view, cx) =
+            open_view_with_actions(cx, FakeSource::ok(fixture_apps()), actions, Locale::En);
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        begin_uninstall(cx);
+        let handle = cx.windows()[0];
+        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+            cx.simulate_window_scale_factor_change(handle, scale);
+            cx.simulate_window_resize(handle, size(px(900.), px(560.)));
+            cx.update(|window, cx| {
+                window.render_frame(cx);
+                let card = window.find("modal-card").bounds();
+                let confirm = window.find("uninstall-confirm").bounds();
+                assert!(card.origin.x >= px(0.) && card.origin.y >= px(0.));
+                assert!(
+                    card.origin.x + card.size.width <= px(901.),
+                    "modal overflows horizontally at {scale}"
+                );
+                assert!(
+                    card.origin.y + card.size.height <= px(561.),
+                    "modal overflows vertically at {scale}"
+                );
+                assert!(confirm.size.width > px(0.), "confirm visible at {scale}");
+                assert!(confirm.origin.x + confirm.size.width <= px(901.));
+                assert!(confirm.origin.y + confirm.size.height <= px(561.));
+            });
+        }
+        cx.update(|window, cx| {
+            window.click("uninstall-cancel", cx);
+            window.render_frame(cx);
+        });
+        begin_uninstall(cx);
+        run_uninstall(cx);
+        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+            cx.simulate_window_scale_factor_change(handle, scale);
+            cx.simulate_window_resize(handle, size(px(900.), px(560.)));
+            cx.update(|window, cx| {
+                window.render_frame(cx);
+                let preview = window.find("leftover-preview").bounds();
+                let clean = window.find("clean-leftovers").bounds();
+                assert!(preview.size.width > px(200.), "preview width at {scale}");
+                assert!(preview.size.height > px(100.), "preview height at {scale}");
+                assert!(clean.size.width > px(0.), "clean visible at {scale}");
+                assert!(clean.origin.x + clean.size.width <= px(901.));
+                assert!(clean.origin.y + clean.size.height <= px(561.));
+            });
+        }
+        cx.update(|window, cx| {
+            window.click("clean-leftovers", cx);
+            window.render_frame(cx);
+        });
+        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+            cx.simulate_window_scale_factor_change(handle, scale);
+            cx.simulate_window_resize(handle, size(px(900.), px(560.)));
+            cx.update(|window, cx| {
+                window.render_frame(cx);
+                let confirm = window.find("leftover-cleanup-confirm").bounds();
+                assert!(confirm.size.width > px(0.), "cleanup confirm at {scale}");
+                assert!(confirm.origin.x + confirm.size.width <= px(901.));
+                assert!(confirm.origin.y + confirm.size.height <= px(561.));
+            });
+        }
+        view.read_with(cx, |view, _| {
+            assert!(matches!(view.modal, Some(Modal::CleanupConfirm { .. })));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn backups_modal_lists_and_restores_with_conflict_confirmation(cx: &mut TestAppContext) {
+        let actions = Arc::new(FakeActions::new());
+        let manifest = cleanup_manifest();
+        actions.set_restore_plan_result(Ok(RestorePlan {
+            manifest: manifest.clone(),
+            items: vec![RestorePlanItem {
+                target: LeftoverTarget::FileSystem(PathBuf::from(r"C:\Program Files\Contoso")),
+                exists: true,
+            }],
+        }));
+        actions.set_restore_result(Ok(RestoreReport {
+            backup_id: manifest.id.clone(),
+            restored_count: 1,
+            overwritten_count: 1,
+        }));
+        let (view, cx) = open_view_with_actions(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            actions.clone(),
+            Locale::En,
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.backups.items.as_ref().map(Vec::len), Some(2));
+        });
+        cx.update(|window, cx| {
+            window.click("open-backups", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, _| {
+            assert!(matches!(view.modal, Some(Modal::Backups { .. })));
+        });
+        cx.update(|window, _| {
+            assert!(window.try_find("backup-row-0").is_some());
+            assert!(window.try_find("backup-restore-0").is_some());
+            assert!(window.try_find("backup-delete-0").is_some());
+            assert!(window.try_find("backup-restore-1").is_some());
+        });
+
+        cx.update(|window, cx| {
+            window.click("backup-restore-0", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, _| match &view.modal {
+            Some(Modal::RestoreConfirm { plan, overwrite }) => {
+                assert!(!overwrite);
+                assert_eq!(plan.conflict_count(), 1);
+            }
+            _ => panic!("expected restore confirmation"),
+        });
+        cx.update(|window, _| {
+            assert!(window.try_find("restore-conflict-warning").is_some());
+        });
+        cx.update(|window, cx| {
+            window.click("restore-confirm", cx);
+        });
+        cx.run_until_parked();
+        assert!(
+            !actions
+                .calls()
+                .iter()
+                .any(|call| call.starts_with("restore:"))
+        );
+
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            window.click("restore-overwrite", cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, _| match &view.modal {
+            Some(Modal::RestoreConfirm { overwrite, .. }) => assert!(*overwrite),
+            _ => panic!("expected restore confirmation"),
+        });
+        cx.update(|window, cx| {
+            window.click("restore-confirm", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, _| match &view.modal {
+            Some(Modal::Notice {
+                tone, title, body, ..
+            }) => {
+                assert_eq!(*tone, NoticeTone::Success);
+                assert_eq!(title, "Restore complete");
+                assert!(body.contains("overwrote 1"), "body: {body}");
+            }
+            _ => panic!("expected restore success notice"),
+        });
+        assert!(
+            actions
+                .calls()
+                .contains(&"prepare_restore:1700000000-contoso".to_string())
+        );
+        assert!(
+            actions
+                .calls()
+                .contains(&"restore:1700000000-contoso:true".to_string())
+        );
+    }
+
+    #[gpui_kit::test]
+    fn backups_without_conflicts_restore_directly(cx: &mut TestAppContext) {
+        let actions = Arc::new(FakeActions::new());
+        let (view, cx) = open_view_with_actions(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            actions.clone(),
+            Locale::En,
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|window, cx| {
+            window.click("open-backups", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|window, cx| {
+            window.click("backup-restore-0", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|window, _| {
+            assert!(window.try_find("restore-conflict-warning").is_none());
+            assert!(window.try_find("restore-overwrite").is_none());
+        });
+        view.read_with(cx, |view, _| match &view.modal {
+            Some(Modal::RestoreConfirm { overwrite, .. }) => assert!(!overwrite),
+            _ => panic!("expected restore confirmation"),
+        });
+        cx.update(|window, cx| {
+            window.click("restore-confirm", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, _| {
+            assert!(matches!(
+                view.modal,
+                Some(Modal::Notice {
+                    tone: NoticeTone::Success,
+                    ..
+                })
+            ));
+        });
+        assert!(
+            actions
+                .calls()
+                .contains(&"restore:1700000000-contoso:false".to_string())
+        );
+    }
+
+    #[gpui_kit::test]
+    fn deleting_backup_confirms_and_reports_failure(cx: &mut TestAppContext) {
+        let actions = Arc::new(FakeActions::new());
+        actions.set_delete_result(Err("Contoso backup is locked".to_string()));
+        let (view, cx) = open_view_with_actions(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            actions.clone(),
+            Locale::En,
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|window, cx| {
+            window.click("open-backups", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|window, cx| {
+            window.click("backup-delete-0", cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, _| {
+            assert!(matches!(
+                view.modal,
+                Some(Modal::DeleteBackupConfirm { .. })
+            ));
+        });
+        cx.update(|window, cx| {
+            window.click("delete-backup-back", cx);
+            window.render_frame(cx);
+            window.click("backup-delete-0", cx);
+            window.render_frame(cx);
+            window.click("delete-backup-confirm", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, _| match &view.modal {
+            Some(Modal::Backups { error: Some(error) }) => {
+                assert!(error.contains("Contoso backup is locked"), "error: {error}");
+            }
+            _ => panic!("expected backups modal with error"),
+        });
+        cx.update(|window, _| {
+            assert!(window.try_find("backups-error-banner").is_some());
+        });
+        assert!(
+            actions
+                .calls()
+                .contains(&"delete:1700000000-contoso".to_string())
+        );
+
+        actions.set_delete_result(Ok(()));
+        cx.update(|window, cx| {
+            window.click("backup-delete-1", cx);
+            window.render_frame(cx);
+            window.click("delete-backup-confirm", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, _| match &view.modal {
+            Some(Modal::Notice { tone, title, .. }) => {
+                assert_eq!(*tone, NoticeTone::Success);
+                assert_eq!(title, "Backup deleted");
+            }
+            _ => panic!("expected delete success notice"),
+        });
+        assert!(
+            actions
+                .calls()
+                .contains(&"delete:1700000100-fabrikam".to_string())
+        );
+    }
+
+    #[gpui_kit::test]
+    fn backups_load_error_offers_retry_and_empty_state(cx: &mut TestAppContext) {
+        let actions = Arc::new(FakeActions::new());
+        actions.set_backups_result(Err("quarantine unreadable".to_string()));
+        let (view, cx) = open_view_with_actions(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            actions.clone(),
+            Locale::En,
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|window, cx| {
+            window.click("open-backups", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, _| {
+            assert!(view.backups.items.is_none());
+            assert_eq!(view.backups.error.as_deref(), Some("quarantine unreadable"));
+        });
+        cx.update(|window, _| {
+            assert!(window.try_find("backups-error").is_some());
+            assert!(window.try_find("backups-retry").is_some());
+        });
+
+        actions.set_backups_result(Ok(Vec::new()));
+        cx.update(|window, cx| {
+            window.click("backups-retry", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.backups.items.as_ref().map(Vec::len), Some(0));
+            assert!(view.backups.error.is_none());
+        });
+        cx.update(|window, _| {
+            assert!(window.try_find("backups-empty").is_some());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn backups_and_restore_dialogs_fit_at_supported_scales(cx: &mut TestAppContext) {
+        let actions = Arc::new(FakeActions::new());
+        let (view, cx) =
+            open_view_with_actions(cx, FakeSource::ok(fixture_apps()), actions, Locale::ZhCn);
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|window, cx| {
+            window.click("open-backups", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        let handle = cx.windows()[0];
+        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+            cx.simulate_window_scale_factor_change(handle, scale);
+            cx.simulate_window_resize(handle, size(px(900.), px(560.)));
+            cx.update(|window, cx| {
+                window.render_frame(cx);
+                let card = window.find("modal-card").bounds();
+                let restore = window.find("backup-restore-0").bounds();
+                let delete = window.find("backup-delete-0").bounds();
+                assert!(card.origin.x >= px(0.) && card.origin.y >= px(0.));
+                assert!(card.origin.x + card.size.width <= px(901.));
+                assert!(card.origin.y + card.size.height <= px(561.));
+                assert!(restore.size.width > px(0.), "restore visible at {scale}");
+                assert!(delete.size.width > px(0.), "delete visible at {scale}");
+                assert!(restore.origin.x + restore.size.width <= px(901.));
+                assert!(delete.origin.x + delete.size.width <= px(901.));
+            });
+        }
+        cx.update(|window, cx| {
+            window.click("backup-restore-0", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+            cx.simulate_window_scale_factor_change(handle, scale);
+            cx.simulate_window_resize(handle, size(px(900.), px(560.)));
+            cx.update(|window, cx| {
+                window.render_frame(cx);
+                let confirm = window.find("restore-confirm").bounds();
+                let card = window.find("modal-card").bounds();
+                assert!(card.origin.x + card.size.width <= px(901.));
+                assert!(card.origin.y + card.size.height <= px(561.));
+                assert!(confirm.size.width > px(0.), "confirm visible at {scale}");
+                assert!(confirm.origin.x + confirm.size.width <= px(901.));
+                assert!(confirm.origin.y + confirm.size.height <= px(561.));
+            });
+        }
+        view.read_with(cx, |view, _| {
+            assert!(matches!(view.modal, Some(Modal::RestoreConfirm { .. })));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn keyboard_opens_uninstall_with_delete_and_closes_with_escape(cx: &mut TestAppContext) {
+        let actions = Arc::new(FakeActions::new());
+        let (view, cx) =
+            open_view_with_actions(cx, FakeSource::ok(fixture_apps()), actions, Locale::En);
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+
+        cx.simulate_keystrokes("delete");
+        view.read_with(cx, |view, _| {
+            assert!(
+                view.modal.is_none(),
+                "search focus must not trigger uninstall"
+            );
+        });
+        cx.simulate_keystrokes("enter");
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(
+                view.read(cx)
+                    .table
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
+        });
+        cx.simulate_keystrokes("delete");
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, _| {
+            assert!(matches!(view.modal, Some(Modal::UninstallConfirm { .. })));
+        });
+        cx.simulate_keystrokes("escape");
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|window, cx| {
+            let view = view.read(cx);
+            assert!(view.modal.is_none());
+            assert!(view.search.read(cx).focus_handle(cx).is_focused(window));
         });
     }
 }

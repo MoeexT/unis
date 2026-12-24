@@ -1,0 +1,60 @@
+{
+  "about": "隔离区备份管理：查看列表与状态栏摘要、检查还原冲突、显式确认覆盖后还原、确认永久删除备份以及空态/错误重试。使用内存假备份仓库，不读写真实隔离区。",
+  "window": [900, 560],
+  "fixture": "backups",
+  "steps": [
+    {
+      "wait": 300,
+      "inspect": "inventory",
+      "label": "inventory-with-backups",
+      "expect": { "locale": "zh-CN" },
+      "capture": "inventory-backups-status-zh-light"
+    },
+    {
+      "control": { "click": "open-backups" },
+      "wait": 200,
+      "capture": "backups-modal-zh-light"
+    },
+    {
+      "control": { "click": "backup-restore-0" },
+      "wait": 200,
+      "capture": "restore-confirm-conflict-zh-light"
+    },
+    {
+      "control": { "click": "restore-overwrite" },
+      "wait": 100,
+      "capture": "restore-confirm-overwrite-zh-light"
+    },
+    {
+      "control": { "click": "restore-confirm" },
+      "wait": 300,
+      "capture": "restore-done-zh-light"
+    },
+    {
+      "control": { "click": "modal-ok" },
+      "wait": 100
+    },
+    {
+      "control": { "click": "open-backups" },
+      "wait": 200
+    },
+    {
+      "control": { "click": "backup-delete-1" },
+      "wait": 100,
+      "capture": "delete-backup-confirm-zh-light"
+    },
+    {
+      "control": { "click": "delete-backup-back" },
+      "wait": 100
+    },
+    {
+      "control": { "theme": "dark" },
+      "wait": 100
+    },
+    {
+      "control": { "locale": "en" },
+      "wait": 100,
+      "capture": "backups-modal-en-dark"
+    }
+  ]
+}

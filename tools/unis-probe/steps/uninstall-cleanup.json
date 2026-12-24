@@ -1,0 +1,57 @@
+{
+  "about": "卸载与残留清理流程：切换交互/静默方式，执行假卸载并进入残留预览，清理前再次确认，完成后可从结果进入备份列表。使用内存假后端，不执行真实卸载或清理。",
+  "window": [900, 560],
+  "fixture": "uninstall-flow",
+  "steps": [
+    {
+      "wait": 300,
+      "inspect": "inventory",
+      "label": "ready",
+      "expect": { "selectedId": "contoso", "locale": "zh-CN" },
+      "capture": "inventory-ready-900x560"
+    },
+    {
+      "control": { "click": "uninstall-app" },
+      "wait": 100,
+      "capture": "uninstall-confirm-zh-light"
+    },
+    {
+      "control": { "click": "uninstall-mode-interactive" },
+      "wait": 100,
+      "capture": "uninstall-confirm-interactive-zh-light"
+    },
+    {
+      "control": { "click": "uninstall-mode-silent" },
+      "wait": 100
+    },
+    {
+      "control": { "click": "uninstall-confirm" },
+      "wait": 300,
+      "capture": "leftovers-modal-zh-light"
+    },
+    {
+      "control": { "click": "clean-leftovers" },
+      "wait": 100,
+      "capture": "leftover-cleanup-confirm-zh-light"
+    },
+    {
+      "control": { "click": "leftover-cleanup-confirm" },
+      "wait": 300,
+      "capture": "leftover-cleanup-done-zh-light"
+    },
+    {
+      "control": { "click": "notice-view-backups" },
+      "wait": 200
+    },
+    {
+      "control": { "theme": "dark" },
+      "wait": 100,
+      "capture": "backups-modal-zh-dark"
+    },
+    {
+      "control": { "locale": "en" },
+      "wait": 100,
+      "capture": "backups-modal-en-dark"
+    }
+  ]
+}

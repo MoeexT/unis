@@ -21,6 +21,7 @@ pub struct Tokens {
     pub hover: Hsla,
     pub selection: Hsla,
     pub badge: Hsla,
+    pub overlay: Hsla,
 }
 
 impl Tokens {
@@ -41,6 +42,7 @@ impl Tokens {
             hover: theme.list_hover,
             selection: theme.list_active,
             badge: theme.secondary,
+            overlay: hsla(0., 0., 0., 0.38),
         }
     }
 }

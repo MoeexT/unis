@@ -1,5 +1,6 @@
 //! GPUI interface for unis.
 
+pub mod actions;
 pub mod components;
 pub mod format;
 pub mod i18n;
@@ -7,6 +8,7 @@ pub mod inventory;
 pub mod leftover;
 pub mod theme;
 
+pub use actions::{AppActions, SystemActions};
 pub use i18n::Locale;
 pub use inventory::{
     IconSource, InventorySource, InventoryView, NoopIconSource, SystemIconSource,

@@ -5,7 +5,7 @@
 ## 当前字段
 
 - `window`：逻辑窗口尺寸 `[宽, 高]`。
-- `fixture`：`inventory` 表示使用虚构的内存程序清单（Contoso、Fabrikam、系统组件、更新各一条），`inventory-icons` 在同一清单上为 Contoso 提供有效图标、Fabrikam 缺图以核对首字母回退；`leftover-preview` 使用虚构的残留报告（可安全清理的安装目录 2 MB 与卸载注册表项各一条、需确认的应用数据目录 4 KB、受保护的重解析点 1 KB）。不读取真实注册表、不扫描真实系统，不把真实机器数据带进场景或截图。
+- `fixture`：`inventory` 表示使用虚构的内存程序清单（Contoso、Fabrikam、系统组件、更新各一条），`inventory-icons` 在同一清单上为 Contoso 提供有效图标、Fabrikam 缺图以核对首字母回退；`leftover-preview` 使用虚构的残留报告（可安全清理的安装目录 2 MB 与卸载注册表项各一条、需确认的应用数据目录 4 KB、受保护的重解析点 1 KB）；`uninstall-flow` 在同一清单上接入内存假动作后端，Contoso 卸载成功后返回该残留报告并由清理动作返回虚构备份；`backups` 提供两个虚构隔离区备份（一个有冲突的 Contoso 备份与一个 Fabrikam 备份）及假还原/删除结果。所有 fixture 都不读取真实注册表、不执行真实卸载、不扫描或修改真实系统，不把真实机器数据带进场景或截图。
 - `control`：
   - `query`：替换搜索框内容。
   - `showSystemAndUpdates`：切换“显示系统组件与更新”。
@@ -27,3 +27,5 @@
 - `inventory-locale-theme.json`：中英文与浅色/深色主题在 900×560 下的切换。
 - `inventory-scales.json`：100/125/150/200% 缩放下的最小布局。
 - `leftover-preview.json`：残留预览的三类分组、默认选择、需确认项勾选、受保护项禁用、清空与恢复默认、中英文与浅色/深色主题。
+- `uninstall-cleanup.json`：通过假后端验证卸载方式切换、卸载确认、后台执行后的残留预览、清理二次确认、完成后进入备份列表以及中英文/主题切换。
+- `backups-restore.json`：验证备份状态入口、备份列表、还原冲突与显式覆盖、永久删除备份的二次确认，以及中英文/深色主题。
