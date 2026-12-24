@@ -12,9 +12,11 @@ pub mod occupancy;
 pub mod uninstall;
 
 pub use backup::{
-    backup_selected_leftovers, backup_selected_leftovers_with, delete_backup, delete_backup_with,
-    list_backups, list_backups_with, prepare_restore, prepare_restore_with, restore_backup,
-    restore_backup_with,
+    CleanupCancellation, CleanupObserver, CleanupOutcome, CleanupPhase, CleanupProgress,
+    NoopCleanupObserver, backup_selected_leftovers, backup_selected_leftovers_observed,
+    backup_selected_leftovers_observed_with, backup_selected_leftovers_with, delete_backup,
+    delete_backup_with, list_backups, list_backups_with, prepare_restore, prepare_restore_with,
+    restore_backup, restore_backup_with,
 };
 pub use elevation::{ELEVATED_FLAG, run_elevated_request, run_elevated_request_with};
 pub use icons::{

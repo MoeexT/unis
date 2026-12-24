@@ -2,13 +2,60 @@
 
 use unis_core::{BackupManifest, BackupSummary, normalize_backup_targets};
 use unis_platform::{
-    BackupRequest, BackupStore, OccupancyChecker, RestorePlan, RestoreReport, WindowsBackupStore,
-    WindowsOccupancyChecker,
+    BackupObserver, BackupPhase, BackupProgress, BackupRequest, BackupRunOutcome, BackupStore,
+    OccupancyChecker, RestorePlan, RestoreReport, WindowsBackupStore, WindowsOccupancyChecker,
 };
 
 use crate::AppError;
 use crate::leftover::LeftoverPreviewSession;
 use crate::occupancy::check_occupancy_with;
+
+/// Stage reported while selected leftovers are being cleaned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CleanupPhase {
+    CheckingOccupancy,
+    Capturing,
+    Finalizing,
+}
+
+/// Progress reported while selected leftovers are being cleaned off the UI thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CleanupProgress {
+    pub phase: CleanupPhase,
+    pub completed_targets: usize,
+    pub total_targets: usize,
+}
+
+/// Details about a cancelled cleanup after rollback was attempted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CleanupCancellation {
+    pub phase: CleanupPhase,
+    pub completed_targets: usize,
+    pub total_targets: usize,
+    pub rolled_back: bool,
+}
+
+/// Outcome of a cancellable cleanup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CleanupOutcome {
+    Completed(BackupManifest),
+    Cancelled(CleanupCancellation),
+}
+
+/// Observer polled and notified while a cleanup runs off the UI thread.
+pub trait CleanupObserver {
+    fn progress(&mut self, _progress: CleanupProgress) {}
+
+    fn should_cancel(&self) -> bool {
+        false
+    }
+}
+
+/// Observer used by non-cancellable cleanup callers.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoopCleanupObserver;
+
+impl CleanupObserver for NoopCleanupObserver {}
 
 /// Back up the currently selected leftovers using the standard locations.
 pub fn backup_selected_leftovers(
@@ -24,11 +71,67 @@ pub fn backup_selected_leftovers_with(
     checker: &(impl OccupancyChecker + ?Sized),
     store: &(impl BackupStore + ?Sized),
 ) -> Result<BackupManifest, AppError> {
+    match backup_selected_leftovers_observed_with(
+        session,
+        checker,
+        store,
+        &mut NoopCleanupObserver,
+    )? {
+        CleanupOutcome::Completed(manifest) => Ok(manifest),
+        CleanupOutcome::Cancelled(_) => unreachable!("the no-op observer cannot cancel"),
+    }
+}
+
+/// Back up the currently selected leftovers using the standard locations, reporting
+/// progress and honouring cancellation.
+pub fn backup_selected_leftovers_observed(
+    session: &LeftoverPreviewSession,
+    observer: &mut dyn CleanupObserver,
+) -> Result<CleanupOutcome, AppError> {
+    let store = WindowsBackupStore::default_location()?;
+    backup_selected_leftovers_observed_with(
+        session,
+        &WindowsOccupancyChecker::new(),
+        &store,
+        observer,
+    )
+}
+
+/// Back up the selected leftovers with injected ports, reporting progress and
+/// honouring cancellation.
+///
+/// Cancellation is only honoured before a backup is published. If cancellation is
+/// requested while the backup is already being published, the completed backup is
+/// returned instead of pretending it was rolled back.
+pub fn backup_selected_leftovers_observed_with(
+    session: &LeftoverPreviewSession,
+    checker: &(impl OccupancyChecker + ?Sized),
+    store: &(impl BackupStore + ?Sized),
+    observer: &mut dyn CleanupObserver,
+) -> Result<CleanupOutcome, AppError> {
     let targets = normalize_backup_targets(&session.selected_targets());
     if targets.is_empty() {
         return Err(AppError::NoTargetsSelected);
     }
+    let total_targets = targets.len();
+    let cancelled_before_capture = || CleanupCancellation {
+        phase: CleanupPhase::CheckingOccupancy,
+        completed_targets: 0,
+        total_targets,
+        rolled_back: true,
+    };
+    if observer.should_cancel() {
+        return Ok(CleanupOutcome::Cancelled(cancelled_before_capture()));
+    }
+    observer.progress(CleanupProgress {
+        phase: CleanupPhase::CheckingOccupancy,
+        completed_targets: 0,
+        total_targets,
+    });
     let occupancy = check_occupancy_with(&targets, checker);
+    if observer.should_cancel() {
+        return Ok(CleanupOutcome::Cancelled(cancelled_before_capture()));
+    }
     if occupancy.has_blockers() {
         return Err(AppError::OccupancyBlocked);
     }
@@ -38,7 +141,43 @@ pub fn backup_selected_leftovers_with(
         app_name: Some(preview.app_name.clone()),
         targets,
     };
-    Ok(store.backup(&request)?)
+    let mut platform_observer = PlatformCleanupObserver { observer };
+    match store.backup_with_observer(&request, &mut platform_observer)? {
+        BackupRunOutcome::Completed(manifest) => Ok(CleanupOutcome::Completed(manifest)),
+        BackupRunOutcome::Cancelled(cancellation) => {
+            Ok(CleanupOutcome::Cancelled(CleanupCancellation {
+                phase: cleanup_phase(cancellation.phase),
+                completed_targets: cancellation.completed_targets,
+                total_targets: cancellation.total_targets,
+                rolled_back: cancellation.rolled_back,
+            }))
+        }
+    }
+}
+
+fn cleanup_phase(phase: BackupPhase) -> CleanupPhase {
+    match phase {
+        BackupPhase::Capturing => CleanupPhase::Capturing,
+        BackupPhase::Finalizing => CleanupPhase::Finalizing,
+    }
+}
+
+struct PlatformCleanupObserver<'a> {
+    observer: &'a mut dyn CleanupObserver,
+}
+
+impl BackupObserver for PlatformCleanupObserver<'_> {
+    fn progress(&mut self, progress: BackupProgress) {
+        self.observer.progress(CleanupProgress {
+            phase: cleanup_phase(progress.phase),
+            completed_targets: progress.completed_targets,
+            total_targets: progress.total_targets,
+        });
+    }
+
+    fn should_cancel(&self) -> bool {
+        self.observer.should_cancel()
+    }
 }
 
 /// List every valid published backup in the standard quarantine.
@@ -113,6 +252,8 @@ pub fn delete_backup_with(
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use parking_lot::Mutex;
     use unis_core::{
@@ -121,7 +262,10 @@ mod tests {
         OccupierKind, OccupyingProcess, OwnershipEvidence, PathFacts, PathInspection, RegistryHive,
         RegistryKeyRef, RegistryView,
     };
-    use unis_platform::{PlatformError, RestorePlanItem};
+    use unis_platform::{
+        BackupCancellation as PlatformBackupCancellation, BackupObserver, BackupPhase,
+        BackupProgress, BackupRunOutcome, PlatformError, RestorePlanItem,
+    };
 
     use super::*;
 
@@ -421,5 +565,346 @@ mod tests {
         assert_eq!(plan.manifest.id, store.manifest.id);
         delete_backup_with(&store, &store.manifest.id).expect("delete");
         assert_eq!(*store.deleted.lock(), vec![store.manifest.id.clone()]);
+    }
+
+    #[derive(Default)]
+    struct RecordingObserver {
+        progress: Vec<CleanupProgress>,
+        cancel_after_captured: Option<usize>,
+    }
+
+    impl CleanupObserver for RecordingObserver {
+        fn progress(&mut self, progress: CleanupProgress) {
+            self.progress.push(progress);
+        }
+
+        fn should_cancel(&self) -> bool {
+            self.cancel_after_captured.is_some_and(|threshold| {
+                self.progress.iter().any(|progress| {
+                    progress.phase == CleanupPhase::Capturing
+                        && progress.completed_targets >= threshold
+                })
+            })
+        }
+    }
+
+    struct ObservedStore {
+        fake: FakeStore,
+        requests: Mutex<Vec<BackupRequest>>,
+        rollback_complete: bool,
+    }
+
+    impl ObservedStore {
+        fn new() -> Self {
+            Self {
+                fake: FakeStore::new(),
+                requests: Mutex::new(Vec::new()),
+                rollback_complete: true,
+            }
+        }
+    }
+
+    impl BackupStore for ObservedStore {
+        fn root(&self) -> &Path {
+            self.fake.root()
+        }
+
+        fn backup(&self, _request: &BackupRequest) -> Result<BackupManifest, PlatformError> {
+            panic!("observed cleanup must use the observer-aware backup path")
+        }
+
+        fn backup_with_observer(
+            &self,
+            request: &BackupRequest,
+            observer: &mut dyn BackupObserver,
+        ) -> Result<BackupRunOutcome, PlatformError> {
+            self.requests.lock().push(request.clone());
+            let total = request.targets.len();
+            for progress in [
+                BackupProgress {
+                    phase: BackupPhase::Capturing,
+                    completed_targets: 0,
+                    total_targets: total,
+                },
+                BackupProgress {
+                    phase: BackupPhase::Capturing,
+                    completed_targets: 1,
+                    total_targets: total,
+                },
+            ] {
+                observer.progress(progress);
+                if observer.should_cancel() {
+                    return Ok(BackupRunOutcome::Cancelled(PlatformBackupCancellation {
+                        phase: BackupPhase::Capturing,
+                        completed_targets: 1,
+                        total_targets: total,
+                        rolled_back: self.rollback_complete,
+                    }));
+                }
+            }
+            Ok(BackupRunOutcome::Completed(self.fake.manifest.clone()))
+        }
+
+        fn list_backups(&self) -> Result<Vec<BackupSummary>, PlatformError> {
+            self.fake.list_backups()
+        }
+
+        fn load_manifest(&self, backup_id: &str) -> Result<BackupManifest, PlatformError> {
+            self.fake.load_manifest(backup_id)
+        }
+
+        fn prepare_restore(&self, backup_id: &str) -> Result<RestorePlan, PlatformError> {
+            self.fake.prepare_restore(backup_id)
+        }
+
+        fn restore(
+            &self,
+            backup_id: &str,
+            overwrite_existing: bool,
+        ) -> Result<RestoreReport, PlatformError> {
+            self.fake.restore(backup_id, overwrite_existing)
+        }
+
+        fn delete_backup(&self, backup_id: &str) -> Result<(), PlatformError> {
+            self.fake.delete_backup(backup_id)
+        }
+    }
+
+    fn free_checker() -> FakeChecker {
+        FakeChecker::new(vec![PathInspection::inspected(
+            r"C:\Program Files\Contoso",
+            Vec::new(),
+            false,
+            None,
+        )])
+    }
+
+    #[test]
+    fn observed_cleanup_completes_and_reports_occupancy_progress() {
+        let session = preview_session();
+        let checker = free_checker();
+        let store = FakeStore::new();
+        let mut observer = RecordingObserver::default();
+
+        let outcome =
+            backup_selected_leftovers_observed_with(&session, &checker, &store, &mut observer)
+                .expect("cleanup");
+
+        assert!(matches!(
+            outcome,
+            CleanupOutcome::Completed(manifest) if manifest.entries.len() == 2
+        ));
+        assert_eq!(
+            observer.progress,
+            vec![CleanupProgress {
+                phase: CleanupPhase::CheckingOccupancy,
+                completed_targets: 0,
+                total_targets: 2,
+            }]
+        );
+        assert_eq!(store.backups.lock().len(), 1);
+    }
+
+    #[test]
+    fn observed_cleanup_forwards_platform_progress_and_cancellation() {
+        let session = preview_session();
+        let checker = free_checker();
+        let store = ObservedStore::new();
+        let mut observer = RecordingObserver {
+            cancel_after_captured: Some(1),
+            ..RecordingObserver::default()
+        };
+
+        let outcome =
+            backup_selected_leftovers_observed_with(&session, &checker, &store, &mut observer)
+                .expect("cancelled cleanup");
+
+        assert_eq!(
+            outcome,
+            CleanupOutcome::Cancelled(CleanupCancellation {
+                phase: CleanupPhase::Capturing,
+                completed_targets: 1,
+                total_targets: 2,
+                rolled_back: true,
+            })
+        );
+        assert_eq!(
+            observer.progress,
+            vec![
+                CleanupProgress {
+                    phase: CleanupPhase::CheckingOccupancy,
+                    completed_targets: 0,
+                    total_targets: 2,
+                },
+                CleanupProgress {
+                    phase: CleanupPhase::Capturing,
+                    completed_targets: 0,
+                    total_targets: 2,
+                },
+                CleanupProgress {
+                    phase: CleanupPhase::Capturing,
+                    completed_targets: 1,
+                    total_targets: 2,
+                },
+            ]
+        );
+        let requests = store.requests.lock();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].targets.len(), 2);
+    }
+
+    #[test]
+    fn observed_cleanup_reports_incomplete_rollback_truthfully() {
+        let session = preview_session();
+        let checker = free_checker();
+        let mut store = ObservedStore::new();
+        store.rollback_complete = false;
+        let mut observer = RecordingObserver {
+            cancel_after_captured: Some(0),
+            ..RecordingObserver::default()
+        };
+
+        let outcome =
+            backup_selected_leftovers_observed_with(&session, &checker, &store, &mut observer)
+                .expect("cancelled cleanup");
+
+        assert_eq!(
+            outcome,
+            CleanupOutcome::Cancelled(CleanupCancellation {
+                phase: CleanupPhase::Capturing,
+                completed_targets: 1,
+                total_targets: 2,
+                rolled_back: false,
+            })
+        );
+    }
+
+    #[test]
+    fn observed_cleanup_cancels_before_occupancy_check() {
+        struct AlwaysCancel;
+
+        impl CleanupObserver for AlwaysCancel {
+            fn should_cancel(&self) -> bool {
+                true
+            }
+        }
+
+        let session = preview_session();
+        let checker = free_checker();
+        let store = ObservedStore::new();
+        let mut observer = AlwaysCancel;
+
+        let outcome =
+            backup_selected_leftovers_observed_with(&session, &checker, &store, &mut observer)
+                .expect("cancelled cleanup");
+
+        assert_eq!(
+            outcome,
+            CleanupOutcome::Cancelled(CleanupCancellation {
+                phase: CleanupPhase::CheckingOccupancy,
+                completed_targets: 0,
+                total_targets: 2,
+                rolled_back: true,
+            })
+        );
+        assert!(checker.requests.lock().is_empty());
+        assert!(store.requests.lock().is_empty());
+    }
+
+    #[test]
+    fn observed_cleanup_cancels_during_occupancy_check_without_starting_backup() {
+        struct FlagChecker {
+            flag: Arc<AtomicBool>,
+            calls: Mutex<usize>,
+        }
+
+        impl OccupancyChecker for FlagChecker {
+            fn inspect(&self, paths: &[PathBuf]) -> Vec<PathInspection> {
+                *self.calls.lock() += 1;
+                self.flag.store(true, Ordering::SeqCst);
+                paths
+                    .iter()
+                    .map(|path| PathInspection::inspected(path.clone(), Vec::new(), false, None))
+                    .collect()
+            }
+        }
+
+        struct FlagObserver<'a> {
+            flag: &'a AtomicBool,
+            progress: Vec<CleanupProgress>,
+        }
+
+        impl CleanupObserver for FlagObserver<'_> {
+            fn progress(&mut self, progress: CleanupProgress) {
+                self.progress.push(progress);
+            }
+
+            fn should_cancel(&self) -> bool {
+                self.flag.load(Ordering::SeqCst)
+            }
+        }
+
+        let session = preview_session();
+        let flag = Arc::new(AtomicBool::new(false));
+        let checker = FlagChecker {
+            flag: flag.clone(),
+            calls: Mutex::new(0),
+        };
+        let store = ObservedStore::new();
+        let mut observer = FlagObserver {
+            flag: &flag,
+            progress: Vec::new(),
+        };
+
+        let outcome =
+            backup_selected_leftovers_observed_with(&session, &checker, &store, &mut observer)
+                .expect("cancelled cleanup");
+
+        assert_eq!(
+            outcome,
+            CleanupOutcome::Cancelled(CleanupCancellation {
+                phase: CleanupPhase::CheckingOccupancy,
+                completed_targets: 0,
+                total_targets: 2,
+                rolled_back: true,
+            })
+        );
+        assert_eq!(*checker.calls.lock(), 1);
+        assert!(store.requests.lock().is_empty());
+        assert_eq!(
+            observer.progress,
+            vec![CleanupProgress {
+                phase: CleanupPhase::CheckingOccupancy,
+                completed_targets: 0,
+                total_targets: 2,
+            }]
+        );
+    }
+
+    #[test]
+    fn observed_cleanup_still_rejects_occupied_targets() {
+        let session = preview_session();
+        let checker = FakeChecker::new(vec![PathInspection::inspected(
+            r"C:\Program Files\Contoso",
+            vec![process()],
+            false,
+            None,
+        )]);
+        let store = ObservedStore::new();
+        let mut observer = RecordingObserver::default();
+
+        let result =
+            backup_selected_leftovers_observed_with(&session, &checker, &store, &mut observer);
+
+        assert!(matches!(result, Err(AppError::OccupancyBlocked)));
+        assert!(store.requests.lock().is_empty());
+        assert_eq!(
+            observer.progress,
+            vec![CleanupProgress {
+                phase: CleanupPhase::CheckingOccupancy,
+                completed_targets: 0,
+                total_targets: 2,
+            }]
+        );
     }
 }

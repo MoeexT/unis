@@ -20,12 +20,13 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use unis_app::{
-    AppIcon, LeftoverPreviewSession, LeftoverSnapshotSession, RestorePlan, RestoreReport,
+    AppIcon, CleanupCancellation, CleanupOutcome, CleanupPhase, CleanupProgress,
+    LeftoverPreviewSession, LeftoverSnapshotSession, RestorePlan, RestoreReport,
     describe_uninstall_command,
 };
 use unis_core::{
-    AppFilter, AppSortKey, AppSource, BackupManifest, BackupSummary, ExitOutcome, InstallScope,
-    InstalledApp, JobState, SortDirection, SortSpec, UninstallMode, UninstallPlan, UninstallResult,
+    AppFilter, AppSortKey, AppSource, BackupSummary, ExitOutcome, InstallScope, InstalledApp,
+    JobState, SortDirection, SortSpec, UninstallMode, UninstallPlan, UninstallResult,
     query_app_indices,
 };
 
@@ -116,6 +117,7 @@ enum NoticeTone {
 enum CleanupState {
     Idle,
     Failed(String),
+    Cancelled(CleanupCancellation),
 }
 
 #[derive(Default)]
@@ -139,6 +141,11 @@ enum Modal {
         app_name: String,
         stage: UninstallProgress,
         pid: Option<u32>,
+        cancel: Arc<AtomicBool>,
+        cancelling: bool,
+    },
+    CleanupProgress {
+        progress: CleanupProgress,
         cancel: Arc<AtomicBool>,
         cancelling: bool,
     },
@@ -181,6 +188,11 @@ enum UninstallFlowEvent {
         baseline: Box<Option<LeftoverSnapshotSession>>,
         result: Result<UninstallResult, String>,
     },
+}
+
+enum CleanupFlowEvent {
+    Progress(CleanupProgress),
+    Finished(Result<CleanupOutcome, String>),
 }
 
 impl InventoryView {
@@ -528,7 +540,10 @@ impl InventoryView {
         let Some(modal) = self.modal.take() else {
             return;
         };
-        if matches!(modal, Modal::Busy { .. } | Modal::UninstallProgress { .. }) {
+        if matches!(
+            modal,
+            Modal::Busy { .. } | Modal::UninstallProgress { .. } | Modal::CleanupProgress { .. }
+        ) {
             self.modal = Some(modal);
             return;
         }
@@ -856,22 +871,75 @@ impl InventoryView {
             cx.notify();
             return;
         }
-        let strings = self.locale.strings();
         let leftovers = view.clone();
-        self.modal = Some(Modal::Busy {
-            title: strings.leftover_cleaning_title.clone(),
-            message: strings.leftover_cleaning_body.clone(),
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.modal = Some(Modal::CleanupProgress {
+            progress: CleanupProgress {
+                phase: CleanupPhase::CheckingOccupancy,
+                completed_targets: 0,
+                total_targets: session.summary().selected_count,
+            },
+            cancel: cancel.clone(),
+            cancelling: false,
         });
+        let (sender, receiver) = async_channel::unbounded::<CleanupFlowEvent>();
         let actions = self.actions.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { actions.clean_leftovers(&session) });
-        self._flow_task = Some(cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |view, cx| {
-                view.finish_cleanup(leftovers, app_name, reboot_required, result, cx);
+        let background = cx.background_executor().spawn(async move {
+            let result = actions.clean_leftovers(&session, &cancel, &mut |progress| {
+                let _ = sender.send_blocking(CleanupFlowEvent::Progress(progress));
             });
+            let _ = sender.send_blocking(CleanupFlowEvent::Finished(result));
+        });
+        self._flow_task = Some(cx.spawn(async move |this, cx| {
+            let _background = background;
+            while let Ok(event) = receiver.recv().await {
+                match event {
+                    CleanupFlowEvent::Progress(progress) => {
+                        let _ =
+                            this.update(cx, |view, cx| view.apply_cleanup_progress(progress, cx));
+                    }
+                    CleanupFlowEvent::Finished(result) => {
+                        let _ = this.update(cx, |view, cx| {
+                            view.finish_cleanup(leftovers, app_name, reboot_required, result, cx)
+                        });
+                        break;
+                    }
+                }
+            }
         }));
+        cx.notify();
+    }
+
+    fn apply_cleanup_progress(&mut self, progress: CleanupProgress, cx: &mut Context<Self>) {
+        let Some(Modal::CleanupProgress {
+            progress: current,
+            cancelling,
+            ..
+        }) = &mut self.modal
+        else {
+            return;
+        };
+        if *cancelling {
+            return;
+        }
+        if *current != progress {
+            *current = progress;
+            cx.notify();
+        }
+    }
+
+    fn cancel_active_cleanup(&mut self, cx: &mut Context<Self>) {
+        let Some(Modal::CleanupProgress {
+            cancel, cancelling, ..
+        }) = &mut self.modal
+        else {
+            return;
+        };
+        if *cancelling {
+            return;
+        }
+        cancel.store(true, Ordering::SeqCst);
+        *cancelling = true;
         cx.notify();
     }
 
@@ -880,12 +948,12 @@ impl InventoryView {
         leftovers: Entity<LeftoverPreviewView>,
         app_name: String,
         reboot_required: bool,
-        result: Result<BackupManifest, String>,
+        result: Result<CleanupOutcome, String>,
         cx: &mut Context<Self>,
     ) {
         let strings = self.locale.strings();
         match result {
-            Ok(manifest) => {
+            Ok(CleanupOutcome::Completed(manifest)) => {
                 self.reload(cx);
                 self.refresh_backups(cx);
                 self.modal = Some(Modal::Notice {
@@ -900,6 +968,14 @@ impl InventoryView {
                         ],
                     ),
                     show_backups: true,
+                });
+            }
+            Ok(CleanupOutcome::Cancelled(cancellation)) => {
+                self.modal = Some(Modal::Leftovers {
+                    view: leftovers,
+                    app_name,
+                    reboot_required,
+                    cleanup: CleanupState::Cancelled(cancellation),
                 });
             }
             Err(error) => {
@@ -1829,6 +1905,14 @@ impl InventoryView {
                     cx,
                 ),
             ),
+            Modal::CleanupProgress {
+                progress,
+                cancelling,
+                ..
+            } => (
+                px(460.),
+                self.render_cleanup_progress_modal(*progress, *cancelling, strings, &tokens, cx),
+            ),
             Modal::Notice {
                 tone,
                 title,
@@ -2126,6 +2210,38 @@ impl InventoryView {
         )
     }
 
+    fn render_cleanup_progress_modal(
+        &self,
+        progress: CleanupProgress,
+        cancelling: bool,
+        strings: &'static Strings,
+        tokens: &theme::Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let footer = Button::new("cleanup-progress-cancel")
+            .outline()
+            .small()
+            .label(if cancelling {
+                strings.leftover_cleaning_cancelling.clone()
+            } else {
+                strings.leftover_cancel_cleaning.clone()
+            })
+            .disabled(cancelling)
+            .on_click(cx.listener(|this, _, _, cx| this.cancel_active_cleanup(cx)))
+            .into_any_element();
+        modal_frame(
+            strings.leftover_cleaning_title.clone(),
+            IconName::LoaderCircle,
+            tokens.accent,
+            tokens,
+            false,
+            strings.close.clone(),
+            render_cleanup_progress_body(progress, cancelling, strings, tokens),
+            footer,
+            cx,
+        )
+    }
+
     fn render_notice_modal(
         &self,
         tone: NoticeTone,
@@ -2333,6 +2449,55 @@ impl InventoryView {
                                 &strings.leftover_cleanup_error,
                                 &[("detail", error)],
                             )),
+                    )
+                    .into_any_element(),
+            );
+        }
+        if let CleanupState::Cancelled(cancellation) = cleanup {
+            let incomplete = !cancellation.rolled_back;
+            let color = if incomplete {
+                tokens.danger
+            } else {
+                tokens.warning
+            };
+            let icon = if incomplete {
+                IconName::OctagonAlert
+            } else {
+                IconName::TriangleAlert
+            };
+            alerts.push(
+                v_flex()
+                    .id("leftover-cleanup-cancelled")
+                    .test_support()
+                    .gap(metrics::SPACE_1)
+                    .rounded(metrics::RADIUS_MD)
+                    .border_1()
+                    .border_color(color)
+                    .bg(tokens.muted)
+                    .px(metrics::SPACE_3)
+                    .py(metrics::SPACE_2)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(metrics::SPACE_2)
+                            .child(
+                                Icon::new(icon)
+                                    .with_size(metrics::ICON_SM)
+                                    .text_color(color),
+                            )
+                            .child(
+                                div()
+                                    .text_size(metrics::FONT_SM)
+                                    .font_semibold()
+                                    .text_color(color)
+                                    .child(strings.leftover_cleanup_cancelled_title.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(metrics::FONT_SM)
+                            .text_color(tokens.text)
+                            .child(cleanup_cancelled_message(cancellation, strings)),
                     )
                     .into_any_element(),
             );
@@ -3338,6 +3503,87 @@ fn render_uninstall_progress_body(
         .into_any_element()
 }
 
+fn render_cleanup_progress_body(
+    progress: CleanupProgress,
+    cancelling: bool,
+    strings: &'static Strings,
+    tokens: &theme::Tokens,
+) -> AnyElement {
+    let stage_label = if cancelling {
+        strings.leftover_cleaning_cancelling.clone()
+    } else {
+        match progress.phase {
+            CleanupPhase::CheckingOccupancy => strings.leftover_cleaning_stage_occupancy.clone(),
+            CleanupPhase::Capturing => strings.leftover_cleaning_stage_capturing.clone(),
+            CleanupPhase::Finalizing => strings.leftover_cleaning_stage_finalizing.clone(),
+        }
+    };
+    let show_count =
+        progress.phase != CleanupPhase::CheckingOccupancy && progress.total_targets > 0;
+    let count_line = show_count.then(|| {
+        Strings::fill(
+            &strings.leftover_cleaning_progress_count,
+            &[
+                ("completed", &progress.completed_targets.to_string()),
+                ("total", &progress.total_targets.to_string()),
+            ],
+        )
+    });
+    v_flex()
+        .id("cleanup-progress")
+        .test_support()
+        .w_full()
+        .gap(metrics::SPACE_2)
+        .child(
+            div()
+                .id("cleanup-progress-stage")
+                .test_support()
+                .text_size(metrics::FONT_MD)
+                .font_semibold()
+                .text_color(tokens.text)
+                .child(stage_label),
+        )
+        .child(
+            div()
+                .text_size(metrics::FONT_SM)
+                .text_color(tokens.text_muted)
+                .child(strings.leftover_cleaning_body.clone()),
+        )
+        .when_some(count_line, |this, line| {
+            this.child(
+                div()
+                    .id("cleanup-progress-count")
+                    .test_support()
+                    .text_size(metrics::FONT_SM)
+                    .text_color(tokens.text_muted)
+                    .child(line),
+            )
+        })
+        .into_any_element()
+}
+
+fn cleanup_cancelled_message(cancellation: &CleanupCancellation, strings: &Strings) -> String {
+    if !cancellation.rolled_back {
+        return Strings::fill(
+            &strings.leftover_cleanup_cancelled_incomplete,
+            &[
+                ("completed", &cancellation.completed_targets.to_string()),
+                ("total", &cancellation.total_targets.to_string()),
+            ],
+        );
+    }
+    if cancellation.completed_targets == 0 {
+        return strings.leftover_cleanup_cancelled_nothing_moved.clone();
+    }
+    Strings::fill(
+        &strings.leftover_cleanup_cancelled_rolled_back,
+        &[
+            ("completed", &cancellation.completed_targets.to_string()),
+            ("total", &cancellation.total_targets.to_string()),
+        ],
+    )
+}
+
 fn scroll_body(content: AnyElement, _tokens: &theme::Tokens) -> AnyElement {
     div()
         .id("modal-scroll-body")
@@ -3855,7 +4101,8 @@ mod headless_tests {
     use gpui_kit::{Focusable as _, TestAppContext, px, size};
     use parking_lot::Mutex;
     use unis_app::{
-        AppIcon, LeftoverPreviewSession, LeftoverSnapshotSession, RestorePlan, RestorePlanItem,
+        AppIcon, CleanupCancellation, CleanupOutcome, CleanupPhase, CleanupProgress,
+        LeftoverPreviewSession, LeftoverSnapshotSession, RestorePlan, RestorePlanItem,
         RestoreReport,
     };
     use unis_core::{
@@ -3870,7 +4117,7 @@ mod headless_tests {
 
     use super::{
         CleanupState, IconSource, InventorySource, InventoryView, Locale, Modal, NoopIconSource,
-        NoticeTone, bind_keys, texture_from_icon,
+        NoticeTone, bind_keys, cleanup_cancelled_message, texture_from_icon,
     };
 
     struct FakeSource {
@@ -3906,7 +4153,7 @@ mod headless_tests {
         baseline_available: bool,
         execute: Result<UninstallResult, String>,
         scan: Result<LeftoverPreviewSession, String>,
-        clean: Result<BackupManifest, String>,
+        clean: Result<CleanupOutcome, String>,
         backups: Result<Vec<BackupSummary>, String>,
         restore_plan: Result<RestorePlan, String>,
         restore: Result<RestoreReport, String>,
@@ -3927,7 +4174,7 @@ mod headless_tests {
                     baseline_available: true,
                     execute: Ok(uninstall_result(ExitOutcome::Success, Some(0))),
                     scan: Ok(leftover_session()),
-                    clean: Ok(manifest.clone()),
+                    clean: Ok(CleanupOutcome::Completed(manifest.clone())),
                     backups: Ok(vec![
                         backup_summary("1700000000-contoso", Some("Contoso Editor"), 2, 4096),
                         backup_summary("1700000100-fabrikam", None, 1, 512),
@@ -3968,6 +4215,10 @@ mod headless_tests {
         }
 
         fn set_clean_result(&self, result: Result<BackupManifest, String>) {
+            self.state.lock().clean = result.map(CleanupOutcome::Completed);
+        }
+
+        fn set_clean_outcome(&self, result: Result<CleanupOutcome, String>) {
             self.state.lock().clean = result;
         }
 
@@ -4074,11 +4325,20 @@ mod headless_tests {
 
         fn clean_leftovers(
             &self,
-            _session: &LeftoverPreviewSession,
-        ) -> Result<BackupManifest, String> {
+            session: &LeftoverPreviewSession,
+            _cancel: &AtomicBool,
+            progress: &mut dyn FnMut(CleanupProgress),
+        ) -> Result<CleanupOutcome, String> {
             let mut state = self.state.lock();
             state.calls.push("clean".to_string());
-            state.clean.clone()
+            let result = state.clean.clone();
+            drop(state);
+            progress(CleanupProgress {
+                phase: CleanupPhase::CheckingOccupancy,
+                completed_targets: 0,
+                total_targets: session.summary().selected_count,
+            });
+            result
         }
 
         fn list_backups(&self) -> Result<Vec<BackupSummary>, String> {
@@ -4851,6 +5111,292 @@ mod headless_tests {
         });
     }
 
+    #[test]
+    fn cleanup_cancelled_messages_explain_progress_and_rollback() {
+        let nothing_moved = CleanupCancellation {
+            phase: CleanupPhase::CheckingOccupancy,
+            completed_targets: 0,
+            total_targets: 3,
+            rolled_back: true,
+        };
+        let rolled_back = CleanupCancellation {
+            phase: CleanupPhase::Capturing,
+            completed_targets: 1,
+            total_targets: 3,
+            rolled_back: true,
+        };
+        let incomplete = CleanupCancellation {
+            phase: CleanupPhase::Capturing,
+            completed_targets: 2,
+            total_targets: 3,
+            rolled_back: false,
+        };
+
+        let en = Locale::En.strings();
+        assert_eq!(
+            cleanup_cancelled_message(&nothing_moved, en),
+            en.leftover_cleanup_cancelled_nothing_moved
+        );
+        let message = cleanup_cancelled_message(&rolled_back, en);
+        assert!(message.contains("1 of 3"), "{message}");
+        let message = cleanup_cancelled_message(&incomplete, en);
+        assert!(message.contains("2 of 3"), "{message}");
+        assert!(message.contains(".staging-*"), "{message}");
+
+        let zh = Locale::ZhCn.strings();
+        assert_eq!(
+            cleanup_cancelled_message(&nothing_moved, zh),
+            zh.leftover_cleanup_cancelled_nothing_moved
+        );
+        let message = cleanup_cancelled_message(&rolled_back, zh);
+        assert!(message.contains("1 / 3"), "{message}");
+        let message = cleanup_cancelled_message(&incomplete, zh);
+        assert!(message.contains("2 / 3"), "{message}");
+        assert!(message.contains(".staging-*"), "{message}");
+    }
+
+    #[gpui_kit::test]
+    fn cleanup_progress_modal_tracks_stage_and_cancels_without_closing(cx: &mut TestAppContext) {
+        let actions = Arc::new(FakeActions::new());
+        let (view, cx) =
+            open_view_with_actions(cx, FakeSource::ok(fixture_apps()), actions, Locale::En);
+        cx.run_until_parked();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_for_modal = cancel.clone();
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.modal = Some(Modal::CleanupProgress {
+                    progress: CleanupProgress {
+                        phase: CleanupPhase::CheckingOccupancy,
+                        completed_targets: 0,
+                        total_targets: 2,
+                    },
+                    cancel: cancel_for_modal,
+                    cancelling: false,
+                });
+                cx.notify();
+            });
+            window.render_frame(cx);
+        });
+        cx.update(|window, _| {
+            assert!(window.try_find("cleanup-progress").is_some());
+            assert!(window.try_find("cleanup-progress-stage").is_some());
+            assert!(window.try_find("cleanup-progress-cancel").is_some());
+            assert!(window.try_find("cleanup-progress-count").is_none());
+        });
+
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.apply_cleanup_progress(
+                    CleanupProgress {
+                        phase: CleanupPhase::Capturing,
+                        completed_targets: 1,
+                        total_targets: 2,
+                    },
+                    cx,
+                );
+            });
+        });
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|window, _| {
+            assert!(window.try_find("cleanup-progress-count").is_some());
+        });
+        cx.update(|window, cx| {
+            window.click("cleanup-progress-cancel", cx);
+            window.render_frame(cx);
+        });
+        assert!(cancel.load(Ordering::SeqCst));
+        view.read_with(cx, |view, _| match &view.modal {
+            Some(Modal::CleanupProgress {
+                cancelling,
+                progress,
+                ..
+            }) => {
+                assert!(*cancelling);
+                assert_eq!(progress.phase, CleanupPhase::Capturing);
+                assert_eq!(progress.completed_targets, 1);
+                assert_eq!(progress.total_targets, 2);
+            }
+            _ => panic!("expected cancelling cleanup progress modal"),
+        });
+
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.apply_cleanup_progress(
+                    CleanupProgress {
+                        phase: CleanupPhase::Finalizing,
+                        completed_targets: 2,
+                        total_targets: 2,
+                    },
+                    cx,
+                );
+            });
+        });
+        view.read_with(cx, |view, _| match &view.modal {
+            Some(Modal::CleanupProgress {
+                cancelling,
+                progress,
+                ..
+            }) => {
+                assert!(*cancelling);
+                assert_eq!(progress.phase, CleanupPhase::Capturing);
+            }
+            _ => panic!("expected cancelling cleanup progress modal"),
+        });
+        cx.simulate_keystrokes("escape");
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, _| {
+            assert!(matches!(view.modal, Some(Modal::CleanupProgress { .. })));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn cleanup_cancel_request_after_backup_published_reports_success(cx: &mut TestAppContext) {
+        let actions = Arc::new(FakeActions::new());
+        let (view, cx) =
+            open_view_with_actions(cx, FakeSource::ok(fixture_apps()), actions, Locale::En);
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        begin_uninstall(cx);
+        run_uninstall(cx);
+        cx.update(|window, cx| {
+            window.click("clean-leftovers", cx);
+            window.render_frame(cx);
+            window.click("leftover-cleanup-confirm", cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, _| match &view.modal {
+            Some(Modal::CleanupProgress {
+                progress,
+                cancelling,
+                ..
+            }) => {
+                assert_eq!(progress.phase, CleanupPhase::CheckingOccupancy);
+                assert_eq!(progress.total_targets, 2);
+                assert!(!*cancelling);
+            }
+            _ => panic!("expected cleanup progress modal"),
+        });
+        cx.update(|window, cx| {
+            window.click("cleanup-progress-cancel", cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, _| {
+            assert!(matches!(
+                view.modal,
+                Some(Modal::CleanupProgress {
+                    cancelling: true,
+                    ..
+                })
+            ));
+        });
+
+        // The backup was already published when the cancel request arrived, so the
+        // completed outcome must be reported as success rather than rolled back.
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, _| match &view.modal {
+            Some(Modal::Notice { tone, title, .. }) => {
+                assert_eq!(*tone, NoticeTone::Success);
+                assert_eq!(title, "Leftovers cleaned");
+            }
+            _ => panic!("expected cleanup success notice"),
+        });
+    }
+
+    #[gpui_kit::test]
+    fn cancelled_cleanup_returns_to_preview_with_rollback_notice(cx: &mut TestAppContext) {
+        let actions = Arc::new(FakeActions::new());
+        actions.set_clean_outcome(Ok(CleanupOutcome::Cancelled(CleanupCancellation {
+            phase: CleanupPhase::Capturing,
+            completed_targets: 1,
+            total_targets: 2,
+            rolled_back: true,
+        })));
+        let (view, cx) = open_view_with_actions(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            actions.clone(),
+            Locale::En,
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        begin_uninstall(cx);
+        run_uninstall(cx);
+        cx.update(|window, cx| {
+            window.click("clean-leftovers", cx);
+            window.render_frame(cx);
+            window.click("leftover-cleanup-confirm", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, cx| match &view.modal {
+            Some(Modal::Leftovers {
+                cleanup: CleanupState::Cancelled(cancellation),
+                view: preview,
+                ..
+            }) => {
+                assert_eq!(cancellation.phase, CleanupPhase::Capturing);
+                assert_eq!(cancellation.completed_targets, 1);
+                assert_eq!(cancellation.total_targets, 2);
+                assert!(cancellation.rolled_back);
+                assert_eq!(preview.read(cx).session().summary().selected_count, 2);
+            }
+            _ => panic!("expected leftover preview with cancellation notice"),
+        });
+        cx.update(|window, _| {
+            assert!(window.try_find("leftover-cleanup-cancelled").is_some());
+            assert!(window.try_find("notice-view-backups").is_none());
+        });
+        let calls = actions.calls();
+        assert_eq!(
+            calls.iter().filter(|call| call.as_str() == "clean").count(),
+            1
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| call.as_str() == "list_backups")
+                .count(),
+            1,
+            "cancelled cleanup must not refresh the backup list again"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn cancelled_cleanup_with_incomplete_rollback_warns_about_staging(cx: &mut TestAppContext) {
+        let actions = Arc::new(FakeActions::new());
+        actions.set_clean_outcome(Ok(CleanupOutcome::Cancelled(CleanupCancellation {
+            phase: CleanupPhase::Capturing,
+            completed_targets: 2,
+            total_targets: 3,
+            rolled_back: false,
+        })));
+        let (view, cx) =
+            open_view_with_actions(cx, FakeSource::ok(fixture_apps()), actions, Locale::En);
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        begin_uninstall(cx);
+        run_uninstall(cx);
+        cx.update(|window, cx| {
+            window.click("clean-leftovers", cx);
+            window.render_frame(cx);
+            window.click("leftover-cleanup-confirm", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, _| match &view.modal {
+            Some(Modal::Leftovers {
+                cleanup: CleanupState::Cancelled(cancellation),
+                ..
+            }) => assert!(!cancellation.rolled_back),
+            _ => panic!("expected leftover preview with incomplete rollback notice"),
+        });
+        cx.update(|window, _| {
+            assert!(window.try_find("leftover-cleanup-cancelled").is_some());
+        });
+    }
+
     #[gpui_kit::test]
     fn uninstall_still_scans_when_baseline_capture_is_unavailable(cx: &mut TestAppContext) {
         let actions = Arc::new(FakeActions::new());
@@ -5100,6 +5646,22 @@ mod headless_tests {
         view.read_with(cx, |view, _| {
             assert!(matches!(view.modal, Some(Modal::CleanupConfirm { .. })));
         });
+        cx.update(|window, cx| {
+            window.click("leftover-cleanup-confirm", cx);
+            window.render_frame(cx);
+        });
+        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+            cx.simulate_window_scale_factor_change(handle, scale);
+            cx.simulate_window_resize(handle, size(px(900.), px(560.)));
+            cx.update(|window, cx| {
+                window.render_frame(cx);
+                let cancel = window.find("cleanup-progress-cancel").bounds();
+                assert!(cancel.size.width > px(0.), "cleanup cancel at {scale}");
+                assert!(cancel.origin.x + cancel.size.width <= px(901.));
+                assert!(cancel.origin.y + cancel.size.height <= px(561.));
+            });
+        }
+        cx.run_until_parked();
     }
 
     #[gpui_kit::test]

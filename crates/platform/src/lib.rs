@@ -14,7 +14,8 @@ pub mod registry;
 pub mod snapshot;
 
 pub use backup::{
-    BackupLimits, BackupRequest, BackupStore, RestorePlan, RestorePlanItem, RestoreReport,
+    BackupCancellation, BackupLimits, BackupObserver, BackupPhase, BackupProgress, BackupRequest,
+    BackupRunOutcome, BackupStore, NoopBackupObserver, RestorePlan, RestorePlanItem, RestoreReport,
     WindowsBackupStore, backup_root_with, default_backup_root,
 };
 pub use elevation::{
@@ -107,6 +108,10 @@ pub enum PlatformError {
     BackupTooLarge,
     #[error("reading or writing a backup failed")]
     BackupIo,
+    #[error("the backup was cancelled")]
+    BackupCancelled,
+    #[error("a backup could not be rolled back completely; its staging directory was preserved")]
+    BackupRollbackIncomplete,
     #[error("registry backup or restore failed (Windows error {code})")]
     BackupRegistry { code: u32 },
 }

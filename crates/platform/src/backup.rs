@@ -28,6 +28,52 @@ impl BackupRequest {
     }
 }
 
+/// Stage reported while a backup is being created.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackupPhase {
+    Capturing,
+    Finalizing,
+}
+
+/// Progress reported while a backup is being created.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackupProgress {
+    pub phase: BackupPhase,
+    pub completed_targets: usize,
+    pub total_targets: usize,
+}
+
+/// Details about a cancelled backup after rollback was attempted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackupCancellation {
+    pub phase: BackupPhase,
+    pub completed_targets: usize,
+    pub total_targets: usize,
+    pub rolled_back: bool,
+}
+
+/// Outcome of a cancellable backup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackupRunOutcome {
+    Completed(BackupManifest),
+    Cancelled(BackupCancellation),
+}
+
+/// Observer polled and notified while a backup runs off the UI thread.
+pub trait BackupObserver {
+    fn progress(&mut self, _progress: BackupProgress) {}
+
+    fn should_cancel(&self) -> bool {
+        false
+    }
+}
+
+/// Observer used by non-cancellable backup callers.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoopBackupObserver;
+
+impl BackupObserver for NoopBackupObserver {}
+
 /// One target checked while preparing a restore.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestorePlanItem {
@@ -94,6 +140,23 @@ impl Default for BackupLimits {
 pub trait BackupStore {
     fn root(&self) -> &Path;
     fn backup(&self, request: &BackupRequest) -> Result<BackupManifest, PlatformError>;
+
+    fn backup_with_observer(
+        &self,
+        request: &BackupRequest,
+        observer: &mut dyn BackupObserver,
+    ) -> Result<BackupRunOutcome, PlatformError> {
+        if observer.should_cancel() {
+            return Ok(BackupRunOutcome::Cancelled(BackupCancellation {
+                phase: BackupPhase::Capturing,
+                completed_targets: 0,
+                total_targets: request.targets.len(),
+                rolled_back: true,
+            }));
+        }
+        self.backup(request).map(BackupRunOutcome::Completed)
+    }
+
     fn list_backups(&self) -> Result<Vec<BackupSummary>, PlatformError>;
     fn load_manifest(&self, backup_id: &str) -> Result<BackupManifest, PlatformError>;
     fn prepare_restore(&self, backup_id: &str) -> Result<RestorePlan, PlatformError>;
@@ -176,6 +239,22 @@ impl BackupStore for WindowsBackupStore {
         #[cfg(not(windows))]
         {
             let _ = request;
+            Err(PlatformError::Unsupported)
+        }
+    }
+
+    fn backup_with_observer(
+        &self,
+        request: &BackupRequest,
+        observer: &mut dyn BackupObserver,
+    ) -> Result<BackupRunOutcome, PlatformError> {
+        #[cfg(windows)]
+        {
+            system::backup_with_observer(self, request, observer)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (request, observer);
             Err(PlatformError::Unsupported)
         }
     }
@@ -280,8 +359,9 @@ mod system {
     use windows::core::{PCWSTR, PWSTR};
 
     use super::{
-        BackupLimits, BackupRequest, RestorePlan, RestorePlanItem, RestoreReport,
-        WindowsBackupStore,
+        BackupCancellation, BackupLimits, BackupObserver, BackupPhase, BackupProgress,
+        BackupRequest, BackupRunOutcome, NoopBackupObserver, RestorePlan, RestorePlanItem,
+        RestoreReport, WindowsBackupStore,
     };
     use crate::PlatformError;
 
@@ -334,15 +414,40 @@ mod system {
         store: &WindowsBackupStore,
         request: &BackupRequest,
     ) -> Result<BackupManifest, PlatformError> {
+        match backup_with_observer(store, request, &mut NoopBackupObserver)? {
+            BackupRunOutcome::Completed(manifest) => Ok(manifest),
+            BackupRunOutcome::Cancelled(_) => unreachable!("the no-op observer cannot cancel"),
+        }
+    }
+
+    pub(super) fn backup_with_observer(
+        store: &WindowsBackupStore,
+        request: &BackupRequest,
+        observer: &mut dyn BackupObserver,
+    ) -> Result<BackupRunOutcome, PlatformError> {
         let root = ensure_root(&store.root)?;
         validate_request(request)?;
         let targets = normalize_backup_targets(&request.targets);
         if targets.is_empty() {
             return Err(PlatformError::BackupInvalidRequest);
         }
+        let total_targets = targets.len();
         for target in &targets {
             validate_target(store, target)?;
         }
+        if observer.should_cancel() {
+            return Ok(BackupRunOutcome::Cancelled(BackupCancellation {
+                phase: BackupPhase::Capturing,
+                completed_targets: 0,
+                total_targets,
+                rolled_back: true,
+            }));
+        }
+        observer.progress(BackupProgress {
+            phase: BackupPhase::Capturing,
+            completed_targets: 0,
+            total_targets,
+        });
 
         let (backup_id, staging) = create_staging(&root)?;
         let created_at = unix_now();
@@ -352,11 +457,29 @@ mod system {
         let mut completed = Vec::new();
 
         for (index, target) in targets.iter().enumerate() {
-            let entry = match capture_target(store, &staging, index + 1, target) {
+            if observer.should_cancel() {
+                return Ok(cancel_backup(
+                    &staging,
+                    &completed,
+                    store,
+                    BackupPhase::Capturing,
+                    total_targets,
+                ));
+            }
+            let entry = match capture_target(store, &staging, index + 1, target, observer) {
                 Ok(entry) => entry,
+                Err(PlatformError::BackupCancelled) => {
+                    return Ok(cancel_backup(
+                        &staging,
+                        &completed,
+                        store,
+                        BackupPhase::Capturing,
+                        total_targets,
+                    ));
+                }
                 Err(error) => {
                     let rolled_back = rollback_entries(&staging, &completed, &store.limits);
-                    if rolled_back {
+                    if rolled_back && error != PlatformError::BackupRollbackIncomplete {
                         let _ = remove_path(&staging);
                     }
                     return Err(error);
@@ -364,6 +487,35 @@ mod system {
             };
             completed.push(entry.clone());
             manifest.entries.push(entry);
+            observer.progress(BackupProgress {
+                phase: BackupPhase::Capturing,
+                completed_targets: index + 1,
+                total_targets,
+            });
+        }
+
+        if observer.should_cancel() {
+            return Ok(cancel_backup(
+                &staging,
+                &completed,
+                store,
+                BackupPhase::Capturing,
+                total_targets,
+            ));
+        }
+        observer.progress(BackupProgress {
+            phase: BackupPhase::Finalizing,
+            completed_targets: total_targets,
+            total_targets,
+        });
+        if observer.should_cancel() {
+            return Ok(cancel_backup(
+                &staging,
+                &completed,
+                store,
+                BackupPhase::Finalizing,
+                total_targets,
+            ));
         }
 
         if let Err(error) = validate_manifest(&manifest) {
@@ -383,12 +535,30 @@ mod system {
             }
             return Err(PlatformError::BackupTooLarge);
         }
+        if observer.should_cancel() {
+            return Ok(cancel_backup(
+                &staging,
+                &completed,
+                store,
+                BackupPhase::Finalizing,
+                total_targets,
+            ));
+        }
         if let Err(error) = write_new_file(&staging.join(BACKUP_MANIFEST_FILE), &bytes) {
             let rolled_back = rollback_entries(&staging, &completed, &store.limits);
             if rolled_back {
                 let _ = remove_path(&staging);
             }
             return Err(error);
+        }
+        if observer.should_cancel() {
+            return Ok(cancel_backup(
+                &staging,
+                &completed,
+                store,
+                BackupPhase::Finalizing,
+                total_targets,
+            ));
         }
 
         let final_path = root.join(&backup_id);
@@ -399,7 +569,34 @@ mod system {
             }
             return Err(PlatformError::BackupIo);
         }
-        Ok(manifest)
+        Ok(BackupRunOutcome::Completed(manifest))
+    }
+
+    fn cancel_backup(
+        staging: &Path,
+        completed: &[BackupEntry],
+        store: &WindowsBackupStore,
+        phase: BackupPhase,
+        total_targets: usize,
+    ) -> BackupRunOutcome {
+        let rolled_back = rollback_entries(staging, completed, &store.limits);
+        if rolled_back {
+            let _ = remove_path(staging);
+        }
+        BackupRunOutcome::Cancelled(BackupCancellation {
+            phase,
+            completed_targets: completed.len(),
+            total_targets,
+            rolled_back,
+        })
+    }
+
+    fn check_cancelled(cancel: Option<&dyn BackupObserver>) -> Result<(), PlatformError> {
+        if cancel.is_some_and(|observer| observer.should_cancel()) {
+            Err(PlatformError::BackupCancelled)
+        } else {
+            Ok(())
+        }
     }
 
     fn validate_request(request: &BackupRequest) -> Result<(), PlatformError> {
@@ -492,17 +689,24 @@ mod system {
         staging: &Path,
         ordinal: usize,
         target: &LeftoverTarget,
+        observer: &dyn BackupObserver,
     ) -> Result<BackupEntry, PlatformError> {
         match target {
             LeftoverTarget::FileSystem(path) => {
-                capture_filesystem(store, staging, ordinal, target, path)
+                capture_filesystem(store, staging, ordinal, target, path, Some(observer))
             }
             LeftoverTarget::RegistryKey(key) => {
-                capture_registry_key(staging, ordinal, target, key, &store.limits)
+                capture_registry_key(staging, ordinal, target, key, &store.limits, Some(observer))
             }
-            LeftoverTarget::RegistryValue { key, name } => {
-                capture_registry_value(staging, ordinal, target, key, name, &store.limits)
-            }
+            LeftoverTarget::RegistryValue { key, name } => capture_registry_value(
+                staging,
+                ordinal,
+                target,
+                key,
+                name,
+                &store.limits,
+                Some(observer),
+            ),
         }
     }
 
@@ -512,7 +716,9 @@ mod system {
         ordinal: usize,
         target: &LeftoverTarget,
         path: &Path,
+        cancel: Option<&dyn BackupObserver>,
     ) -> Result<BackupEntry, PlatformError> {
+        check_cancelled(cancel)?;
         let metadata =
             fs::symlink_metadata(path).map_err(|_| PlatformError::BackupTargetMissing)?;
         if is_reparse_point(&metadata) {
@@ -526,7 +732,7 @@ mod system {
         let captured_at = unix_now();
         let payload;
         let verify = if metadata.is_dir() {
-            let inspection = inspect_directory(path, &store.limits)?;
+            let inspection = inspect_directory(path, &store.limits, cancel)?;
             payload = BackupPayload::Directory {
                 stored_path: stored_path.clone(),
                 size_bytes: inspection.size_bytes,
@@ -545,7 +751,7 @@ mod system {
                 directory_count: inspection.directory_count,
             }
         } else if metadata.is_file() {
-            let (size_bytes, sha256) = hash_file(path)?;
+            let (size_bytes, sha256) = hash_file(path, cancel)?;
             payload = BackupPayload::File {
                 stored_path: stored_path.clone(),
                 size_bytes,
@@ -563,16 +769,19 @@ mod system {
         };
 
         if !store.force_copy {
+            check_cancelled(cancel)?;
             match fs::rename(path, &destination) {
                 Ok(()) => {
                     let verified = if metadata.is_dir() {
-                        verify_directory(&destination, &verify, &store.limits)
+                        verify_directory(&destination, &verify, &store.limits, None)
                     } else {
-                        verify_file(&destination, verify.size_bytes, &verify.sha256)
+                        verify_file(&destination, verify.size_bytes, &verify.sha256, None)
                     };
                     if verified.is_err() {
-                        let _ = fs::rename(&destination, path);
-                        return Err(PlatformError::BackupIo);
+                        return match fs::rename(&destination, path) {
+                            Ok(()) => Err(PlatformError::BackupIo),
+                            Err(_) => Err(PlatformError::BackupRollbackIncomplete),
+                        };
                     }
                     return Ok(BackupEntry {
                         target: target.clone(),
@@ -586,32 +795,35 @@ mod system {
         }
 
         let copy_result = if metadata.is_dir() {
-            copy_directory_tree(path, &destination, &store.limits)
+            copy_directory_tree(path, &destination, &store.limits, cancel)
         } else {
-            copy_file_with_metadata(path, &destination)
+            copy_file_with_metadata(path, &destination, cancel)
         };
-        if copy_result.is_err() {
-            let _ = remove_path(&destination);
-            return Err(PlatformError::BackupIo);
+        if let Err(error) = copy_result {
+            return Err(discard_failed_copy(&destination, error));
         }
         let verified = if metadata.is_dir() {
-            verify_directory(&destination, &verify, &store.limits)
+            verify_directory(&destination, &verify, &store.limits, cancel)
         } else {
-            verify_file(&destination, verify.size_bytes, &verify.sha256)
+            verify_file(&destination, verify.size_bytes, &verify.sha256, cancel)
         };
-        if verified.is_err() {
-            let _ = remove_path(&destination);
-            return Err(PlatformError::BackupIo);
+        if let Err(error) = verified {
+            return Err(discard_failed_copy(&destination, error));
         }
 
         let preflight = if metadata.is_dir() {
-            ensure_tree_removable(path)
+            ensure_tree_removable(path, cancel)
         } else {
             Ok(())
         };
-        if preflight.is_err() {
-            let _ = remove_path(&destination);
-            return Err(PlatformError::BackupIo);
+        if let Err(error) = preflight {
+            return Err(discard_failed_copy(&destination, error));
+        }
+        if check_cancelled(cancel).is_err() {
+            return Err(discard_failed_copy(
+                &destination,
+                PlatformError::BackupCancelled,
+            ));
         }
 
         let removal = if metadata.is_dir() {
@@ -622,7 +834,7 @@ mod system {
         if removal.is_err() {
             let restored = if metadata.is_dir() {
                 restore_path_overlay(&destination, path, &store.limits).is_ok()
-                    && verify_directory(path, &verify, &store.limits).is_ok()
+                    && verify_directory(path, &verify, &store.limits, None).is_ok()
             } else {
                 path.exists()
             };
@@ -640,6 +852,14 @@ mod system {
         })
     }
 
+    fn discard_failed_copy(destination: &Path, error: PlatformError) -> PlatformError {
+        if remove_path(destination).is_ok() {
+            error
+        } else {
+            PlatformError::BackupRollbackIncomplete
+        }
+    }
+
     struct DirectoryExpectation {
         sha256: String,
         size_bytes: u64,
@@ -653,7 +873,9 @@ mod system {
         target: &LeftoverTarget,
         key: &RegistryKeyRef,
         limits: &BackupLimits,
+        cancel: Option<&dyn BackupObserver>,
     ) -> Result<BackupEntry, PlatformError> {
+        check_cancelled(cancel)?;
         let normalized = key
             .normalized_path()
             .ok_or(PlatformError::BackupUnsafeTarget)?;
@@ -662,7 +884,7 @@ mod system {
             estimated_bytes: 0,
             limits: *limits,
         };
-        let backup = read_registry_key_tree(key, &normalized, 0, &mut state)?
+        let backup = read_registry_key_tree(key, &normalized, 0, &mut state, cancel)?
             .ok_or(PlatformError::BackupTargetMissing)?;
         let export_text = render_registry_key_export(&backup);
         let export_bytes = encode_reg_export(&export_text);
@@ -679,7 +901,8 @@ mod system {
         };
         let export_path = format!("registry/{ordinal:04}.reg");
         let metadata_path = format!("registry/{ordinal:04}.json");
-        write_registry_files(staging, &export_path, &metadata_path, &files)?;
+        write_registry_files(staging, &export_path, &metadata_path, &files, cancel)?;
+        check_cancelled(cancel)?;
         if let Err(error) = delete_registry_key(key) {
             let _ = merge_registry_key_backup(&backup, limits);
             return Err(error);
@@ -710,7 +933,9 @@ mod system {
         key: &RegistryKeyRef,
         value_name: &str,
         limits: &BackupLimits,
+        cancel: Option<&dyn BackupObserver>,
     ) -> Result<BackupEntry, PlatformError> {
+        check_cancelled(cancel)?;
         let normalized = key
             .normalized_path()
             .ok_or(PlatformError::BackupUnsafeTarget)?;
@@ -740,7 +965,8 @@ mod system {
         };
         let export_path = format!("registry/{ordinal:04}.reg");
         let metadata_path = format!("registry/{ordinal:04}.json");
-        write_registry_files(staging, &export_path, &metadata_path, &files)?;
+        write_registry_files(staging, &export_path, &metadata_path, &files, cancel)?;
+        check_cancelled(cancel)?;
         if let Err(error) = delete_registry_value(key, value_name) {
             let _ = set_registry_value(key, &backup.value);
             return Err(error);
@@ -767,6 +993,7 @@ mod system {
         export_path: &str,
         metadata_path: &str,
         files: &RegistryFiles,
+        cancel: Option<&dyn BackupObserver>,
     ) -> Result<(), PlatformError> {
         let export_file = staging.join(export_path);
         let metadata_file = staging.join(metadata_path);
@@ -779,11 +1006,13 @@ mod system {
             &export_file,
             files.export_bytes.len() as u64,
             &files.export_sha256,
+            cancel,
         )?;
         verify_file(
             &metadata_file,
             files.metadata_bytes.len() as u64,
             &files.metadata_sha256,
+            cancel,
         )?;
         Ok(())
     }
@@ -969,7 +1198,8 @@ mod system {
                 },
             ) => {
                 let path = stored_path_path(backup_dir, stored_path)?;
-                verify_file(&path, *size_bytes, sha256).map_err(|_| PlatformError::BackupCorrupt)
+                verify_file(&path, *size_bytes, sha256, None)
+                    .map_err(|_| PlatformError::BackupCorrupt)
             }
             (
                 LeftoverTarget::FileSystem(_),
@@ -989,7 +1219,7 @@ mod system {
                     file_count: *file_count,
                     directory_count: *directory_count,
                 };
-                verify_directory(&path, &expectation, limits)
+                verify_directory(&path, &expectation, limits, None)
                     .map_err(|_| PlatformError::BackupCorrupt)
             }
             (
@@ -1242,7 +1472,7 @@ mod system {
         let verified = match &payload {
             BackupPayload::File {
                 size_bytes, sha256, ..
-            } => verify_file(target, *size_bytes, sha256),
+            } => verify_file(target, *size_bytes, sha256, None),
             BackupPayload::Directory {
                 sha256,
                 size_bytes,
@@ -1258,6 +1488,7 @@ mod system {
                     directory_count: *directory_count,
                 },
                 limits,
+                None,
             ),
             _ => Err(PlatformError::BackupInvalidManifest),
         };
@@ -1287,8 +1518,8 @@ mod system {
                 modified_unix,
                 ..
             } => {
-                copy_file_with_metadata(source, destination)?;
-                verify_file(destination, *size_bytes, sha256)?;
+                copy_file_with_metadata(source, destination, None)?;
+                verify_file(destination, *size_bytes, sha256, None)?;
                 if let Some(seconds) = modified_unix {
                     set_modified_unix(destination, *seconds)?;
                 }
@@ -1301,7 +1532,7 @@ mod system {
                 directory_count,
                 ..
             } => {
-                copy_directory_tree(source, destination, limits)?;
+                copy_directory_tree(source, destination, limits, None)?;
                 verify_directory(
                     destination,
                     &DirectoryExpectation {
@@ -1311,6 +1542,7 @@ mod system {
                         directory_count: *directory_count,
                     },
                     limits,
+                    None,
                 )
             }
             _ => Err(PlatformError::BackupInvalidManifest),
@@ -1433,7 +1665,7 @@ mod system {
             estimated_bytes: 0,
             limits: *limits,
         };
-        let actual = read_registry_key_tree(key, &key.path, 0, &mut state)?
+        let actual = read_registry_key_tree(key, &key.path, 0, &mut state, None)?
             .ok_or(PlatformError::BackupCorrupt)?;
         if !registry_key_matches(backup, &actual) {
             return Err(PlatformError::BackupCorrupt);
@@ -1624,7 +1856,9 @@ mod system {
         normalized: &str,
         depth: usize,
         state: &mut RegistryCaptureState,
+        cancel: Option<&dyn BackupObserver>,
     ) -> Result<Option<RegistryKeyBackup>, PlatformError> {
+        check_cancelled(cancel)?;
         let Some(owned) = open_registry_key_for(key, KEY_READ)? else {
             return Ok(None);
         };
@@ -1638,6 +1872,7 @@ mod system {
         }
         let mut values = Vec::new();
         for name in enumerate_value_names(&owned, normalized, &state.limits)? {
+            check_cancelled(cancel)?;
             consume_registry_entry(state)?;
             let record = read_named_value(&owned, &name, normalized, &state.limits)?
                 .ok_or(PlatformError::BackupRegistry { code: 2 })?;
@@ -1664,6 +1899,7 @@ mod system {
         }
         let mut subkeys = Vec::with_capacity(subkey_names.len());
         for name in subkey_names {
+            check_cancelled(cancel)?;
             if name.contains(['\\', '/', '\0']) {
                 return Err(PlatformError::BackupInvalidRequest);
             }
@@ -1671,8 +1907,9 @@ mod system {
             let child_key = RegistryKeyRef::new(key.hive, key.view, child_path);
             let normalized_child = normalize_registry_path(&child_key.path)
                 .ok_or(PlatformError::BackupInvalidRequest)?;
-            let child = read_registry_key_tree(&child_key, &normalized_child, depth + 1, state)?
-                .ok_or(PlatformError::BackupRegistry { code: 2 })?;
+            let child =
+                read_registry_key_tree(&child_key, &normalized_child, depth + 1, state, cancel)?
+                    .ok_or(PlatformError::BackupRegistry { code: 2 })?;
             subkeys.push(child);
         }
         subkeys.sort_by(|left, right| {
@@ -1930,7 +2167,9 @@ mod system {
     fn inspect_directory(
         root: &Path,
         limits: &BackupLimits,
+        cancel: Option<&dyn BackupObserver>,
     ) -> Result<LimitedDirectory, PlatformError> {
+        check_cancelled(cancel)?;
         let metadata = fs::symlink_metadata(root).map_err(|_| PlatformError::BackupIo)?;
         if !metadata.is_dir() || is_reparse_point(&metadata) {
             return Err(PlatformError::BackupUnsafeTarget);
@@ -1952,6 +2191,7 @@ mod system {
             &mut size_bytes,
             &mut file_count,
             &mut directory_count,
+            cancel,
         )?;
         Ok(LimitedDirectory {
             items,
@@ -1972,7 +2212,9 @@ mod system {
         size_bytes: &mut u64,
         file_count: &mut u64,
         directory_count: &mut u64,
+        cancel: Option<&dyn BackupObserver>,
     ) -> Result<(), PlatformError> {
+        check_cancelled(cancel)?;
         let mut children = fs::read_dir(directory)
             .map_err(|_| PlatformError::BackupIo)?
             .map(|entry| {
@@ -1986,6 +2228,7 @@ mod system {
             return Err(PlatformError::BackupTooLarge);
         }
         for child in children {
+            check_cancelled(cancel)?;
             if state.entries >= state.limits.max_entries {
                 return Err(PlatformError::BackupTooLarge);
             }
@@ -2017,9 +2260,10 @@ mod system {
                     size_bytes,
                     file_count,
                     directory_count,
+                    cancel,
                 )?;
             } else if metadata.is_file() {
-                let (size, hash) = hash_file(&child)?;
+                let (size, hash) = hash_file(&child, cancel)?;
                 *file_count += 1;
                 *size_bytes = size_bytes.saturating_add(size);
                 items.push(TreeItem {
@@ -2035,12 +2279,18 @@ mod system {
         Ok(())
     }
 
-    fn verify_file(path: &Path, size_bytes: u64, sha256: &str) -> Result<(), PlatformError> {
+    fn verify_file(
+        path: &Path,
+        size_bytes: u64,
+        sha256: &str,
+        cancel: Option<&dyn BackupObserver>,
+    ) -> Result<(), PlatformError> {
+        check_cancelled(cancel)?;
         let metadata = fs::symlink_metadata(path).map_err(|_| PlatformError::BackupIo)?;
         if !metadata.is_file() || is_reparse_point(&metadata) {
             return Err(PlatformError::BackupIo);
         }
-        let (actual_size, actual_hash) = hash_file(path)?;
+        let (actual_size, actual_hash) = hash_file(path, cancel)?;
         if actual_size != size_bytes || actual_hash != sha256 {
             return Err(PlatformError::BackupIo);
         }
@@ -2051,8 +2301,9 @@ mod system {
         path: &Path,
         expectation: &DirectoryExpectation,
         limits: &BackupLimits,
+        cancel: Option<&dyn BackupObserver>,
     ) -> Result<(), PlatformError> {
-        let inspection = inspect_directory(path, limits)?;
+        let inspection = inspect_directory(path, limits, cancel)?;
         if inspection.size_bytes != expectation.size_bytes
             || inspection.file_count != expectation.file_count
             || inspection.directory_count != expectation.directory_count
@@ -2063,12 +2314,17 @@ mod system {
         Ok(())
     }
 
-    fn hash_file(path: &Path) -> Result<(u64, String), PlatformError> {
+    fn hash_file(
+        path: &Path,
+        cancel: Option<&dyn BackupObserver>,
+    ) -> Result<(u64, String), PlatformError> {
+        check_cancelled(cancel)?;
         let mut file = File::open(path).map_err(|_| PlatformError::BackupIo)?;
         let mut hasher = Sha256::new();
         let mut buffer = [0u8; IO_COPY_BUFFER];
         let mut size = 0u64;
         loop {
+            check_cancelled(cancel)?;
             let read = file
                 .read(&mut buffer)
                 .map_err(|_| PlatformError::BackupIo)?;
@@ -2095,7 +2351,12 @@ mod system {
         Ok(bytes)
     }
 
-    fn copy_file_with_metadata(source: &Path, destination: &Path) -> Result<(), PlatformError> {
+    fn copy_file_with_metadata(
+        source: &Path,
+        destination: &Path,
+        cancel: Option<&dyn BackupObserver>,
+    ) -> Result<(), PlatformError> {
+        check_cancelled(cancel)?;
         let metadata = fs::symlink_metadata(source).map_err(|_| PlatformError::BackupIo)?;
         if !metadata.is_file() || is_reparse_point(&metadata) {
             return Err(PlatformError::BackupUnsafeTarget);
@@ -2109,6 +2370,7 @@ mod system {
         let result = (|| -> Result<(), PlatformError> {
             let mut buffer = [0u8; IO_COPY_BUFFER];
             loop {
+                check_cancelled(cancel)?;
                 let count = input
                     .read(&mut buffer)
                     .map_err(|_| PlatformError::BackupIo)?;
@@ -2149,14 +2411,16 @@ mod system {
         source: &Path,
         destination: &Path,
         limits: &BackupLimits,
+        cancel: Option<&dyn BackupObserver>,
     ) -> Result<(), PlatformError> {
+        check_cancelled(cancel)?;
         let metadata = fs::symlink_metadata(source).map_err(|_| PlatformError::BackupIo)?;
         if !metadata.is_dir() || is_reparse_point(&metadata) {
             return Err(PlatformError::BackupUnsafeTarget);
         }
         fs::create_dir(destination).map_err(|_| PlatformError::BackupIo)?;
         let mut entries = 0usize;
-        copy_directory_children(source, destination, 0, limits, &mut entries)
+        copy_directory_children(source, destination, 0, limits, &mut entries, cancel)
     }
 
     fn copy_directory_children(
@@ -2165,7 +2429,9 @@ mod system {
         depth: usize,
         limits: &BackupLimits,
         entries: &mut usize,
+        cancel: Option<&dyn BackupObserver>,
     ) -> Result<(), PlatformError> {
+        check_cancelled(cancel)?;
         let mut children = fs::read_dir(source)
             .map_err(|_| PlatformError::BackupIo)?
             .map(|entry| {
@@ -2179,6 +2445,7 @@ mod system {
             return Err(PlatformError::BackupTooLarge);
         }
         for child in children {
+            check_cancelled(cancel)?;
             if *entries >= limits.max_entries {
                 return Err(PlatformError::BackupTooLarge);
             }
@@ -2191,9 +2458,9 @@ mod system {
             let target = destination.join(name);
             if metadata.is_dir() {
                 fs::create_dir(&target).map_err(|_| PlatformError::BackupIo)?;
-                copy_directory_children(&child, &target, depth + 1, limits, entries)?;
+                copy_directory_children(&child, &target, depth + 1, limits, entries, cancel)?;
             } else if metadata.is_file() {
-                copy_file_with_metadata(&child, &target)?;
+                copy_file_with_metadata(&child, &target, cancel)?;
             } else {
                 return Err(PlatformError::BackupUnsafeTarget);
             }
@@ -2201,7 +2468,11 @@ mod system {
         Ok(())
     }
 
-    fn ensure_tree_removable(path: &Path) -> Result<(), PlatformError> {
+    fn ensure_tree_removable(
+        path: &Path,
+        cancel: Option<&dyn BackupObserver>,
+    ) -> Result<(), PlatformError> {
+        check_cancelled(cancel)?;
         let metadata = fs::symlink_metadata(path).map_err(|_| PlatformError::BackupIo)?;
         if is_reparse_point(&metadata) {
             return Err(PlatformError::BackupUnsafeTarget);
@@ -2217,8 +2488,9 @@ mod system {
         }
         probe_delete_access(path)?;
         for entry in fs::read_dir(path).map_err(|_| PlatformError::BackupIo)? {
+            check_cancelled(cancel)?;
             let entry = entry.map_err(|_| PlatformError::BackupIo)?;
-            ensure_tree_removable(&entry.path())?;
+            ensure_tree_removable(&entry.path(), cancel)?;
         }
         Ok(())
     }
@@ -2236,7 +2508,7 @@ mod system {
             if fs::symlink_metadata(destination).is_ok() {
                 remove_file_force(destination)?;
             }
-            return copy_file_with_metadata(source, destination);
+            return copy_file_with_metadata(source, destination, None);
         }
         if !source_metadata.is_dir() {
             return Err(PlatformError::BackupUnsafeTarget);
@@ -2396,9 +2668,10 @@ mod system {
                 }
                 let copied =
                     if fs::symlink_metadata(&source).is_ok_and(|metadata| metadata.is_dir()) {
-                        copy_directory_tree(&source, destination, &BackupLimits::default()).is_ok()
+                        copy_directory_tree(&source, destination, &BackupLimits::default(), None)
+                            .is_ok()
                     } else {
-                        copy_file_with_metadata(&source, destination).is_ok()
+                        copy_file_with_metadata(&source, destination, None).is_ok()
                     };
                 copied && remove_path(&source).is_ok()
             }
@@ -2937,6 +3210,111 @@ mod tests {
         assert!(target.join("one.txt").is_file());
         assert!(target.join("two.txt").is_file());
         assert!(store.list_backups().expect("list").is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn backup_cancellation_rolls_back_completed_targets_and_reports_progress() {
+        struct CancelAfterFirstTarget {
+            progress: Vec<BackupProgress>,
+        }
+
+        impl BackupObserver for CancelAfterFirstTarget {
+            fn progress(&mut self, progress: BackupProgress) {
+                self.progress.push(progress);
+            }
+
+            fn should_cancel(&self) -> bool {
+                self.progress.iter().any(|progress| {
+                    progress.phase == BackupPhase::Capturing && progress.completed_targets >= 1
+                })
+            }
+        }
+
+        let dir = tempdir().expect("temp dir");
+        let store = store(dir.path());
+        let work = dir.path().join("work");
+        fs::create_dir_all(&work).expect("work dir");
+        let first = work.join("first.txt");
+        let second = work.join("second.txt");
+        fs::write(&first, b"first").expect("first");
+        fs::write(&second, b"second").expect("second");
+        let request =
+            BackupRequest::new(vec![filesystem_target(&first), filesystem_target(&second)]);
+        let mut observer = CancelAfterFirstTarget {
+            progress: Vec::new(),
+        };
+
+        let outcome = store
+            .backup_with_observer(&request, &mut observer)
+            .expect("cancelled backup");
+
+        assert_eq!(
+            outcome,
+            BackupRunOutcome::Cancelled(BackupCancellation {
+                phase: BackupPhase::Capturing,
+                completed_targets: 1,
+                total_targets: 2,
+                rolled_back: true,
+            })
+        );
+        assert_eq!(fs::read(&first).expect("first restored"), b"first");
+        assert_eq!(fs::read(&second).expect("second untouched"), b"second");
+        assert!(store.list_backups().expect("list").is_empty());
+        assert_eq!(
+            fs::read_dir(store.root()).expect("root").count(),
+            0,
+            "cancelled staging or backup directories must not remain"
+        );
+        assert_eq!(
+            observer.progress[0],
+            BackupProgress {
+                phase: BackupPhase::Capturing,
+                completed_targets: 0,
+                total_targets: 2,
+            }
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn backup_cancels_during_single_target_work_without_moving_source() {
+        use std::cell::Cell;
+
+        struct CancelOnFifthPoll(Cell<usize>);
+
+        impl BackupObserver for CancelOnFifthPoll {
+            fn should_cancel(&self) -> bool {
+                let calls = self.0.get() + 1;
+                self.0.set(calls);
+                calls >= 5
+            }
+        }
+
+        let dir = tempdir().expect("temp dir");
+        let store = store(dir.path());
+        let target = dir.path().join("Contoso").join("large.bin");
+        fs::create_dir_all(target.parent().expect("parent")).expect("dir");
+        fs::write(&target, vec![7u8; 256 * 1024]).expect("fixture");
+        let request = BackupRequest::new(vec![filesystem_target(&target)]);
+        let mut observer = CancelOnFifthPoll(Cell::new(0));
+
+        let outcome = store
+            .backup_with_observer(&request, &mut observer)
+            .expect("cancelled backup");
+
+        assert_eq!(
+            outcome,
+            BackupRunOutcome::Cancelled(BackupCancellation {
+                phase: BackupPhase::Capturing,
+                completed_targets: 0,
+                total_targets: 1,
+                rolled_back: true,
+            })
+        );
+        assert_eq!(fs::read(&target).expect("source intact").len(), 256 * 1024);
+        assert!(store.list_backups().expect("list").is_empty());
+        assert_eq!(fs::read_dir(store.root()).expect("root").count(), 0);
     }
 
     #[cfg(windows)]

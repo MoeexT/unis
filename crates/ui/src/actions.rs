@@ -4,11 +4,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use unis_app::{
-    LeftoverPreviewSession, LeftoverSnapshotSession, RestorePlan, RestoreReport, UninstallObserver,
+    CleanupObserver, CleanupOutcome, CleanupProgress, LeftoverPreviewSession,
+    LeftoverSnapshotSession, RestorePlan, RestoreReport, UninstallObserver,
 };
 use unis_core::{
-    BackupManifest, BackupSummary, InstalledApp, JobState, UninstallMode, UninstallPlan,
-    UninstallResult,
+    BackupSummary, InstalledApp, JobState, UninstallMode, UninstallPlan, UninstallResult,
 };
 
 const UNINSTALL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -45,7 +45,12 @@ pub trait AppActions: Send + Sync + 'static {
         baseline: Option<&LeftoverSnapshotSession>,
     ) -> Result<LeftoverPreviewSession, String>;
 
-    fn clean_leftovers(&self, session: &LeftoverPreviewSession) -> Result<BackupManifest, String>;
+    fn clean_leftovers(
+        &self,
+        session: &LeftoverPreviewSession,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(CleanupProgress),
+    ) -> Result<CleanupOutcome, String>;
 
     fn list_backups(&self) -> Result<Vec<BackupSummary>, String>;
 
@@ -95,8 +100,15 @@ impl AppActions for SystemActions {
         unis_app::scan_leftovers_after_uninstall(app, baseline).map_err(|error| error.to_string())
     }
 
-    fn clean_leftovers(&self, session: &LeftoverPreviewSession) -> Result<BackupManifest, String> {
-        unis_app::backup_selected_leftovers(session).map_err(|error| error.to_string())
+    fn clean_leftovers(
+        &self,
+        session: &LeftoverPreviewSession,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(CleanupProgress),
+    ) -> Result<CleanupOutcome, String> {
+        let mut observer = CleanupProgressObserver { progress, cancel };
+        unis_app::backup_selected_leftovers_observed(session, &mut observer)
+            .map_err(|error| error.to_string())
     }
 
     fn list_backups(&self) -> Result<Vec<BackupSummary>, String> {
@@ -135,6 +147,21 @@ impl UninstallObserver for ProgressObserver<'_> {
     }
 
     fn should_stop_waiting(&mut self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+}
+
+struct CleanupProgressObserver<'a> {
+    progress: &'a mut dyn FnMut(CleanupProgress),
+    cancel: &'a AtomicBool,
+}
+
+impl CleanupObserver for CleanupProgressObserver<'_> {
+    fn progress(&mut self, progress: CleanupProgress) {
+        (self.progress)(progress);
+    }
+
+    fn should_cancel(&self) -> bool {
         self.cancel.load(Ordering::SeqCst)
     }
 }

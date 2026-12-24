@@ -1,0 +1,42 @@
+{
+  "about": "清理残留进度可取消：使用内存假后端让清理停在移入隔离区阶段，点击“取消清理”后按钮禁用并显示取消中，无法通过 Esc 关闭；随后回到残留预览并说明已移动项目已还原、未生成备份，不显示成功通知。不执行真实卸载或清理。",
+  "window": [900, 560],
+  "fixture": "uninstall-cleanup-cancel",
+  "steps": [
+    {
+      "wait": 300,
+      "inspect": "inventory",
+      "label": "ready",
+      "expect": { "selectedId": "contoso", "locale": "zh-CN" }
+    },
+    {
+      "control": { "click": "uninstall-app" },
+      "wait": 100
+    },
+    {
+      "control": { "click": "uninstall-confirm" },
+      "wait": 300
+    },
+    {
+      "control": { "click": "clean-leftovers" },
+      "wait": 100
+    },
+    {
+      "control": { "click": "leftover-cleanup-confirm" },
+      "wait": 300,
+      "capture": "cleanup-progress-zh-light"
+    },
+    {
+      "control": { "click": "cleanup-progress-cancel" },
+      "wait": 100,
+      "capture": "cleanup-cancelling-zh-light"
+    },
+    {
+      "wait": 300,
+      "inspect": "leftover",
+      "label": "cleanup-cancelled",
+      "expect": { "selectedCount": 2, "locale": "zh-CN", "dark": false },
+      "capture": "cleanup-cancelled-zh-light"
+    }
+  ]
+}
