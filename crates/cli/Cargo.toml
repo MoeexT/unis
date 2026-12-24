@@ -9,8 +9,11 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 unis-app.workspace = true
+unis-core.workspace = true
+unis-platform.workspace = true
 
 [lints.rust]
 unsafe_code = "forbid"

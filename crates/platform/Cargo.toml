@@ -7,11 +7,15 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+serde_json.workspace = true
 thiserror.workspace = true
 unis-core.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints.clippy]
 dbg_macro = "deny"

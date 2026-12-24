@@ -3,13 +3,35 @@
 //! The UI and CLI layers call this crate; it coordinates `unis-core` and
 //! `unis-platform` without knowing about GPUI or command-line parsing.
 
+pub mod elevation;
 pub mod inventory;
+pub mod uninstall;
 
+pub use elevation::{ELEVATED_FLAG, run_elevated_request, run_elevated_request_with};
 pub use inventory::{installed_apps_from_entries, list_installed, list_installed_from};
+pub use uninstall::{
+    NoopUninstallObserver, UninstallObserver, execute_uninstall, plan_uninstall, resolve_target,
+};
 
 /// Errors surfaced by application use cases.
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
     #[error(transparent)]
     Platform(#[from] unis_platform::PlatformError),
+    #[error(transparent)]
+    Plan(#[from] unis_core::PlanError),
+    #[error("no installed application matches {0:?}")]
+    TargetNotFound(String),
+    #[error("more than one installed application has that name; use the application id")]
+    AmbiguousTarget,
+    #[error("invalid uninstall job transition")]
+    InvalidJobTransition,
+    #[error("the elevated request was rejected")]
+    ElevationRejected,
+    #[error(
+        "this per-user uninstaller requires administrator privileges; use Windows Settings to uninstall it"
+    )]
+    PerUserElevationRequired,
+    #[error("the elevated helper produced an unexpected process outcome")]
+    UnexpectedElevatedOutcome,
 }

@@ -1,12 +1,37 @@
-fn main() -> anyhow::Result<()> {
+fn main() {
     let mut args = std::env::args();
     let _program = args.next();
     let rest: Vec<String> = args.collect();
 
     if rest.is_empty() {
         unis_ui::run();
-        Ok(())
+        return;
+    }
+
+    let exit_code = if rest.first().map(String::as_str) == Some(unis_app::ELEVATED_FLAG) {
+        run_elevated_helper(&rest[1..])
     } else {
-        unis_cli::run(rest)
+        match unis_cli::run(rest) {
+            Ok(code) => code,
+            Err(error) => {
+                eprintln!("error: {error:#}");
+                1
+            }
+        }
+    };
+    std::process::exit(exit_code as i32);
+}
+
+fn run_elevated_helper(args: &[String]) -> u32 {
+    let [request_path] = args else {
+        eprintln!("usage: unis --elevated <request-file>");
+        return 2;
+    };
+    match unis_app::run_elevated_request(std::path::Path::new(request_path)) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("elevated helper failed: {error}");
+            1
+        }
     }
 }

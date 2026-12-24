@@ -11,7 +11,7 @@ name = "unis"
 path = "src/main.rs"
 
 [dependencies]
-anyhow.workspace = true
+unis-app.workspace = true
 unis-cli.workspace = true
 unis-ui.workspace = true
 

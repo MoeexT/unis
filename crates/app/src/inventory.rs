@@ -2,7 +2,9 @@
 
 use std::collections::HashSet;
 
-use unis_core::{AppSource, InstalledApp, RegistryHive, RegistryView, is_product_code};
+use unis_core::{
+    AppSource, InstallScope, InstalledApp, RegistryHive, RegistryView, is_product_code,
+};
 use unis_platform::registry::{UninstallEntry, UninstallRegistry, WindowsRegistry};
 
 use crate::AppError;
@@ -13,7 +15,9 @@ pub fn list_installed() -> Result<Vec<InstalledApp>, AppError> {
 }
 
 /// Enumerate installed applications from an injected source.
-pub fn list_installed_from(source: &impl UninstallRegistry) -> Result<Vec<InstalledApp>, AppError> {
+pub fn list_installed_from(
+    source: &(impl UninstallRegistry + ?Sized),
+) -> Result<Vec<InstalledApp>, AppError> {
     Ok(installed_apps_from_entries(
         source.read_uninstall_entries()?,
     ))
@@ -27,6 +31,9 @@ pub fn installed_apps_from_entries(entries: Vec<UninstallEntry>) -> Vec<Installe
             .to_lowercase()
             .cmp(&right.name.to_lowercase())
             .then_with(|| left.id.cmp(&right.id))
+            .then_with(|| {
+                install_scope_rank(left.install_scope).cmp(&install_scope_rank(right.install_scope))
+            })
     });
     let mut seen = HashSet::new();
     apps.retain(|app| seen.insert(app.id.clone()));
@@ -74,9 +81,24 @@ fn app_from_entry(entry: UninstallEntry) -> Option<InstalledApp> {
         estimated_size_kb: entry.estimated_size_kb.map(u64::from),
         install_date: non_empty(entry.install_date),
         source,
+        install_scope: install_scope(entry.hive),
         system_component: entry.system_component,
         is_update,
     })
+}
+
+fn install_scope(hive: RegistryHive) -> InstallScope {
+    match hive {
+        RegistryHive::CurrentUser => InstallScope::CurrentUser,
+        RegistryHive::LocalMachine => InstallScope::Machine,
+    }
+}
+
+fn install_scope_rank(scope: InstallScope) -> u8 {
+    match scope {
+        InstallScope::Machine => 0,
+        InstallScope::CurrentUser => 1,
+    }
 }
 
 fn is_update(entry: &UninstallEntry) -> bool {
@@ -182,6 +204,7 @@ mod tests {
                 key: "Contoso App_is1".to_string(),
             }
         );
+        assert_eq!(app.install_scope, InstallScope::CurrentUser);
     }
 
     #[test]
@@ -261,6 +284,21 @@ mod tests {
         let apps = installed_apps_from_entries(vec![first, second]);
         assert_eq!(apps.len(), 1);
         assert_eq!(apps[0].id, format!("msi:{}", guid.to_ascii_lowercase()));
+    }
+
+    #[test]
+    fn dedupes_msi_entries_with_machine_scope_preferred() {
+        let guid = "{ABCDEF01-2345-6789-ABCD-EF0123456789}";
+        let mut user = entry(guid, "Contoso MSI");
+        user.windows_installer = true;
+        user.hive = RegistryHive::CurrentUser;
+        let mut machine = entry(guid, "Contoso MSI");
+        machine.windows_installer = true;
+
+        let apps = installed_apps_from_entries(vec![user, machine]);
+
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].install_scope, InstallScope::Machine);
     }
 
     #[test]

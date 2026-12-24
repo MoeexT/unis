@@ -7107,7 +7107,7 @@ checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
 name = "unis"
 version = "0.1.0"
 dependencies = [
- "anyhow",
+ "unis-app",
  "unis-cli",
  "unis-ui",
 ]
@@ -7116,6 +7116,7 @@ dependencies = [
 name = "unis-app"
 version = "0.1.0"
 dependencies = [
+ "tempfile",
  "thiserror 2.0.24",
  "unis-core",
  "unis-platform",
@@ -7127,8 +7128,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "serde",
  "serde_json",
  "unis-app",
+ "unis-core",
+ "unis-platform",
 ]
 
 [[package]]
@@ -7142,6 +7146,8 @@ dependencies = [
 name = "unis-platform"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
+ "tempfile",
  "thiserror 2.0.24",
  "unis-core",
  "windows 0.101.0",

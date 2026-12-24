@@ -19,8 +19,17 @@ pub struct InstalledApp {
     pub estimated_size_kb: Option<u64>,
     pub install_date: Option<String>,
     pub source: AppSource,
+    pub install_scope: InstallScope,
     pub system_component: bool,
     pub is_update: bool,
+}
+
+/// Whether the application is registered for one user or for the whole machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstallScope {
+    CurrentUser,
+    Machine,
 }
 
 /// Where an installed application entry came from.
@@ -50,6 +59,7 @@ pub enum RegistryView {
 
 /// State of an uninstall or cleanup job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum JobState {
     Queued,
     Preparing,
@@ -63,6 +73,7 @@ pub enum JobState {
 
 /// Exit classification for an uninstall command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ExitOutcome {
     Success,
     SuccessRebootRequired,

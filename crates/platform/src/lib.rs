@@ -3,8 +3,20 @@
 //! Every Win32/WinRT call lives here. On non-Windows targets the crate exposes
 //! only `PlatformError::Unsupported` so shared crates can still be checked.
 
+pub mod elevation;
+pub mod process;
 pub mod registry;
 
+pub use elevation::{
+    ElevatedRunOutcome, ElevationBroker, PendingElevationFiles, WindowsElevationBroker,
+    create_elevation_request, create_elevation_request_in, ipc_directory, read_elevation_request,
+    read_elevation_request_in, read_elevation_response, remove_ipc_file, result_path_for,
+    write_elevation_response,
+};
+pub use process::{
+    NoopProcessObserver, ProcessObserver, ProcessRunOutcome, ProcessRunner, ProcessSpec,
+    TimeoutDecision, WindowsProcessRunner,
+};
 pub use registry::{UninstallEntry, UninstallRegistry, WindowsRegistry};
 
 /// Whether this build targets Windows.
@@ -17,4 +29,32 @@ pub enum PlatformError {
     Unsupported,
     #[error("registry read failed for {key} (Windows error {code})")]
     Registry { key: String, code: u32 },
+    #[error("process could not be started (Windows error {code})")]
+    ProcessLaunch { code: u32 },
+    #[error("the uninstaller requires administrator privileges")]
+    ElevationRequired,
+    #[error("elevation was cancelled")]
+    ElevationCancelled,
+    #[error("waiting for the process failed (Windows error {code})")]
+    ProcessWait { code: u32 },
+    #[error("the process cannot be terminated (Windows error {code})")]
+    ProcessTerminate { code: u32 },
+    #[error("the uninstaller path is not an absolute executable path")]
+    InvalidProgram,
+    #[error("the elevation helper failed with exit code {code}")]
+    ElevationHelperFailed { code: u32 },
+    #[error("the elevation helper returned an invalid response")]
+    InvalidElevationResponse,
+    #[error("IPC error: {reason}")]
+    Ipc { reason: &'static str },
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_error_code(error: &windows::core::Error) -> u32 {
+    let code = error.code().0 as u32;
+    if code & 0xFFFF_0000 == 0x8007_0000 {
+        code & 0xFFFF
+    } else {
+        code
+    }
 }

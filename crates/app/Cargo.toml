@@ -11,6 +11,9 @@ thiserror.workspace = true
 unis-core.workspace = true
 unis-platform.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [lints.rust]
 unsafe_code = "forbid"
 
