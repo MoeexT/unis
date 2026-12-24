@@ -2,6 +2,8 @@
 //!
 //! This crate does not depend on GPUI, Win32 or the rest of the workspace.
 
+pub mod backup;
+pub mod hash;
 pub mod icon;
 pub mod inventory;
 pub mod leftover;
@@ -13,6 +15,14 @@ pub mod uninstall;
 pub mod uninstall_plan;
 pub mod windows_path;
 
+pub use backup::{
+    BACKUP_MANIFEST_FILE, BACKUP_MANIFEST_VERSION, BackupEntry, BackupFileKind, BackupManifest,
+    BackupPayload, BackupSummary, ManifestError, RegistryKeyBackup, RegistryValueBackup,
+    RegistryValueRecord, TreeItem, directory_tree_digest, is_valid_backup_id, is_valid_sha256_hex,
+    is_valid_stored_path, normalize_backup_targets, render_registry_key_export,
+    render_registry_value_export, validate_backup_target, validate_manifest,
+};
+pub use hash::{Sha256, hex_encode, sha256, sha256_hex};
 pub use icon::{IconLocation, expand_environment_variables, parse_icon_location};
 pub use inventory::{
     AppFilter, compare_apps, parse_install_date, query_app_indices, sort_app_indices,

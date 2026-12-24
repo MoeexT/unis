@@ -3,6 +3,7 @@
 //! The UI and CLI layers call this crate; it coordinates `unis-core` and
 //! `unis-platform` without knowing about GPUI or command-line parsing.
 
+pub mod backup;
 pub mod elevation;
 pub mod icons;
 pub mod inventory;
@@ -10,6 +11,11 @@ pub mod leftover;
 pub mod occupancy;
 pub mod uninstall;
 
+pub use backup::{
+    backup_selected_leftovers, backup_selected_leftovers_with, delete_backup, delete_backup_with,
+    list_backups, list_backups_with, prepare_restore, prepare_restore_with, restore_backup,
+    restore_backup_with,
+};
 pub use elevation::{ELEVATED_FLAG, run_elevated_request, run_elevated_request_with};
 pub use icons::{
     AppIcon, app_icon_candidates, app_icon_candidates_with, load_app_icons, load_app_icons_with,
@@ -51,4 +57,10 @@ pub enum AppError {
     PerUserElevationRequired,
     #[error("the elevated helper produced an unexpected process outcome")]
     UnexpectedElevatedOutcome,
+    #[error("no leftovers are selected")]
+    NoTargetsSelected,
+    #[error("selected leftovers are in use or their occupancy could not be verified")]
+    OccupancyBlocked,
+    #[error("restoring would overwrite {count} existing target(s)")]
+    RestoreConflict { count: usize },
 }

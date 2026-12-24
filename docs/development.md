@@ -55,7 +55,7 @@ typos
 
 ### 单元测试（`unis-core`）
 
-- 覆盖 `UninstallString` / `QuietUninstallString` 解析、MSI ProductCode 提取、注册表路径与 64/32 视图规则；Windows 路径规范化与拒绝边界；受保护路径、重解析点、白名单来源与归属证据的残留分类；快照计划去重、文件与注册表快照差异；残留预览的分组与去重、默认选择（可安全清理默认选中、需确认默认不选、受保护不可选）、选择摘要与嵌套路径空间去重；占用模型与判定（进程按 PID 与启动时间去重排序、未检查/截断/失败保持未知、目录占用、重复观察合并、注册表项不适用）。
+- 覆盖 `UninstallString` / `QuietUninstallString` 解析、MSI ProductCode 提取、注册表路径与 64/32 视图规则；Windows 路径规范化与拒绝边界；受保护路径、重解析点、白名单来源与归属证据的残留分类；快照计划去重、文件与注册表快照差异；残留预览的分组与去重、默认选择（可安全清理默认选中、需确认默认不选、受保护不可选）、选择摘要与嵌套路径空间去重；占用模型与判定（进程按 PID 与启动时间去重排序、未检查/截断/失败保持未知、目录占用、重复观察合并、注册表项不适用）；备份清单序列化、路径与去重校验、注册表导出文本与 SHA-256。
 - 夹具放在 `fixtures/`，使用虚构名称（Contoso）与合成数据，不含真实机器信息。
 
 ### 平台层测试（`unis-platform`）
@@ -63,6 +63,7 @@ typos
 - 通过 trait 注入内存注册表、临时目录与假进程；不在单元测试里写真实注册表或删真实文件。
 - 文件快照在临时目录中验证嵌套文件、缺失根、条目/深度上限，以及目录 junction 不被跟随；注册表快照的真实读取只放在下方实机测试清单中。
 - 占用检测在临时目录中验证嵌套文件收集、重解析点不跟随、条目/深度/时间上限、目录句柄探测与 Restart Manager 失败二分拆分；真实 Restart Manager 查询只放在下方实机测试清单中。
+- 备份与还原在临时目录与内存假实现中验证文件/目录往返（含空目录与只读文件）、覆盖与冲突、强制复制回退、锁定源项回滚、受保护路径与 junction 拒绝、篡改清单/payload 拒绝、数量上限，以及应用层的占用阻止与冲突确认。
 - 需要真实系统调用的测试标 `#[ignore]`，登记到下方"实机测试清单"。
 - 沙箱约定：测试通过 `UNIS_SANDBOX_ROOT` 把设置、日志、备份与 IPC 目录重定向到临时目录；`UNIS_DISPOSABLE_MACHINE=1` 是运行真实安装/卸载/删除测试的开关。
 
@@ -75,6 +76,7 @@ typos
 - 真实 EXE 卸载器的交互/静默路径与 UAC 取消
 - 真实注册表 64/32 视图枚举与 HKLM/HKCU 卸载项读取
 - 真实注册表只读快照读取（`unis_platform::snapshot::tests::captures_real_registry_key`）
+- 真实注册表备份与还原（`unis_platform::backup::tests::windows_tests::backs_up_and_restores_a_real_registry_key`）
 - 真实文件删除（长路径、只读、junction/symlink 拒绝）与还原
 - Restart Manager 占用检测（`unis_platform::occupancy::system::tests::queries_real_restart_manager_for_idle_temp_file`）
 - 提权助手白名单与拒绝路径

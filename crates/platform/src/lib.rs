@@ -3,6 +3,7 @@
 //! Every Win32/WinRT call lives here. On non-Windows targets the crate exposes
 //! only `PlatformError::Unsupported` so shared crates can still be checked.
 
+pub mod backup;
 pub mod elevation;
 pub mod icons;
 pub mod locations;
@@ -12,6 +13,10 @@ pub mod process;
 pub mod registry;
 pub mod snapshot;
 
+pub use backup::{
+    BackupLimits, BackupRequest, BackupStore, RestorePlan, RestorePlanItem, RestoreReport,
+    WindowsBackupStore, backup_root_with, default_backup_root,
+};
 pub use elevation::{
     ElevatedRunOutcome, ElevationBroker, PendingElevationFiles, WindowsElevationBroker,
     create_elevation_request, create_elevation_request_in, ipc_directory, read_elevation_request,
@@ -82,6 +87,28 @@ pub enum PlatformError {
     SnapshotInvalidRoot,
     #[error("the snapshot contained data that could not be decoded safely")]
     SnapshotInvalidData,
+    #[error("the backup root is unavailable or invalid")]
+    BackupRootUnavailable,
+    #[error("the backup request is invalid")]
+    BackupInvalidRequest,
+    #[error("the backup target is missing")]
+    BackupTargetMissing,
+    #[error("the backup target is invalid, protected, or contains a reparse point")]
+    BackupUnsafeTarget,
+    #[error("the requested backup was not found")]
+    BackupNotFound,
+    #[error("the backup manifest is invalid")]
+    BackupInvalidManifest,
+    #[error("the backup payload is missing or corrupt")]
+    BackupCorrupt,
+    #[error("restoring would overwrite an existing target")]
+    BackupTargetExists,
+    #[error("the backup exceeded its safety limit")]
+    BackupTooLarge,
+    #[error("reading or writing a backup failed")]
+    BackupIo,
+    #[error("registry backup or restore failed (Windows error {code})")]
+    BackupRegistry { code: u32 },
 }
 
 #[cfg(windows)]

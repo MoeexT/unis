@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::model::{AppSource, InstallScope, InstalledApp, RegistryHive, RegistryView};
 use crate::snapshot::{
@@ -117,12 +117,62 @@ pub enum LeftoverReason {
 }
 
 /// A filesystem or registry object a cleanup could target.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum LeftoverTarget {
     FileSystem(PathBuf),
     RegistryKey(RegistryKeyRef),
     RegistryValue { key: RegistryKeyRef, name: String },
+}
+
+impl Serialize for LeftoverTarget {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        #[derive(Serialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum Repr<'a> {
+            FileSystem {
+                path: &'a PathBuf,
+            },
+            RegistryKey {
+                key: &'a RegistryKeyRef,
+            },
+            RegistryValue {
+                key: &'a RegistryKeyRef,
+                name: &'a str,
+            },
+        }
+
+        match self {
+            Self::FileSystem(path) => Repr::FileSystem { path }.serialize(serializer),
+            Self::RegistryKey(key) => Repr::RegistryKey { key }.serialize(serializer),
+            Self::RegistryValue { key, name } => {
+                Repr::RegistryValue { key, name }.serialize(serializer)
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for LeftoverTarget {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum Repr {
+            FileSystem { path: PathBuf },
+            RegistryKey { key: RegistryKeyRef },
+            RegistryValue { key: RegistryKeyRef, name: String },
+        }
+
+        Ok(match Repr::deserialize(deserializer)? {
+            Repr::FileSystem { path } => Self::FileSystem(path),
+            Repr::RegistryKey { key } => Self::RegistryKey(key),
+            Repr::RegistryValue { key, name } => Self::RegistryValue { key, name },
+        })
+    }
 }
 
 impl LeftoverTarget {
@@ -744,6 +794,32 @@ fn protected_filesystem_reason(
     }
 
     None
+}
+
+pub(crate) fn backup_target_protection_reason(
+    target: &LeftoverTarget,
+    locations: &SystemLocations,
+) -> Option<LeftoverReason> {
+    match target {
+        LeftoverTarget::FileSystem(path) => {
+            let normalized = NormalizedPath::parse(path).ok()?;
+            protected_filesystem_reason(&normalized, LeftoverSource::InstallLocation, locations)
+        }
+        LeftoverTarget::RegistryKey(key) => {
+            let normalized = key.normalized_path()?;
+            (normalized.split('\\').count() < 2 || is_protected_registry_path(&normalized))
+                .then_some(LeftoverReason::ProtectedRegistryRoot)
+        }
+        LeftoverTarget::RegistryValue { key, name } => {
+            let normalized = key.normalized_path()?;
+            if normalized.split('\\').count() < 2 {
+                return Some(LeftoverReason::ProtectedRegistryRoot);
+            }
+            let allowed_startup_value = !name.trim().is_empty() && is_startup_run_key(&normalized);
+            (is_protected_registry_path(&normalized) && !allowed_startup_value)
+                .then_some(LeftoverReason::ProtectedRegistryRoot)
+        }
+    }
 }
 
 fn is_application_root(path: &NormalizedPath, locations: &SystemLocations) -> bool {
