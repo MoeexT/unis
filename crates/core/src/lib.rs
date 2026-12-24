@@ -25,13 +25,15 @@ pub use backup::{
 pub use hash::{Sha256, hex_encode, sha256, sha256_hex};
 pub use icon::{IconLocation, expand_environment_variables, parse_icon_location};
 pub use inventory::{
-    AppFilter, compare_apps, parse_install_date, query_app_indices, sort_app_indices,
+    AppFilter, compare_apps, parse_install_date, parse_registry_app_id, query_app_indices,
+    sort_app_indices,
 };
 pub use leftover::{
     ClassifiedLeftover, LeftoverCandidate, LeftoverClass, LeftoverReason, LeftoverReport,
     LeftoverSource, LeftoverTarget, OwnershipEvidence, PathFacts, PathSnapshotRoot,
     RegistrySnapshotRoot, SnapshotPlan, SystemLocations, UNINSTALL_REGISTRY_PATH,
-    build_snapshot_plan, classify_leftover, evaluate_leftover_snapshots,
+    build_name_scan_plan, build_registry_scan_plan, build_snapshot_plan, classify_leftover,
+    evaluate_leftover_plan, evaluate_leftover_snapshots,
 };
 pub use leftover_preview::{
     LeftoverCounts, LeftoverPreview, LeftoverPreviewItem, LeftoverSelection,

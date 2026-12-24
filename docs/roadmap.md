@@ -27,7 +27,7 @@
 - [x] 残留预览与分类
 - [x] 占用检测（Restart Manager）
 - [x] 隔离区备份、清单与还原
-- [ ] CLI：`scan`、`restore`
+- [x] CLI：`scan`、`restore`
 
 ## M3 交付
 

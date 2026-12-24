@@ -3,7 +3,9 @@
 use unis_core::{
     InstalledApp, LeftoverCandidate, LeftoverPreview, LeftoverReport, LeftoverSelection,
     LeftoverSelectionError, LeftoverSelectionSummary, LeftoverTarget, SnapshotPlan,
-    SystemLocations, UninstallSnapshot, build_snapshot_plan, evaluate_leftover_snapshots,
+    SystemLocations, UninstallSnapshot, build_name_scan_plan, build_registry_scan_plan,
+    build_snapshot_plan, evaluate_leftover_plan, evaluate_leftover_snapshots,
+    parse_registry_app_id,
 };
 use unis_platform::{SnapshotSource, WindowsSnapshotSource, current_system_locations};
 
@@ -149,6 +151,60 @@ pub fn evaluate_captured_leftovers(
         &session.snapshot,
         extra_candidates,
     )
+}
+
+/// Scan the current leftover state of an installed application.
+pub fn scan_leftovers(app: &InstalledApp) -> Result<LeftoverPreviewSession, AppError> {
+    let locations = current_system_locations();
+    scan_leftovers_with(app, &locations, &WindowsSnapshotSource::new())
+}
+
+/// Scan an installed application using injected locations and snapshotter.
+pub fn scan_leftovers_with(
+    app: &InstalledApp,
+    locations: &SystemLocations,
+    snapshotter: &(impl SnapshotSource + ?Sized),
+) -> Result<LeftoverPreviewSession, AppError> {
+    let plan = build_snapshot_plan(app, locations);
+    let snapshot = snapshotter.capture(&plan)?;
+    let report = evaluate_leftover_plan(&app.id, &app.name, &plan, locations, None, &snapshot, &[]);
+    Ok(LeftoverPreviewSession::from_report(&report))
+}
+
+/// Scan leftovers for an application that is no longer listed as installed.
+///
+/// A registry application id restores the uninstall key candidate; any other
+/// target is treated as a folder name, so every result needs explicit review.
+pub fn scan_leftovers_by_target(target: &str) -> Result<LeftoverPreviewSession, AppError> {
+    let locations = current_system_locations();
+    scan_leftovers_by_target_with(target, &locations, &WindowsSnapshotSource::new())
+}
+
+/// Scan a former application target using injected locations and snapshotter.
+pub fn scan_leftovers_by_target_with(
+    target: &str,
+    locations: &SystemLocations,
+    snapshotter: &(impl SnapshotSource + ?Sized),
+) -> Result<LeftoverPreviewSession, AppError> {
+    let trimmed = target.trim();
+    let (app_id, app_name, plan) = if let Some((hive, view, key)) = parse_registry_app_id(trimmed) {
+        let plan = build_registry_scan_plan(hive, view, &key, locations);
+        (trimmed.to_string(), key, plan)
+    } else {
+        let plan = build_name_scan_plan(trimmed, locations);
+        (
+            format!("scan:{}", trimmed.to_lowercase()),
+            trimmed.to_string(),
+            plan,
+        )
+    };
+    let snapshot = if plan.is_empty() {
+        UninstallSnapshot::default()
+    } else {
+        snapshotter.capture(&plan)?
+    };
+    let report = evaluate_leftover_plan(&app_id, &app_name, &plan, locations, None, &snapshot, &[]);
+    Ok(LeftoverPreviewSession::from_report(&report))
 }
 
 #[cfg(test)]
@@ -477,5 +533,102 @@ mod tests {
         assert_eq!(preview.summary().selected_count, 0);
         assert_eq!(preview.summary().selected_bytes, 0);
         assert!(preview.selected_targets().is_empty());
+    }
+
+    #[test]
+    fn scans_installed_app_into_default_selection() {
+        let locations = locations();
+        let app = app();
+        let mut snapshot = UninstallSnapshot::default();
+        for path in [
+            r"C:\Program Files\Contoso",
+            r"C:\Program Files\Contoso\app.exe",
+            r"C:\Users\Contoso\AppData\Local\Contoso",
+        ] {
+            let entry = entry(path, "app.exe", false);
+            snapshot.files.insert(entry.normalized_path.clone(), entry);
+        }
+        let registry_path = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Contoso";
+        let registry_entry = RegistrySnapshotEntry::key(
+            RegistryHive::CurrentUser,
+            RegistryView::Registry64,
+            registry_path,
+        );
+        snapshot
+            .registry
+            .insert(registry_entry.id().expect("id"), registry_entry);
+        let snapshotter = FakeSnapshotter::with_snapshot(snapshot);
+
+        let mut session =
+            scan_leftovers_with(&app, &locations, &snapshotter).expect("scan session");
+
+        assert_eq!(snapshotter.plans.lock().len(), 1);
+        let summary = session.summary();
+        assert_eq!(summary.total_safe, 2);
+        assert_eq!(summary.total_review, 1);
+        assert_eq!(summary.selected_count, 2);
+        assert_eq!(summary.selected_review, 0);
+        let review_key = session
+            .preview()
+            .items_in(LeftoverClass::NeedsReview)
+            .next()
+            .expect("review item")
+            .key();
+        assert_eq!(session.set_selected(&review_key, true), Ok(()));
+        assert_eq!(session.summary().selected_count, 3);
+    }
+
+    #[test]
+    fn scans_uninstalled_name_and_registry_id_as_candidates() {
+        let locations = locations();
+        let mut snapshot = UninstallSnapshot::default();
+        for path in [
+            r"C:\Program Files\Contoso",
+            r"C:\Program Files\Contoso\app.exe",
+            r"C:\Users\Contoso\AppData\Local\Contoso",
+        ] {
+            let entry = entry(path, "app.exe", false);
+            snapshot.files.insert(entry.normalized_path.clone(), entry);
+        }
+        let registry_path = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Contoso";
+        let registry_entry = RegistrySnapshotEntry::key(
+            RegistryHive::CurrentUser,
+            RegistryView::Registry64,
+            registry_path,
+        );
+        snapshot
+            .registry
+            .insert(registry_entry.id().expect("id"), registry_entry);
+        let snapshotter = FakeSnapshotter::with_snapshot(snapshot);
+
+        let name_session =
+            scan_leftovers_by_target_with("Contoso", &locations, &snapshotter).expect("name scan");
+        assert_eq!(name_session.preview().app_id, "scan:contoso");
+        assert_eq!(name_session.preview().items.len(), 2);
+        assert_eq!(name_session.summary().total_safe, 0);
+        assert_eq!(name_session.summary().total_review, 2);
+        assert_eq!(name_session.summary().selected_count, 0);
+
+        let id_session =
+            scan_leftovers_by_target_with("registry:hkcu:64:Contoso", &locations, &snapshotter)
+                .expect("registry scan");
+        assert_eq!(id_session.preview().app_id, "registry:hkcu:64:Contoso");
+        assert_eq!(id_session.preview().items.len(), 2);
+        assert_eq!(id_session.summary().total_safe, 1);
+        assert_eq!(id_session.summary().total_review, 1);
+        assert_eq!(id_session.summary().selected_count, 1);
+    }
+
+    #[test]
+    fn rejects_non_folder_name_targets_without_snapshotting() {
+        let locations = locations();
+        let snapshotter = FakeSnapshotter::with_snapshot(UninstallSnapshot::default());
+
+        for target in ["..", "Contoso/Sub", "   ", "Windows"] {
+            let session = scan_leftovers_by_target_with(target, &locations, &snapshotter)
+                .expect("empty scan");
+            assert!(session.preview().is_empty());
+        }
+        assert!(snapshotter.plans.lock().is_empty());
     }
 }

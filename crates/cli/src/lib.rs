@@ -6,16 +6,25 @@ use std::time::Duration;
 use anyhow::bail;
 use clap::{Parser, Subcommand};
 use serde::Serialize;
-use unis_app::{AppError, execute_uninstall, plan_uninstall, resolve_target};
+use unis_app::{
+    AppError, LeftoverPreviewSession, backup_selected_leftovers, execute_uninstall, plan_uninstall,
+    prepare_restore, resolve_target, restore_backup, scan_leftovers, scan_leftovers_by_target,
+};
 use unis_core::{
-    ExitOutcome, InstalledApp, JobState, PlannedUninstallCommand, UninstallMode, UninstallPlan,
-    UninstallResult,
+    BackupManifest, ExitOutcome, InstalledApp, JobState, LeftoverClass, LeftoverPreview,
+    LeftoverSelectionSummary, LeftoverTarget, PlannedUninstallCommand, RegistryHive,
+    RegistryKeyRef, RegistryView, UninstallMode, UninstallPlan, UninstallResult,
 };
 use unis_platform::{
-    ElevationBroker, ProcessRunner, TimeoutDecision, WindowsElevationBroker, WindowsProcessRunner,
+    ElevationBroker, ProcessRunner, RestorePlan, RestoreReport, TimeoutDecision,
+    WindowsElevationBroker, WindowsProcessRunner,
 };
 
 const DEFAULT_TIMEOUT_SECONDS: u64 = 30 * 60;
+/// Exit code used when the user declines a destructive prompt.
+pub const EXIT_USER_CANCELLED: u32 = 1602;
+/// Exit code used when restoring would overwrite existing targets.
+pub const EXIT_RESTORE_CONFLICT: u32 = 183;
 
 #[derive(Debug, Parser)]
 #[command(name = "unis", version, about = "Windows uninstall utility")]
@@ -59,6 +68,15 @@ pub enum Command {
     Scan {
         /// Application id or name.
         target: String,
+        /// Also select leftover items that need review.
+        #[arg(long)]
+        include_review: bool,
+        /// Skip the confirmation prompt.
+        #[arg(long)]
+        yes: bool,
+        /// Show what would be cleaned without changing anything.
+        #[arg(long)]
+        dry_run: bool,
         /// Print machine-readable JSON.
         #[arg(long)]
         json: bool,
@@ -67,6 +85,15 @@ pub enum Command {
     Restore {
         /// Backup identifier shown by `scan`.
         backup_id: String,
+        /// Replace targets that already exist.
+        #[arg(long)]
+        overwrite: bool,
+        /// Show what would be restored without changing anything.
+        #[arg(long)]
+        dry_run: bool,
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -76,6 +103,15 @@ trait CliBackend {
     fn runner(&self) -> &dyn ProcessRunner;
 
     fn elevation(&self) -> &dyn ElevationBroker;
+
+    fn scan(&self, target: &str) -> Result<LeftoverPreviewSession, AppError>;
+
+    fn clean(&self, session: &LeftoverPreviewSession) -> Result<BackupManifest, AppError>;
+
+    fn prepare_restore(&self, backup_id: &str) -> Result<RestorePlan, AppError>;
+
+    fn restore(&self, backup_id: &str, overwrite_existing: bool)
+    -> Result<RestoreReport, AppError>;
 }
 
 struct RealBackend {
@@ -103,6 +139,31 @@ impl CliBackend for RealBackend {
 
     fn elevation(&self) -> &dyn ElevationBroker {
         &self.elevation
+    }
+
+    fn scan(&self, target: &str) -> Result<LeftoverPreviewSession, AppError> {
+        let apps = unis_app::list_installed()?;
+        match resolve_target(&apps, target) {
+            Ok(app) => scan_leftovers(app),
+            Err(AppError::TargetNotFound(_)) => scan_leftovers_by_target(target),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn clean(&self, session: &LeftoverPreviewSession) -> Result<BackupManifest, AppError> {
+        backup_selected_leftovers(session)
+    }
+
+    fn prepare_restore(&self, backup_id: &str) -> Result<RestorePlan, AppError> {
+        prepare_restore(backup_id)
+    }
+
+    fn restore(
+        &self,
+        backup_id: &str,
+        overwrite_existing: bool,
+    ) -> Result<RestoreReport, AppError> {
+        restore_backup(backup_id, overwrite_existing)
     }
 }
 
@@ -185,7 +246,7 @@ fn run_cli(cli: Cli, backend: &dyn CliBackend, io: &mut CliIo<'_>) -> anyhow::Re
             if !json {
                 write_plan(io.error, &plan)?;
             }
-            if !yes && !confirm(io)? {
+            if !yes && !confirm(io, "Proceed with uninstall? [y/N] ")? {
                 let result = UninstallResult::cancelled_before_start(&plan);
                 write_result(io, json, &plan, &result)?;
                 return Ok(exit_code_for_result(&result));
@@ -205,17 +266,131 @@ fn run_cli(cli: Cli, backend: &dyn CliBackend, io: &mut CliIo<'_>) -> anyhow::Re
             write_result(io, json, &plan, &result)?;
             Ok(exit_code_for_result(&result))
         }
-        Command::Scan { .. } | Command::Restore { .. } => {
-            bail!("not implemented yet")
+        Command::Scan {
+            target,
+            include_review,
+            yes,
+            dry_run,
+            json,
+        } => {
+            let mut session = backend.scan(&target)?;
+            if include_review {
+                let review_keys: Vec<String> = session
+                    .preview()
+                    .items_in(LeftoverClass::NeedsReview)
+                    .map(|item| item.key())
+                    .collect();
+                for key in review_keys {
+                    session.set_selected(&key, true)?;
+                }
+            }
+            let summary = session.summary();
+            if !json {
+                let output = if dry_run {
+                    &mut io.output
+                } else {
+                    &mut io.error
+                };
+                write_preview(output, &session)?;
+            }
+
+            if summary.selected_count == 0 {
+                if json {
+                    write_scan_output(io.output, dry_run, false, &session, None)?;
+                } else if dry_run {
+                    writeln!(io.output, "Dry run: nothing would be cleaned.")?;
+                } else if session.preview().is_empty() {
+                    writeln!(io.output, "No leftovers found for {target}.")?;
+                } else {
+                    writeln!(
+                        io.output,
+                        "No leftover items selected; pass --include-review to select items that need review."
+                    )?;
+                }
+                return Ok(0);
+            }
+
+            if dry_run {
+                if json {
+                    write_scan_output(io.output, true, false, &session, None)?;
+                } else {
+                    writeln!(io.output, "Dry run: nothing was changed.")?;
+                }
+                return Ok(0);
+            }
+
+            if !yes && !confirm(io, "Clean the selected leftovers? [y/N] ")? {
+                if json {
+                    write_scan_output(io.output, false, true, &session, None)?;
+                } else {
+                    writeln!(io.output, "Cleanup cancelled.")?;
+                }
+                return Ok(EXIT_USER_CANCELLED);
+            }
+
+            let manifest = backend.clean(&session)?;
+            if json {
+                write_scan_output(io.output, false, false, &session, Some(&manifest))?;
+            } else {
+                writeln!(
+                    io.output,
+                    "Cleaned {} item(s) into backup {}. Restore with: unis restore {}",
+                    manifest.entries.len(),
+                    manifest.id,
+                    manifest.id
+                )?;
+            }
+            Ok(0)
+        }
+        Command::Restore {
+            backup_id,
+            overwrite,
+            dry_run,
+            json,
+        } => {
+            let plan = backend.prepare_restore(&backup_id)?;
+            let conflicts = plan.conflict_count();
+            if dry_run {
+                if json {
+                    write_restore_output(io.output, true, &plan, None)?;
+                } else {
+                    write_restore_plan(io.output, &plan)?;
+                    writeln!(io.output, "Dry run: nothing was changed.")?;
+                }
+                return Ok(0);
+            }
+            if conflicts > 0 && !overwrite {
+                if json {
+                    write_restore_output(io.output, false, &plan, None)?;
+                } else {
+                    write_restore_plan(io.output, &plan)?;
+                    writeln!(
+                        io.error,
+                        "Restoring would overwrite {conflicts} existing target(s); pass --overwrite to replace them."
+                    )?;
+                }
+                return Ok(EXIT_RESTORE_CONFLICT);
+            }
+            let report = backend.restore(&backup_id, overwrite)?;
+            if json {
+                write_restore_output(io.output, false, &plan, Some(&report))?;
+            } else {
+                writeln!(
+                    io.output,
+                    "Restored {} item(s) from backup {} ({} overwritten).",
+                    report.restored_count, report.backup_id, report.overwritten_count
+                )?;
+            }
+            Ok(0)
         }
     }
 }
 
-fn confirm(io: &mut CliIo<'_>) -> anyhow::Result<bool> {
+fn confirm(io: &mut CliIo<'_>, prompt: &str) -> anyhow::Result<bool> {
     if !io.terminal_input {
         bail!("confirmation required; pass --yes to skip it");
     }
-    write!(io.error, "Proceed with uninstall? [y/N] ")?;
+    write!(io.error, "{prompt}")?;
     io.error.flush()?;
     let mut line = String::new();
     io.input.read_line(&mut line)?;
@@ -375,6 +550,202 @@ fn write_plan(output: &mut dyn Write, plan: &UninstallPlan) -> anyhow::Result<()
     Ok(())
 }
 
+#[derive(Serialize)]
+struct ScanOutput<'a> {
+    dry_run: bool,
+    cancelled: bool,
+    preview: &'a LeftoverPreview,
+    selection: LeftoverSelectionSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    backup: Option<&'a BackupManifest>,
+}
+
+fn write_scan_output(
+    output: &mut dyn Write,
+    dry_run: bool,
+    cancelled: bool,
+    session: &LeftoverPreviewSession,
+    backup: Option<&BackupManifest>,
+) -> anyhow::Result<()> {
+    let value = ScanOutput {
+        dry_run,
+        cancelled,
+        preview: session.preview(),
+        selection: session.summary(),
+        backup,
+    };
+    serde_json::to_writer_pretty(&mut *output, &value)?;
+    writeln!(output)?;
+    Ok(())
+}
+
+fn write_preview(output: &mut dyn Write, session: &LeftoverPreviewSession) -> anyhow::Result<()> {
+    let preview = session.preview();
+    writeln!(output, "Application: {}", preview.app_name)?;
+    if preview.is_empty() {
+        writeln!(output, "No leftovers found.")?;
+        return Ok(());
+    }
+    for class in LeftoverClass::ALL {
+        let items: Vec<_> = preview.items_in(class).collect();
+        if items.is_empty() {
+            continue;
+        }
+        let heading = match class {
+            LeftoverClass::SafeToClean => "Safe to clean",
+            LeftoverClass::NeedsReview => "Needs review",
+            LeftoverClass::Protected => "Protected",
+        };
+        writeln!(output, "{heading} ({}):", items.len())?;
+        for item in items {
+            let marker = if class == LeftoverClass::Protected {
+                "[-]"
+            } else if session.selection().is_selected(&item.key()) {
+                "[x]"
+            } else {
+                "[ ]"
+            };
+            let mut line = format!("  {marker} {}", display_target(&item.target));
+            if let Some(size) = item.size_bytes {
+                line.push_str(&format!(" ({})", format_bytes(size)));
+            }
+            line.push_str(&format!(
+                " - {} / {}",
+                snake_label(&item.source),
+                snake_label(&item.reason)
+            ));
+            writeln!(output, "{line}")?;
+        }
+    }
+    let summary = session.summary();
+    writeln!(
+        output,
+        "Selected: {} of {} item(s), {}",
+        summary.selected_count,
+        preview.items.len(),
+        format_bytes(summary.selected_bytes)
+    )?;
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct RestoreItemOutput<'a> {
+    target: &'a LeftoverTarget,
+    exists: bool,
+}
+
+#[derive(Serialize)]
+struct RestorePlanOutput<'a> {
+    manifest: &'a BackupManifest,
+    items: Vec<RestoreItemOutput<'a>>,
+}
+
+#[derive(Serialize)]
+struct RestoreResultOutput<'a> {
+    backup_id: &'a str,
+    restored_count: usize,
+    overwritten_count: usize,
+}
+
+#[derive(Serialize)]
+struct RestoreOutput<'a> {
+    dry_run: bool,
+    plan: RestorePlanOutput<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<RestoreResultOutput<'a>>,
+}
+
+fn write_restore_output(
+    output: &mut dyn Write,
+    dry_run: bool,
+    plan: &RestorePlan,
+    result: Option<&RestoreReport>,
+) -> anyhow::Result<()> {
+    let value = RestoreOutput {
+        dry_run,
+        plan: RestorePlanOutput {
+            manifest: &plan.manifest,
+            items: plan
+                .items
+                .iter()
+                .map(|item| RestoreItemOutput {
+                    target: &item.target,
+                    exists: item.exists,
+                })
+                .collect(),
+        },
+        result: result.map(|report| RestoreResultOutput {
+            backup_id: &report.backup_id,
+            restored_count: report.restored_count,
+            overwritten_count: report.overwritten_count,
+        }),
+    };
+    serde_json::to_writer_pretty(&mut *output, &value)?;
+    writeln!(output)?;
+    Ok(())
+}
+
+fn write_restore_plan(output: &mut dyn Write, plan: &RestorePlan) -> anyhow::Result<()> {
+    writeln!(output, "Backup: {}", plan.manifest.id)?;
+    if let Some(name) = &plan.manifest.app_name {
+        writeln!(output, "Application: {name}")?;
+    }
+    writeln!(output, "Targets ({}):", plan.items.len())?;
+    for item in &plan.items {
+        let status = if item.exists { "exists" } else { "new" };
+        writeln!(output, "  [{status}] {}", display_target(&item.target))?;
+    }
+    Ok(())
+}
+
+fn display_target(target: &LeftoverTarget) -> String {
+    match target {
+        LeftoverTarget::FileSystem(path) => path.display().to_string(),
+        LeftoverTarget::RegistryKey(key) => format!(
+            "{}\\{}",
+            registry_root_label(key),
+            key.path.trim_matches('\\')
+        ),
+        LeftoverTarget::RegistryValue { key, name } => format!(
+            "{}\\{} :: {}",
+            registry_root_label(key),
+            key.path.trim_matches('\\'),
+            name
+        ),
+    }
+}
+
+fn registry_root_label(key: &RegistryKeyRef) -> &'static str {
+    match (key.hive, key.view) {
+        (RegistryHive::CurrentUser, _) => "HKCU",
+        (RegistryHive::LocalMachine, RegistryView::Registry64) => "HKLM",
+        (RegistryHive::LocalMachine, RegistryView::Registry32) => "HKLM(32)",
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let value = bytes as f64;
+    if value >= GB {
+        format!("{:.1} GB", value / GB)
+    } else if value >= MB {
+        format!("{:.1} MB", value / MB)
+    } else if value >= KB {
+        format!("{:.1} KB", value / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn snake_label<T: Serialize>(value: &T) -> String {
+    match serde_json::to_value(value) {
+        Ok(serde_json::Value::String(label)) => label,
+        _ => "unknown".to_string(),
+    }
+}
+
 fn format_command(plan: &UninstallPlan) -> String {
     match &plan.command {
         PlannedUninstallCommand::Msi { product_code } => {
@@ -413,7 +784,7 @@ pub fn exit_code_for_result(result: &UninstallResult) -> u32 {
     match result.outcome {
         ExitOutcome::Success => 0,
         ExitOutcome::SuccessRebootRequired => result.exit_code.unwrap_or(3010),
-        ExitOutcome::UserCancelled => 1602,
+        ExitOutcome::UserCancelled => EXIT_USER_CANCELLED,
         ExitOutcome::Failed | ExitOutcome::TimedOut => 1603,
     }
 }
@@ -425,10 +796,13 @@ mod tests {
 
     use clap::Parser;
     use unis_core::{
-        AppSource, ElevationRequest, ExitOutcome, InstallScope, RegistryHive, RegistryView,
+        AppSource, BackupEntry, BackupPayload, ClassifiedLeftover, ElevationRequest, ExitOutcome,
+        InstallScope, LeftoverCandidate, LeftoverClass, LeftoverReason, LeftoverReport,
+        LeftoverSource, OwnershipEvidence, PathFacts, RegistryHive, RegistryView, sha256_hex,
     };
     use unis_platform::{
         ElevatedRunOutcome, PlatformError, ProcessObserver, ProcessRunOutcome, ProcessSpec,
+        RestorePlanItem,
     };
 
     use super::*;
@@ -548,6 +922,26 @@ mod tests {
 
         fn elevation(&self) -> &dyn ElevationBroker {
             self.elevation
+        }
+
+        fn scan(&self, _target: &str) -> Result<LeftoverPreviewSession, AppError> {
+            Err(AppError::Platform(PlatformError::Unsupported))
+        }
+
+        fn clean(&self, _session: &LeftoverPreviewSession) -> Result<BackupManifest, AppError> {
+            Err(AppError::Platform(PlatformError::Unsupported))
+        }
+
+        fn prepare_restore(&self, _backup_id: &str) -> Result<RestorePlan, AppError> {
+            Err(AppError::Platform(PlatformError::Unsupported))
+        }
+
+        fn restore(
+            &self,
+            _backup_id: &str,
+            _overwrite_existing: bool,
+        ) -> Result<RestoreReport, AppError> {
+            Err(AppError::Platform(PlatformError::Unsupported))
         }
     }
 
@@ -862,5 +1256,469 @@ mod tests {
             }),
             1603
         );
+    }
+
+    fn classified(
+        target: LeftoverTarget,
+        classification: LeftoverClass,
+        source: LeftoverSource,
+        ownership: OwnershipEvidence,
+        reason: LeftoverReason,
+        size_bytes: Option<u64>,
+    ) -> ClassifiedLeftover {
+        ClassifiedLeftover {
+            candidate: LeftoverCandidate {
+                target,
+                source,
+                ownership,
+                path_facts: Some(PathFacts::default()),
+            },
+            classification,
+            reason,
+            observed_size_bytes: size_bytes,
+        }
+    }
+
+    fn fs(path: &str) -> LeftoverTarget {
+        LeftoverTarget::FileSystem(path.into())
+    }
+
+    fn registry_key() -> LeftoverTarget {
+        LeftoverTarget::RegistryKey(RegistryKeyRef::new(
+            RegistryHive::CurrentUser,
+            RegistryView::Registry64,
+            r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Contoso",
+        ))
+    }
+
+    fn preview_session() -> LeftoverPreviewSession {
+        let report = LeftoverReport {
+            app_id: "registry:hkcu:64:Contoso".to_string(),
+            app_name: "Contoso Editor".to_string(),
+            items: vec![
+                classified(
+                    fs(r"C:\Program Files\Contoso"),
+                    LeftoverClass::SafeToClean,
+                    LeftoverSource::InstallLocation,
+                    OwnershipEvidence::RegisteredInstallLocation,
+                    LeftoverReason::RegisteredInstallLocation,
+                    Some(1536),
+                ),
+                classified(
+                    registry_key(),
+                    LeftoverClass::SafeToClean,
+                    LeftoverSource::UninstallRegistryKey,
+                    OwnershipEvidence::RegisteredUninstallEntry,
+                    LeftoverReason::RegisteredUninstallKey,
+                    None,
+                ),
+                classified(
+                    fs(r"C:\Users\Contoso\AppData\Local\Contoso"),
+                    LeftoverClass::NeedsReview,
+                    LeftoverSource::ApplicationData,
+                    OwnershipEvidence::NameMatch,
+                    LeftoverReason::NameMatchRequiresReview,
+                    Some(256),
+                ),
+                classified(
+                    fs(r"C:\Windows\System32\Contoso"),
+                    LeftoverClass::Protected,
+                    LeftoverSource::InstallLocation,
+                    OwnershipEvidence::VerifiedAssociation,
+                    LeftoverReason::ProtectedSystemDirectory,
+                    Some(64),
+                ),
+            ],
+            diff: None,
+        };
+        LeftoverPreviewSession::from_report(&report)
+    }
+
+    fn backup_manifest() -> BackupManifest {
+        let mut manifest = BackupManifest::new("1700000000-contoso", 1_700_000_000);
+        manifest.app_id = Some("registry:hkcu:64:Contoso".to_string());
+        manifest.app_name = Some("Contoso Editor".to_string());
+        manifest.entries.push(BackupEntry {
+            target: fs(r"C:\Program Files\Contoso"),
+            captured_at: 1_700_000_000,
+            payload: BackupPayload::File {
+                stored_path: "files/0001".to_string(),
+                size_bytes: 3,
+                sha256: sha256_hex(b"abc"),
+                modified_unix: None,
+            },
+        });
+        manifest
+    }
+
+    struct FakeServiceBackend {
+        session: LeftoverPreviewSession,
+        manifest: BackupManifest,
+        plan: RestorePlan,
+        report: RestoreReport,
+        cleaned: RefCell<Vec<LeftoverPreviewSession>>,
+        restored: RefCell<Vec<(String, bool)>>,
+        runner: FakeRunner,
+        elevation: FakeElevation,
+    }
+
+    impl FakeServiceBackend {
+        fn new() -> Self {
+            let manifest = backup_manifest();
+            let plan = RestorePlan {
+                manifest: manifest.clone(),
+                items: vec![
+                    RestorePlanItem {
+                        target: fs(r"C:\Program Files\Contoso"),
+                        exists: true,
+                    },
+                    RestorePlanItem {
+                        target: registry_key(),
+                        exists: false,
+                    },
+                ],
+            };
+            Self {
+                session: preview_session(),
+                manifest: manifest.clone(),
+                plan,
+                report: RestoreReport {
+                    backup_id: manifest.id.clone(),
+                    restored_count: 2,
+                    overwritten_count: 1,
+                },
+                cleaned: RefCell::new(Vec::new()),
+                restored: RefCell::new(Vec::new()),
+                runner: FakeRunner::exited(0),
+                elevation: FakeElevation {
+                    result: Ok(ElevatedRunOutcome::Exited { exit_code: 0 }),
+                    calls: RefCell::new(Vec::new()),
+                },
+            }
+        }
+    }
+
+    impl CliBackend for FakeServiceBackend {
+        fn list_installed(&self) -> Result<Vec<InstalledApp>, AppError> {
+            Ok(Vec::new())
+        }
+
+        fn runner(&self) -> &dyn ProcessRunner {
+            &self.runner
+        }
+
+        fn elevation(&self) -> &dyn ElevationBroker {
+            &self.elevation
+        }
+
+        fn scan(&self, _target: &str) -> Result<LeftoverPreviewSession, AppError> {
+            Ok(self.session.clone())
+        }
+
+        fn clean(&self, session: &LeftoverPreviewSession) -> Result<BackupManifest, AppError> {
+            self.cleaned.borrow_mut().push(session.clone());
+            Ok(self.manifest.clone())
+        }
+
+        fn prepare_restore(&self, backup_id: &str) -> Result<RestorePlan, AppError> {
+            if backup_id == self.plan.manifest.id {
+                Ok(self.plan.clone())
+            } else {
+                Err(AppError::Platform(PlatformError::BackupNotFound))
+            }
+        }
+
+        fn restore(
+            &self,
+            backup_id: &str,
+            overwrite_existing: bool,
+        ) -> Result<RestoreReport, AppError> {
+            self.restored
+                .borrow_mut()
+                .push((backup_id.to_string(), overwrite_existing));
+            Ok(self.report.clone())
+        }
+    }
+
+    #[test]
+    fn parses_scan_and_restore_contract_flags() {
+        match parse(&[
+            "scan",
+            "Contoso App",
+            "--include-review",
+            "--yes",
+            "--dry-run",
+            "--json",
+        ])
+        .command
+        {
+            Command::Scan {
+                target,
+                include_review,
+                yes,
+                dry_run,
+                json,
+            } => {
+                assert_eq!(target, "Contoso App");
+                assert!(include_review);
+                assert!(yes);
+                assert!(dry_run);
+                assert!(json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        match parse(&[
+            "restore",
+            "1700000000-contoso",
+            "--overwrite",
+            "--dry-run",
+            "--json",
+        ])
+        .command
+        {
+            Command::Restore {
+                backup_id,
+                overwrite,
+                dry_run,
+                json,
+            } => {
+                assert_eq!(backup_id, "1700000000-contoso");
+                assert!(overwrite);
+                assert!(dry_run);
+                assert!(json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn scan_dry_run_json_is_grouped_and_never_cleans() {
+        let backend = FakeServiceBackend::new();
+        let (result, output, _) = execute(
+            &["scan", "Contoso App", "--dry-run", "--json"],
+            &backend,
+            "",
+            false,
+        );
+
+        assert_eq!(result.expect("exit code"), 0);
+        let value: serde_json::Value = serde_json::from_str(&output).expect("json");
+        assert_eq!(value["dry_run"], true);
+        assert_eq!(value["cancelled"], false);
+        assert!(value.get("backup").is_none());
+        assert_eq!(value["preview"]["app_name"], "Contoso Editor");
+        assert_eq!(
+            value["preview"]["items"].as_array().expect("items").len(),
+            4
+        );
+        assert_eq!(value["selection"]["selected_count"], 2);
+        assert_eq!(value["selection"]["selected_safe"], 2);
+        assert_eq!(value["selection"]["selected_review"], 0);
+        assert_eq!(value["selection"]["total_protected"], 1);
+        assert_eq!(value["selection"]["selected_bytes"], 1536);
+        assert!(backend.cleaned.borrow().is_empty());
+    }
+
+    #[test]
+    fn scan_human_dry_run_groups_items_without_changes() {
+        let backend = FakeServiceBackend::new();
+        let (result, output, error) =
+            execute(&["scan", "Contoso App", "--dry-run"], &backend, "", false);
+
+        assert_eq!(result.expect("exit code"), 0);
+        assert!(error.is_empty());
+        assert!(output.contains("Safe to clean (2):"));
+        assert!(output.contains("Needs review (1):"));
+        assert!(output.contains("Protected (1):"));
+        assert!(output.contains("[x] C:\\Program Files\\Contoso (1.5 KB)"));
+        assert!(output.contains("[ ] C:\\Users\\Contoso\\AppData\\Local\\Contoso (256 B)"));
+        assert!(output.contains("[-] C:\\Windows\\System32\\Contoso (64 B)"));
+        assert!(
+            output
+                .contains("HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Contoso")
+        );
+        assert!(output.contains("Dry run: nothing was changed."));
+        assert!(backend.cleaned.borrow().is_empty());
+    }
+
+    #[test]
+    fn scan_requires_confirmation_and_reports_cancellation() {
+        let backend = FakeServiceBackend::new();
+        let (result, _, _) = execute(&["scan", "Contoso App"], &backend, "", false);
+        assert!(result.is_err());
+        assert!(backend.cleaned.borrow().is_empty());
+
+        let (result, output, _) =
+            execute(&["scan", "Contoso App", "--json"], &backend, "n\n", true);
+        assert_eq!(result.expect("exit code"), EXIT_USER_CANCELLED);
+        let value: serde_json::Value = serde_json::from_str(&output).expect("json");
+        assert_eq!(value["cancelled"], true);
+        assert!(value.get("backup").is_none());
+        assert!(backend.cleaned.borrow().is_empty());
+    }
+
+    #[test]
+    fn scan_cleans_safe_items_and_emits_backup_json() {
+        let backend = FakeServiceBackend::new();
+        let (result, output, _) = execute(
+            &["scan", "Contoso App", "--yes", "--json"],
+            &backend,
+            "",
+            false,
+        );
+
+        assert_eq!(result.expect("exit code"), 0);
+        let cleaned = backend.cleaned.borrow();
+        assert_eq!(cleaned.len(), 1);
+        assert_eq!(
+            cleaned[0].selected_targets(),
+            vec![fs(r"C:\Program Files\Contoso"), registry_key()]
+        );
+        let value: serde_json::Value = serde_json::from_str(&output).expect("json");
+        assert_eq!(value["dry_run"], false);
+        assert_eq!(value["cancelled"], false);
+        assert_eq!(value["selection"]["selected_count"], 2);
+        assert_eq!(value["backup"]["id"], "1700000000-contoso");
+        assert_eq!(
+            value["backup"]["entries"]
+                .as_array()
+                .expect("entries")
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn scan_include_review_selects_review_items_explicitly() {
+        let backend = FakeServiceBackend::new();
+        let (result, output, _) = execute(
+            &["scan", "Contoso App", "--include-review", "--yes", "--json"],
+            &backend,
+            "",
+            false,
+        );
+
+        assert_eq!(result.expect("exit code"), 0);
+        let cleaned = backend.cleaned.borrow();
+        assert_eq!(cleaned[0].selected_targets().len(), 3);
+        let value: serde_json::Value = serde_json::from_str(&output).expect("json");
+        assert_eq!(value["selection"]["selected_review"], 1);
+    }
+
+    #[test]
+    fn scan_with_empty_selection_does_not_prompt_or_clean() {
+        let mut backend = FakeServiceBackend::new();
+        let report = LeftoverReport {
+            app_id: "scan:contoso".to_string(),
+            app_name: "Contoso".to_string(),
+            items: vec![classified(
+                fs(r"C:\ProgramData\Contoso"),
+                LeftoverClass::NeedsReview,
+                LeftoverSource::ApplicationData,
+                OwnershipEvidence::NameMatch,
+                LeftoverReason::NameMatchRequiresReview,
+                Some(10),
+            )],
+            diff: None,
+        };
+        backend.session = LeftoverPreviewSession::from_report(&report);
+
+        let (result, output, _) = execute(&["scan", "Contoso", "--json"], &backend, "", false);
+        assert_eq!(result.expect("exit code"), 0);
+        let value: serde_json::Value = serde_json::from_str(&output).expect("json");
+        assert_eq!(value["selection"]["selected_count"], 0);
+        assert!(value.get("backup").is_none());
+        assert!(backend.cleaned.borrow().is_empty());
+
+        let (result, output, _) = execute(&["scan", "Contoso"], &backend, "", false);
+        assert_eq!(result.expect("exit code"), 0);
+        assert!(output.contains("--include-review"));
+        assert!(backend.cleaned.borrow().is_empty());
+    }
+
+    #[test]
+    fn restore_dry_run_and_conflict_exit_codes() {
+        let backend = FakeServiceBackend::new();
+        let (result, output, _) = execute(
+            &["restore", "1700000000-contoso", "--dry-run", "--json"],
+            &backend,
+            "",
+            false,
+        );
+        assert_eq!(result.expect("exit code"), 0);
+        let value: serde_json::Value = serde_json::from_str(&output).expect("json");
+        assert_eq!(value["dry_run"], true);
+        assert_eq!(value["plan"]["manifest"]["id"], "1700000000-contoso");
+        assert_eq!(value["plan"]["items"][0]["exists"], true);
+        assert_eq!(value["plan"]["items"][1]["exists"], false);
+        assert!(value.get("result").is_none());
+        assert!(backend.restored.borrow().is_empty());
+
+        let (result, output, _) = execute(
+            &["restore", "1700000000-contoso", "--json"],
+            &backend,
+            "",
+            false,
+        );
+        assert_eq!(result.expect("exit code"), EXIT_RESTORE_CONFLICT);
+        let value: serde_json::Value = serde_json::from_str(&output).expect("json");
+        assert_eq!(value["dry_run"], false);
+        assert_eq!(value["plan"]["items"][0]["exists"], true);
+        assert!(value.get("result").is_none());
+        assert!(backend.restored.borrow().is_empty());
+
+        let (result, output, _) = execute(
+            &["restore", "1700000000-contoso", "--overwrite", "--json"],
+            &backend,
+            "",
+            false,
+        );
+        assert_eq!(result.expect("exit code"), 0);
+        assert_eq!(
+            *backend.restored.borrow(),
+            vec![("1700000000-contoso".to_string(), true)]
+        );
+        let value: serde_json::Value = serde_json::from_str(&output).expect("json");
+        assert_eq!(value["dry_run"], false);
+        assert_eq!(value["result"]["restored_count"], 2);
+        assert_eq!(value["result"]["overwritten_count"], 1);
+    }
+
+    #[test]
+    fn restore_conflict_human_output_explains_overwrite_flag() {
+        let backend = FakeServiceBackend::new();
+        let (result, output, error) =
+            execute(&["restore", "1700000000-contoso"], &backend, "", false);
+        assert_eq!(result.expect("exit code"), EXIT_RESTORE_CONFLICT);
+        assert!(output.contains("[exists] C:\\Program Files\\Contoso"));
+        assert!(output.contains(
+            "[new] HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Contoso"
+        ));
+        assert!(error.contains("--overwrite"));
+        assert!(backend.restored.borrow().is_empty());
+    }
+
+    #[test]
+    fn restore_without_conflicts_runs_without_overwrite_flag() {
+        let mut backend = FakeServiceBackend::new();
+        backend
+            .plan
+            .items
+            .iter_mut()
+            .for_each(|item| item.exists = false);
+        backend.report.overwritten_count = 0;
+        let (result, output, _) = execute(
+            &["restore", "1700000000-contoso", "--json"],
+            &backend,
+            "",
+            false,
+        );
+        assert_eq!(result.expect("exit code"), 0);
+        assert_eq!(
+            *backend.restored.borrow(),
+            vec![("1700000000-contoso".to_string(), false)]
+        );
+        let value: serde_json::Value = serde_json::from_str(&output).expect("json");
+        assert_eq!(value["result"]["overwritten_count"], 0);
     }
 }

@@ -398,32 +398,108 @@ pub fn build_snapshot_plan(app: &InstalledApp, locations: &SystemLocations) -> S
         }
     }
 
-    if is_guessable_folder_name(&app.name) {
-        for base in [
-            locations.local_app_data.as_ref(),
-            locations.roaming_app_data.as_ref(),
-            locations.program_data.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            let candidate = base.join(app.name.trim());
-            add_path_root(
-                &mut plan,
-                candidate,
-                LeftoverSource::ApplicationData,
-                OwnershipEvidence::NameMatch,
-                locations,
-            );
-        }
-    }
+    add_name_match_roots(&mut plan, &app.name, locations);
 
     plan
+}
+
+/// Build a best-effort plan for an application that is no longer listed as installed.
+///
+/// Every candidate is a name match and therefore requires explicit review; no
+/// registry keys are guessed from a display name.
+pub fn build_name_scan_plan(name: &str, locations: &SystemLocations) -> SnapshotPlan {
+    let mut plan = SnapshotPlan::default();
+    let name = name.trim();
+    if !is_guessable_folder_name(name) {
+        return plan;
+    }
+    for base in [
+        locations.program_files.as_ref(),
+        locations.program_files_x86.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        add_path_root(
+            &mut plan,
+            base.join(name),
+            LeftoverSource::InstallLocation,
+            OwnershipEvidence::NameMatch,
+            locations,
+        );
+    }
+    add_name_match_roots(&mut plan, name, locations);
+    plan
+}
+
+/// Build a scan plan from a registry application identifier for an app that is
+/// no longer listed as installed.
+pub fn build_registry_scan_plan(
+    hive: RegistryHive,
+    view: RegistryView,
+    key_name: &str,
+    locations: &SystemLocations,
+) -> SnapshotPlan {
+    let mut plan = SnapshotPlan::default();
+    add_uninstall_registry_root(
+        &mut plan,
+        hive,
+        view,
+        key_name,
+        OwnershipEvidence::RegisteredUninstallEntry,
+    );
+    add_name_match_roots(&mut plan, key_name, locations);
+    plan
+}
+
+fn add_name_match_roots(plan: &mut SnapshotPlan, name: &str, locations: &SystemLocations) {
+    if !is_guessable_folder_name(name) {
+        return;
+    }
+    for base in [
+        locations.local_app_data.as_ref(),
+        locations.roaming_app_data.as_ref(),
+        locations.program_data.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let candidate = base.join(name.trim());
+        add_path_root(
+            plan,
+            candidate,
+            LeftoverSource::ApplicationData,
+            OwnershipEvidence::NameMatch,
+            locations,
+        );
+    }
 }
 
 /// Combine snapshot observations and caller-supplied candidates into a report.
 pub fn evaluate_leftover_snapshots(
     app: &InstalledApp,
+    plan: &SnapshotPlan,
+    locations: &SystemLocations,
+    before: Option<&UninstallSnapshot>,
+    after: &UninstallSnapshot,
+    extra_candidates: &[LeftoverCandidate],
+) -> LeftoverReport {
+    evaluate_leftover_plan(
+        &app.id,
+        &app.name,
+        plan,
+        locations,
+        before,
+        after,
+        extra_candidates,
+    )
+}
+
+/// Combine snapshot observations and caller-supplied candidates into a report
+/// for an arbitrary application identity.
+pub fn evaluate_leftover_plan(
+    app_id: &str,
+    app_name: &str,
     plan: &SnapshotPlan,
     locations: &SystemLocations,
     before: Option<&UninstallSnapshot>,
@@ -489,8 +565,8 @@ pub fn evaluate_leftover_snapshots(
     });
 
     LeftoverReport {
-        app_id: app.id.clone(),
-        app_name: app.name.clone(),
+        app_id: app_id.to_string(),
+        app_name: app_name.to_string(),
         items,
         diff: before.map(|before| diff_snapshots(before, after)),
     }
@@ -1756,5 +1832,59 @@ mod tests {
             .find(|item| matches!(item.candidate.target, LeftoverTarget::RegistryKey(_)))
             .expect("registry leftover");
         assert_eq!(registry_item.observed_size_bytes, None);
+    }
+
+    #[test]
+    fn builds_name_and_registry_scan_plans_with_review_only_name_matches() {
+        let locations = locations();
+        let plan = build_name_scan_plan("Contoso", &locations);
+        assert!(plan.registry.is_empty());
+        assert!(
+            plan.paths
+                .iter()
+                .any(|root| root.path.as_path() == Path::new(r"C:\Program Files\Contoso"))
+        );
+        assert!(
+            plan.paths
+                .iter()
+                .all(|root| root.ownership == OwnershipEvidence::NameMatch)
+        );
+        assert!(build_name_scan_plan("..", &locations).is_empty());
+        assert!(build_name_scan_plan("Contoso/Sub", &locations).is_empty());
+        assert!(build_name_scan_plan("Windows", &locations).is_empty());
+
+        let registry_plan = build_registry_scan_plan(
+            RegistryHive::CurrentUser,
+            RegistryView::Registry64,
+            "Contoso",
+            &locations,
+        );
+        assert_eq!(registry_plan.registry.len(), 1);
+        assert_eq!(
+            registry_plan.registry[0].key.path,
+            r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Contoso"
+        );
+
+        let mut after = UninstallSnapshot::default();
+        after.files.insert(
+            NormalizedPath::parse_str(r"C:\Program Files\Contoso").expect("path"),
+            file_entry(r"C:\Program Files\Contoso", false),
+        );
+        let report = evaluate_leftover_plan(
+            "scan:contoso",
+            "Contoso",
+            &plan,
+            &locations,
+            None,
+            &after,
+            &[],
+        );
+        assert_eq!(report.app_id, "scan:contoso");
+        assert_eq!(report.items.len(), 1);
+        assert_eq!(report.items[0].classification, LeftoverClass::NeedsReview);
+        assert_eq!(
+            report.items[0].reason,
+            LeftoverReason::NameMatchRequiresReview
+        );
     }
 }

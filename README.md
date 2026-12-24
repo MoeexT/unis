@@ -2,7 +2,7 @@
 
 面向 Windows 10 / 11 的开源卸载工具，目标是在日常使用中替代 Uninstall Tool。
 
-> 状态：早期开发中。原生 GPUI 窗口已提供可搜索、筛选、排序并查看详情的已安装程序列表；`unis list --json` 已能合并注册表与 MSI 产品列出已安装程序，`unis uninstall` 已支持计划预览与执行。其余功能仍在实现，行为与范围以 `docs/` 为准。
+> 状态：早期开发中。原生 GPUI 窗口已提供可搜索、筛选、排序并查看详情的已安装程序列表；CLI 的 `list`、`uninstall`、`scan`、`restore` 已可用，清理前会备份到隔离区并支持还原。其余功能仍在实现，行为与范围以 `docs/` 为准。
 
 ## 计划中的能力
 
@@ -37,10 +37,19 @@
 unis list --json
 unis uninstall "Contoso App" --dry-run
 unis uninstall "Contoso App" --silent --yes
+unis scan "Contoso App" --dry-run
+unis scan "Contoso App" --yes
+unis scan "Contoso App" --include-review --yes --json
+unis restore 1700000000-1a2b3c4d
+unis restore 1700000000-1a2b3c4d --overwrite
 ```
 
 `--silent` 使用静默卸载命令，`--yes` 只跳过确认；`--dry-run` 只显示计划。交互或静默执行都会区分成功、需重启、用户取消、超时与失败。
 默认等待卸载器 30 分钟，可用 `--timeout <秒>` 调整。
+
+`scan` 按应用 id 或名称扫描残留；应用已不在已安装列表中时，按名称或注册表应用 id 继续扫描候选目录与卸载键（名称匹配项归入“需确认”）。默认只选中“可安全清理”项，`--include-review` 额外选中“需确认”项；`--dry-run` 只打印分组预览，清理前需要确认，非交互调用需 `--yes`。清理会先检测占用，再把选中项移入隔离区并输出备份 id。
+
+`restore <备份 id>` 会先校验备份与全部目标；原路径已存在时必须加 `--overwrite`，否则不修改任何目标并返回退出码 `183`；`--dry-run` 只列出目标与冲突。退出码：`0` 成功，`1602` 用户取消，`183` 还原冲突，其他错误为 `1`；卸载另按 `3010`/`1641`/`1602`/`1603` 区分结果。
 
 ## 开发
 

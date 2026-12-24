@@ -5,7 +5,32 @@
 
 use std::cmp::Ordering;
 
-use crate::{AppSortKey, InstallScope, InstalledApp, SortDirection, SortSpec};
+use crate::{
+    AppSortKey, InstallScope, InstalledApp, RegistryHive, RegistryView, SortDirection, SortSpec,
+};
+
+/// Parse a registry application identifier (`registry:<hive>:<view>:<key>`).
+pub fn parse_registry_app_id(target: &str) -> Option<(RegistryHive, RegistryView, String)> {
+    let mut parts = target.trim().splitn(4, ':');
+    if !parts.next()?.eq_ignore_ascii_case("registry") {
+        return None;
+    }
+    let hive = match parts.next()?.to_ascii_lowercase().as_str() {
+        "hkcu" => RegistryHive::CurrentUser,
+        "hklm" => RegistryHive::LocalMachine,
+        _ => return None,
+    };
+    let view = match parts.next()? {
+        "64" => RegistryView::Registry64,
+        "32" => RegistryView::Registry32,
+        _ => return None,
+    };
+    let key = parts.next()?;
+    if key.is_empty() || matches!(key, "." | "..") || key.contains(['\\', '/', '\0']) {
+        return None;
+    }
+    Some((hive, view, key.to_string()))
+}
 
 /// A search and visibility filter for installed applications.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -501,5 +526,29 @@ mod tests {
         assert_eq!(parse_install_date("20261302"), None);
         assert_eq!(parse_install_date("not-a-date"), None);
         assert_eq!(parse_install_date(""), None);
+    }
+
+    #[test]
+    fn parses_registry_application_ids() {
+        assert_eq!(
+            parse_registry_app_id("REGISTRY:hkcu:32:Contoso App_is1"),
+            Some((
+                RegistryHive::CurrentUser,
+                RegistryView::Registry32,
+                "Contoso App_is1".to_string(),
+            ))
+        );
+        assert_eq!(
+            parse_registry_app_id("registry:hklm:64:Contoso:Variant"),
+            Some((
+                RegistryHive::LocalMachine,
+                RegistryView::Registry64,
+                "Contoso:Variant".to_string(),
+            ))
+        );
+        assert_eq!(parse_registry_app_id("msi:{guid}"), None);
+        assert_eq!(parse_registry_app_id("registry:hkcu:64:"), None);
+        assert_eq!(parse_registry_app_id("registry:hkcu:16:Contoso"), None);
+        assert_eq!(parse_registry_app_id("registry:hkcu:64:a\\b"), None);
     }
 }

@@ -27,7 +27,8 @@ pub use leftover::{
     LeftoverPreviewSession, LeftoverSnapshotSession, capture_after_snapshot,
     capture_after_snapshot_with, capture_leftover_session, capture_leftover_session_with,
     compare_leftover_snapshots, evaluate_captured_leftovers, leftover_snapshot_plan,
-    leftover_snapshot_plan_with,
+    leftover_snapshot_plan_with, scan_leftovers, scan_leftovers_by_target,
+    scan_leftovers_by_target_with, scan_leftovers_with,
 };
 pub use occupancy::{
     check_occupancy, check_occupancy_with, check_selected_occupancy, check_selected_occupancy_with,
