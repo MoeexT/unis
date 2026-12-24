@@ -2,7 +2,7 @@
 
 use unis_core::{
     InstalledApp, LeftoverCandidate, LeftoverPreview, LeftoverReport, LeftoverSelection,
-    LeftoverSelectionError, LeftoverSelectionSummary, LeftoverTarget, SnapshotPlan,
+    LeftoverSelectionError, LeftoverSelectionSummary, LeftoverTarget, SnapshotDiff, SnapshotPlan,
     SystemLocations, UninstallSnapshot, build_name_scan_plan, build_registry_scan_plan,
     build_snapshot_plan, evaluate_leftover_plan, evaluate_leftover_snapshots,
     parse_registry_app_id,
@@ -24,13 +24,18 @@ pub struct LeftoverSnapshotSession {
 pub struct LeftoverPreviewSession {
     preview: LeftoverPreview,
     selection: LeftoverSelection,
+    diff: Option<SnapshotDiff>,
 }
 
 impl LeftoverPreviewSession {
     pub fn from_report(report: &LeftoverReport) -> Self {
         let preview = LeftoverPreview::from_report(report);
         let selection = LeftoverSelection::for_preview(&preview);
-        Self { preview, selection }
+        Self {
+            preview,
+            selection,
+            diff: report.diff.clone(),
+        }
     }
 
     pub fn preview(&self) -> &LeftoverPreview {
@@ -39,6 +44,10 @@ impl LeftoverPreviewSession {
 
     pub fn selection(&self) -> &LeftoverSelection {
         &self.selection
+    }
+
+    pub fn diff(&self) -> Option<&SnapshotDiff> {
+        self.diff.as_ref()
     }
 
     pub fn toggle(&mut self, key: &str) -> Result<bool, LeftoverSelectionError> {
@@ -171,6 +180,51 @@ pub fn scan_leftovers_with(
     Ok(LeftoverPreviewSession::from_report(&report))
 }
 
+/// Capture the pre-uninstall baseline, ignoring read-only capture failures so
+/// an unavailable snapshot never blocks the uninstall itself.
+pub fn try_capture_leftover_session(app: &InstalledApp) -> Option<LeftoverSnapshotSession> {
+    let locations = current_system_locations();
+    try_capture_leftover_session_with(app, &locations, &WindowsSnapshotSource::new())
+}
+
+/// Capture the pre-uninstall baseline with injected collaborators, returning
+/// `None` instead of an error when the snapshot cannot be taken.
+pub fn try_capture_leftover_session_with(
+    app: &InstalledApp,
+    locations: &SystemLocations,
+    snapshotter: &(impl SnapshotSource + ?Sized),
+) -> Option<LeftoverSnapshotSession> {
+    capture_leftover_session_with(app, locations, snapshotter).ok()
+}
+
+/// Scan leftovers after an uninstall, comparing against the pre-uninstall
+/// baseline when one was captured.
+pub fn scan_leftovers_after_uninstall(
+    app: &InstalledApp,
+    before: Option<&LeftoverSnapshotSession>,
+) -> Result<LeftoverPreviewSession, AppError> {
+    let locations = current_system_locations();
+    scan_leftovers_after_uninstall_with(app, before, &locations, &WindowsSnapshotSource::new())
+}
+
+/// Scan leftovers after an uninstall with injected collaborators.
+///
+/// With a baseline the after snapshot uses the same plan and the report keeps
+/// the snapshot diff; without one this falls back to a standalone scan.
+pub fn scan_leftovers_after_uninstall_with(
+    app: &InstalledApp,
+    before: Option<&LeftoverSnapshotSession>,
+    locations: &SystemLocations,
+    snapshotter: &(impl SnapshotSource + ?Sized),
+) -> Result<LeftoverPreviewSession, AppError> {
+    let Some(before) = before else {
+        return scan_leftovers_with(app, locations, snapshotter);
+    };
+    let after = capture_after_snapshot_with(before, snapshotter)?;
+    let report = compare_leftover_snapshots(app, before, &after, &[]);
+    Ok(LeftoverPreviewSession::from_report(&report))
+}
+
 /// Scan leftovers for an application that is no longer listed as installed.
 ///
 /// A registry application id restores the uninstall key candidate; any other
@@ -209,6 +263,7 @@ pub fn scan_leftovers_by_target_with(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
     use std::path::PathBuf;
 
     use parking_lot::Mutex;
@@ -247,6 +302,30 @@ mod tests {
         fn capture(&self, plan: &SnapshotPlan) -> Result<UninstallSnapshot, PlatformError> {
             self.plans.lock().push(plan.clone());
             self.result.clone()
+        }
+    }
+
+    struct SequenceSnapshotter {
+        results: Mutex<VecDeque<Result<UninstallSnapshot, PlatformError>>>,
+        plans: Mutex<Vec<SnapshotPlan>>,
+    }
+
+    impl SequenceSnapshotter {
+        fn new(results: Vec<Result<UninstallSnapshot, PlatformError>>) -> Self {
+            Self {
+                results: Mutex::new(results.into()),
+                plans: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl SnapshotSource for SequenceSnapshotter {
+        fn capture(&self, plan: &SnapshotPlan) -> Result<UninstallSnapshot, PlatformError> {
+            self.plans.lock().push(plan.clone());
+            self.results
+                .lock()
+                .pop_front()
+                .unwrap_or(Err(PlatformError::SnapshotIo))
         }
     }
 
@@ -380,6 +459,80 @@ mod tests {
 
         assert_eq!(*snapshotter.plans.lock(), vec![before.plan]);
         assert_eq!(after, UninstallSnapshot::default());
+    }
+
+    #[test]
+    fn scans_after_uninstall_with_the_same_plan_and_keeps_the_snapshot_diff() {
+        let locations = locations();
+        let app = app();
+        let registry_path = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Contoso";
+        let registry_entry = RegistrySnapshotEntry::key(
+            RegistryHive::CurrentUser,
+            RegistryView::Registry64,
+            registry_path,
+        );
+        let mut before = UninstallSnapshot::default();
+        for item in [
+            entry(r"C:\Program Files\Contoso", "root", false),
+            entry(r"C:\Program Files\Contoso\app.exe", "app.exe", false),
+        ] {
+            before.files.insert(item.normalized_path.clone(), item);
+        }
+        before
+            .registry
+            .insert(registry_entry.id().expect("id"), registry_entry.clone());
+        let mut after = UninstallSnapshot::default();
+        for item in [
+            entry(r"C:\Program Files\Contoso", "root", false),
+            entry(r"C:\Program Files\Contoso\link", "link", true),
+        ] {
+            after.files.insert(item.normalized_path.clone(), item);
+        }
+        after
+            .registry
+            .insert(registry_entry.id().expect("id"), registry_entry);
+
+        let snapshotter = SequenceSnapshotter::new(vec![Ok(before.clone()), Ok(after)]);
+        let baseline =
+            capture_leftover_session_with(&app, &locations, &snapshotter).expect("baseline");
+        let preview =
+            scan_leftovers_after_uninstall_with(&app, Some(&baseline), &locations, &snapshotter)
+                .expect("after scan");
+
+        let plans = snapshotter.plans.lock();
+        assert_eq!(plans.len(), 2);
+        assert_eq!(plans[0], plans[1]);
+        assert_eq!(plans[1], baseline.plan);
+        assert_eq!(preview.preview().items.len(), 2);
+        let diff = preview.diff().expect("snapshot diff");
+        assert_eq!(diff.removed_count(), 1);
+        assert_eq!(diff.added_count(), 1);
+        assert_eq!(diff.changed_count(), 0);
+        assert_eq!(
+            diff.removed_files[0].path,
+            PathBuf::from(r"C:\Program Files\Contoso\app.exe")
+        );
+    }
+
+    #[test]
+    fn scans_after_uninstall_without_baseline_falls_back_to_standalone_scan() {
+        let locations = locations();
+        let snapshotter = FakeSnapshotter::with_snapshot(UninstallSnapshot::default());
+
+        let preview = scan_leftovers_after_uninstall_with(&app(), None, &locations, &snapshotter)
+            .expect("standalone scan");
+
+        assert_eq!(snapshotter.plans.lock().len(), 1);
+        assert!(preview.diff().is_none());
+    }
+
+    #[test]
+    fn baseline_capture_failure_returns_none_without_aborting() {
+        let locations = locations();
+        let snapshotter = FakeSnapshotter::failing(PlatformError::SnapshotIo);
+
+        assert!(try_capture_leftover_session_with(&app(), &locations, &snapshotter).is_none());
+        assert_eq!(snapshotter.plans.lock().len(), 1);
     }
 
     #[test]

@@ -220,6 +220,7 @@ pub struct Strings {
     pub status_backups_error: String,
     pub leftover_heading: String,
     pub leftover_summary: String,
+    pub leftover_snapshot_compared: String,
     pub leftover_selected_summary: String,
     pub leftover_reset_selection: String,
     pub leftover_reset_selection_tooltip: String,

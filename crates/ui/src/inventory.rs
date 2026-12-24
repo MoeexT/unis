@@ -19,7 +19,8 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use unis_app::{
-    AppIcon, LeftoverPreviewSession, RestorePlan, RestoreReport, describe_uninstall_command,
+    AppIcon, LeftoverPreviewSession, LeftoverSnapshotSession, RestorePlan, RestoreReport,
+    describe_uninstall_command,
 };
 use unis_core::{
     AppFilter, AppSortKey, AppSource, BackupManifest, BackupSummary, ExitOutcome, InstallScope,
@@ -600,12 +601,18 @@ impl InventoryView {
             message: strings.uninstall_running_body.clone(),
         });
         let actions = self.actions.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { actions.execute_uninstall(&plan) });
+        let baseline_app = app.clone();
+        let task = cx.background_executor().spawn(async move {
+            // Capture the baseline before the uninstaller can change the observed locations.
+            let baseline = actions.capture_leftover_baseline(&baseline_app);
+            let result = actions.execute_uninstall(&plan);
+            (baseline, result)
+        });
         self._flow_task = Some(cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |view, cx| view.finish_uninstall(*app, result, cx));
+            let (baseline, result) = task.await;
+            let _ = this.update(cx, |view, cx| {
+                view.finish_uninstall(*app, baseline, result, cx)
+            });
         }));
         cx.notify();
     }
@@ -613,6 +620,7 @@ impl InventoryView {
     fn finish_uninstall(
         &mut self,
         app: InstalledApp,
+        baseline: Option<LeftoverSnapshotSession>,
         result: Result<UninstallResult, String>,
         cx: &mut Context<Self>,
     ) {
@@ -634,7 +642,7 @@ impl InventoryView {
                 let scan_app = app.clone();
                 let task = cx
                     .background_executor()
-                    .spawn(async move { actions.scan_leftovers(&scan_app) });
+                    .spawn(async move { actions.scan_leftovers(&scan_app, baseline.as_ref()) });
                 self._flow_task = Some(cx.spawn(async move |this, cx| {
                     let scan = task.await;
                     let _ = this.update(cx, |view, cx| {
@@ -3625,13 +3633,16 @@ mod headless_tests {
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{Focusable as _, TestAppContext, px, size};
     use parking_lot::Mutex;
-    use unis_app::{AppIcon, LeftoverPreviewSession, RestorePlan, RestorePlanItem, RestoreReport};
+    use unis_app::{
+        AppIcon, LeftoverPreviewSession, LeftoverSnapshotSession, RestorePlan, RestorePlanItem,
+        RestoreReport,
+    };
     use unis_core::{
         AppSource, BackupEntry, BackupManifest, BackupPayload, BackupSummary, ClassifiedLeftover,
         ExitOutcome, InstallScope, InstalledApp, LeftoverCandidate, LeftoverClass, LeftoverReason,
         LeftoverReport, LeftoverSource, LeftoverTarget, OwnershipEvidence, PathFacts,
         PlannedUninstallCommand, RegistryHive, RegistryKeyRef, RegistryView, UninstallMode,
-        UninstallPlan, UninstallResult,
+        UninstallPlan, UninstallResult, UninstallSnapshot,
     };
 
     use crate::actions::AppActions;
@@ -3671,6 +3682,7 @@ mod headless_tests {
     struct FakeActionState {
         calls: Vec<String>,
         plan_error: Option<String>,
+        baseline_available: bool,
         execute: Result<UninstallResult, String>,
         scan: Result<LeftoverPreviewSession, String>,
         clean: Result<BackupManifest, String>,
@@ -3691,6 +3703,7 @@ mod headless_tests {
                 state: Mutex::new(FakeActionState {
                     calls: Vec::new(),
                     plan_error: None,
+                    baseline_available: true,
                     execute: Ok(uninstall_result(ExitOutcome::Success, Some(0))),
                     scan: Ok(leftover_session()),
                     clean: Ok(manifest.clone()),
@@ -3723,6 +3736,10 @@ mod headless_tests {
 
         fn set_plan_error(&self, error: &str) {
             self.state.lock().plan_error = Some(error.to_string());
+        }
+
+        fn set_baseline_available(&self, available: bool) {
+            self.state.lock().baseline_available = available;
         }
 
         fn set_execute_result(&self, result: Result<UninstallResult, String>) {
@@ -3783,9 +3800,31 @@ mod headless_tests {
             state.execute.clone()
         }
 
-        fn scan_leftovers(&self, app: &InstalledApp) -> Result<LeftoverPreviewSession, String> {
+        fn capture_leftover_baseline(&self, app: &InstalledApp) -> Option<LeftoverSnapshotSession> {
             let mut state = self.state.lock();
-            state.calls.push(format!("scan:{}", app.id));
+            state.calls.push(format!("baseline:{}", app.id));
+            state.baseline_available.then(|| LeftoverSnapshotSession {
+                locations: unis_core::SystemLocations::default(),
+                plan: unis_core::SnapshotPlan::default(),
+                snapshot: UninstallSnapshot::default(),
+            })
+        }
+
+        fn scan_leftovers(
+            &self,
+            app: &InstalledApp,
+            baseline: Option<&LeftoverSnapshotSession>,
+        ) -> Result<LeftoverPreviewSession, String> {
+            let mut state = self.state.lock();
+            state.calls.push(format!(
+                "scan:{}:{}",
+                app.id,
+                if baseline.is_some() {
+                    "baseline"
+                } else {
+                    "standalone"
+                }
+            ));
             state.scan.clone()
         }
 
@@ -4475,8 +4514,20 @@ mod headless_tests {
             _ => panic!("expected leftovers preview"),
         });
         let calls = actions.calls();
-        assert!(calls.contains(&"execute:contoso".to_string()));
-        assert!(calls.contains(&"scan:contoso".to_string()));
+        let baseline_index = calls
+            .iter()
+            .position(|call| call == "baseline:contoso")
+            .expect("baseline captured");
+        let execute_index = calls
+            .iter()
+            .position(|call| call == "execute:contoso")
+            .expect("uninstall executed");
+        let scan_index = calls
+            .iter()
+            .position(|call| call == "scan:contoso:baseline")
+            .expect("after-uninstall scan uses the baseline");
+        assert!(baseline_index < execute_index);
+        assert!(execute_index < scan_index);
         assert!(!calls.contains(&"clean".to_string()));
 
         cx.update(|window, cx| {
@@ -4554,6 +4605,29 @@ mod headless_tests {
         cx.update(|window, _| {
             assert!(window.try_find("leftover-cleanup-error").is_some());
         });
+    }
+
+    #[gpui_kit::test]
+    fn uninstall_still_scans_when_baseline_capture_is_unavailable(cx: &mut TestAppContext) {
+        let actions = Arc::new(FakeActions::new());
+        actions.set_baseline_available(false);
+        let (view, cx) = open_view_with_actions(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            actions.clone(),
+            Locale::En,
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        begin_uninstall(cx);
+        run_uninstall(cx);
+
+        view.read_with(cx, |view, _| {
+            assert!(matches!(view.modal, Some(Modal::Leftovers { .. })));
+        });
+        let calls = actions.calls();
+        assert!(calls.contains(&"baseline:contoso".to_string()));
+        assert!(calls.contains(&"scan:contoso:standalone".to_string()));
     }
 
     #[gpui_kit::test]

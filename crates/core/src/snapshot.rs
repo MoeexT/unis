@@ -166,6 +166,20 @@ pub struct SnapshotDiff {
     pub changed_registry: Vec<ChangedRegistryEntry>,
 }
 
+impl SnapshotDiff {
+    pub fn added_count(&self) -> usize {
+        self.added_files.len() + self.added_registry.len()
+    }
+
+    pub fn removed_count(&self) -> usize {
+        self.removed_files.len() + self.removed_registry.len()
+    }
+
+    pub fn changed_count(&self) -> usize {
+        self.changed_files.len() + self.changed_registry.len()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChangedFilesystemEntry {
     pub before: FilesystemSnapshotEntry,
@@ -321,6 +335,9 @@ mod tests {
         assert_eq!(diff.changed_files.len(), 1);
         assert_eq!(diff.changed_files[0].before.size, 5);
         assert_eq!(diff.changed_files[0].after.size, 8);
+        assert_eq!(diff.added_count(), 1);
+        assert_eq!(diff.removed_count(), 1);
+        assert_eq!(diff.changed_count(), 1);
     }
 
     #[test]
@@ -372,5 +389,8 @@ mod tests {
         assert_eq!(diff.removed_registry, [removed]);
         assert_eq!(diff.changed_registry.len(), 1);
         assert_eq!(diff.changed_registry[0].after.id(), changed_after.id());
+        assert_eq!(diff.added_count(), 1);
+        assert_eq!(diff.removed_count(), 1);
+        assert_eq!(diff.changed_count(), 1);
     }
 }

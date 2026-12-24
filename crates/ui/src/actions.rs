@@ -2,7 +2,10 @@
 
 use std::time::Duration;
 
-use unis_app::{LeftoverPreviewSession, NoopUninstallObserver, RestorePlan, RestoreReport};
+use unis_app::{
+    LeftoverPreviewSession, LeftoverSnapshotSession, NoopUninstallObserver, RestorePlan,
+    RestoreReport,
+};
 use unis_core::{
     BackupManifest, BackupSummary, InstalledApp, UninstallMode, UninstallPlan, UninstallResult,
 };
@@ -19,7 +22,14 @@ pub trait AppActions: Send + Sync + 'static {
 
     fn execute_uninstall(&self, plan: &UninstallPlan) -> Result<UninstallResult, String>;
 
-    fn scan_leftovers(&self, app: &InstalledApp) -> Result<LeftoverPreviewSession, String>;
+    /// Capture the read-only pre-uninstall baseline, returning `None` when it is unavailable.
+    fn capture_leftover_baseline(&self, app: &InstalledApp) -> Option<LeftoverSnapshotSession>;
+
+    fn scan_leftovers(
+        &self,
+        app: &InstalledApp,
+        baseline: Option<&LeftoverSnapshotSession>,
+    ) -> Result<LeftoverPreviewSession, String>;
 
     fn clean_leftovers(&self, session: &LeftoverPreviewSession) -> Result<BackupManifest, String>;
 
@@ -54,8 +64,16 @@ impl AppActions for SystemActions {
             .map_err(|error| error.to_string())
     }
 
-    fn scan_leftovers(&self, app: &InstalledApp) -> Result<LeftoverPreviewSession, String> {
-        unis_app::scan_leftovers(app).map_err(|error| error.to_string())
+    fn capture_leftover_baseline(&self, app: &InstalledApp) -> Option<LeftoverSnapshotSession> {
+        unis_app::try_capture_leftover_session(app)
+    }
+
+    fn scan_leftovers(
+        &self,
+        app: &InstalledApp,
+        baseline: Option<&LeftoverSnapshotSession>,
+    ) -> Result<LeftoverPreviewSession, String> {
+        unis_app::scan_leftovers_after_uninstall(app, baseline).map_err(|error| error.to_string())
     }
 
     fn clean_leftovers(&self, session: &LeftoverPreviewSession) -> Result<BackupManifest, String> {

@@ -360,6 +360,26 @@ impl LeftoverPreviewView {
                 .text_color(tokens.text_muted)
                 .child(summary_text),
         );
+        let snapshot_summary = self.session.diff().map(|diff| {
+            Strings::fill(
+                &strings.leftover_snapshot_compared,
+                &[
+                    ("removed", &diff.removed_count().to_string()),
+                    ("added", &diff.added_count().to_string()),
+                    ("changed", &diff.changed_count().to_string()),
+                ],
+            )
+        });
+        let header = header.when_some(snapshot_summary, |this, text| {
+            this.child(
+                div()
+                    .id("leftover-snapshot-summary")
+                    .test_support()
+                    .text_size(metrics::FONT_XS)
+                    .text_color(tokens.text_muted)
+                    .child(text),
+            )
+        });
 
         v_flex()
             .id("leftover-preview")
@@ -542,7 +562,9 @@ mod tests {
     use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode};
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{Entity, TestAppContext, VisualTestContext, px, size};
-    use unis_core::{LeftoverCandidate, OwnershipEvidence, PathFacts, RegistryKeyRef};
+    use unis_core::{
+        LeftoverCandidate, OwnershipEvidence, PathFacts, RegistryKeyRef, SnapshotDiff,
+    };
 
     use super::{
         LeftoverClass, LeftoverPreviewItem, LeftoverPreviewView, LeftoverReason, LeftoverReport,
@@ -755,6 +777,7 @@ mod tests {
             assert!(window.try_find("leftover-item-0").is_some());
             assert!(window.try_find("leftover-item-2").is_some());
             assert!(window.try_find("leftover-item-3").is_some());
+            assert!(window.try_find("leftover-snapshot-summary").is_none());
         });
 
         cx.update(|window, cx| {
@@ -805,6 +828,20 @@ mod tests {
             assert_eq!(summary.selected_count, 2);
             assert_eq!(summary.selected_review, 0);
             assert_eq!(summary.selected_bytes, 2 * 1024 * 1024);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn shows_snapshot_comparison_summary_when_diff_is_present(cx: &mut TestAppContext) {
+        let mut with_diff = report();
+        with_diff.diff = Some(SnapshotDiff::default());
+        let (view, cx) = open_preview(cx, with_diff, Locale::En);
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|window, _| {
+            assert!(window.try_find("leftover-snapshot-summary").is_some());
+        });
+        view.read_with(cx, |view, _| {
+            assert!(view.session().diff().is_some());
         });
     }
 

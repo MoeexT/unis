@@ -147,6 +147,7 @@
   "status_backups_error": "Backups: unavailable",
   "leftover_heading": "Leftover preview for {app}",
   "leftover_summary": "{safe} safe to clean · {review} need review · {protected} protected",
+  "leftover_snapshot_compared": "Compared with the pre-uninstall snapshot: {removed} removed, {added} added, {changed} changed",
   "leftover_selected_summary": "{count} selected, about {size}",
   "leftover_reset_selection": "Reset selection",
   "leftover_reset_selection_tooltip": "Select safe items and clear review items",

@@ -7,16 +7,18 @@ use anyhow::bail;
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 use unis_app::{
-    AppError, LeftoverPreviewSession, backup_selected_leftovers, execute_uninstall, plan_uninstall,
-    prepare_restore, resolve_target, restore_backup, scan_leftovers, scan_leftovers_by_target,
+    AppError, LeftoverPreviewSession, LeftoverSnapshotSession, backup_selected_leftovers,
+    execute_uninstall, plan_uninstall, prepare_restore, resolve_target, restore_backup,
+    scan_leftovers, scan_leftovers_after_uninstall, scan_leftovers_by_target,
+    try_capture_leftover_session,
 };
 use unis_core::{
     BackupManifest, ExitOutcome, InstalledApp, JobState, LeftoverClass, LeftoverPreview,
     LeftoverSelectionSummary, LeftoverTarget, PlannedUninstallCommand, RegistryHive,
-    RegistryKeyRef, RegistryView, UninstallMode, UninstallPlan, UninstallResult,
+    RegistryKeyRef, RegistryView, SnapshotDiff, UninstallMode, UninstallPlan, UninstallResult,
 };
 use unis_platform::{
-    ElevationBroker, ProcessRunner, RestorePlan, RestoreReport, TimeoutDecision,
+    ElevationBroker, PlatformError, ProcessRunner, RestorePlan, RestoreReport, TimeoutDecision,
     WindowsElevationBroker, WindowsProcessRunner,
 };
 
@@ -104,6 +106,18 @@ trait CliBackend {
 
     fn elevation(&self) -> &dyn ElevationBroker;
 
+    fn capture_leftover_baseline(&self, _app: &InstalledApp) -> Option<LeftoverSnapshotSession> {
+        None
+    }
+
+    fn scan_after_uninstall(
+        &self,
+        _app: &InstalledApp,
+        _baseline: Option<&LeftoverSnapshotSession>,
+    ) -> Result<LeftoverPreviewSession, AppError> {
+        Err(AppError::Platform(PlatformError::Unsupported))
+    }
+
     fn scan(&self, target: &str) -> Result<LeftoverPreviewSession, AppError>;
 
     fn clean(&self, session: &LeftoverPreviewSession) -> Result<BackupManifest, AppError>;
@@ -139,6 +153,18 @@ impl CliBackend for RealBackend {
 
     fn elevation(&self) -> &dyn ElevationBroker {
         &self.elevation
+    }
+
+    fn capture_leftover_baseline(&self, app: &InstalledApp) -> Option<LeftoverSnapshotSession> {
+        try_capture_leftover_session(app)
+    }
+
+    fn scan_after_uninstall(
+        &self,
+        app: &InstalledApp,
+        baseline: Option<&LeftoverSnapshotSession>,
+    ) -> Result<LeftoverPreviewSession, AppError> {
+        scan_leftovers_after_uninstall(app, baseline)
     }
 
     fn scan(&self, target: &str) -> Result<LeftoverPreviewSession, AppError> {
@@ -236,7 +262,7 @@ fn run_cli(cli: Cli, backend: &dyn CliBackend, io: &mut CliIo<'_>) -> anyhow::Re
 
             if dry_run {
                 if json {
-                    write_json_output(io.output, true, &plan, None)?;
+                    write_json_output(io.output, true, &plan, None, None)?;
                 } else {
                     write_plan(io.output, &plan)?;
                 }
@@ -248,10 +274,11 @@ fn run_cli(cli: Cli, backend: &dyn CliBackend, io: &mut CliIo<'_>) -> anyhow::Re
             }
             if !yes && !confirm(io, "Proceed with uninstall? [y/N] ")? {
                 let result = UninstallResult::cancelled_before_start(&plan);
-                write_result(io, json, &plan, &result)?;
+                write_result(io, json, &plan, &result, None)?;
                 return Ok(exit_code_for_result(&result));
             }
 
+            let baseline = backend.capture_leftover_baseline(app);
             let timeout = Some(Duration::from_secs(timeout));
             let result = {
                 let mut observer = CliObserver { io };
@@ -263,7 +290,24 @@ fn run_cli(cli: Cli, backend: &dyn CliBackend, io: &mut CliIo<'_>) -> anyhow::Re
                     &mut observer,
                 )?
             };
-            write_result(io, json, &plan, &result)?;
+            let mut leftovers = None;
+            let mut leftover_error = None;
+            if matches!(
+                result.outcome,
+                ExitOutcome::Success | ExitOutcome::SuccessRebootRequired
+            ) {
+                match backend.scan_after_uninstall(app, baseline.as_ref()) {
+                    Ok(session) => leftovers = Some(session),
+                    Err(error) => leftover_error = Some(error.to_string()),
+                }
+            }
+            write_result(io, json, &plan, &result, leftovers.as_ref())?;
+            if !json && let Some(session) = &leftovers {
+                write_uninstall_leftovers(io.output, session)?;
+            }
+            if let Some(error) = leftover_error {
+                writeln!(io.error, "Warning: could not scan leftovers: {error}")?;
+            }
             Ok(exit_code_for_result(&result))
         }
         Command::Scan {
@@ -453,6 +497,16 @@ struct UninstallOutput<'a> {
     plan: &'a UninstallPlan,
     #[serde(skip_serializing_if = "Option::is_none")]
     result: Option<&'a UninstallResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    leftovers: Option<UninstallLeftoversOutput<'a>>,
+}
+
+#[derive(Serialize)]
+struct UninstallLeftoversOutput<'a> {
+    preview: &'a LeftoverPreview,
+    selection: LeftoverSelectionSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diff: Option<&'a SnapshotDiff>,
 }
 
 fn write_result(
@@ -460,9 +514,10 @@ fn write_result(
     json: bool,
     plan: &UninstallPlan,
     result: &UninstallResult,
+    leftovers: Option<&LeftoverPreviewSession>,
 ) -> anyhow::Result<()> {
     if json {
-        write_json_output(io.output, false, plan, Some(result))
+        write_json_output(io.output, false, plan, Some(result), leftovers)
     } else {
         match result.outcome {
             ExitOutcome::Success => {
@@ -515,14 +570,46 @@ fn write_json_output(
     dry_run: bool,
     plan: &UninstallPlan,
     result: Option<&UninstallResult>,
+    leftovers: Option<&LeftoverPreviewSession>,
 ) -> anyhow::Result<()> {
     let value = UninstallOutput {
         dry_run,
         plan,
         result,
+        leftovers: leftovers.map(|session| UninstallLeftoversOutput {
+            preview: session.preview(),
+            selection: session.summary(),
+            diff: session.diff(),
+        }),
     };
     serde_json::to_writer_pretty(&mut *output, &value)?;
     writeln!(output)?;
+    Ok(())
+}
+
+fn write_uninstall_leftovers(
+    output: &mut dyn Write,
+    session: &LeftoverPreviewSession,
+) -> anyhow::Result<()> {
+    writeln!(output)?;
+    if let Some(diff) = session.diff() {
+        writeln!(
+            output,
+            "Leftovers (compared with the pre-uninstall snapshot: {} removed, {} added, {} changed):",
+            diff.removed_count(),
+            diff.added_count(),
+            diff.changed_count()
+        )?;
+    } else {
+        writeln!(output, "Leftovers (pre-uninstall snapshot unavailable):")?;
+    }
+    write_preview(output, session)?;
+    if !session.preview().is_empty() {
+        writeln!(
+            output,
+            "Nothing was cleaned automatically; review the items before cleaning."
+        )?;
+    }
     Ok(())
 }
 
@@ -793,12 +880,15 @@ pub fn exit_code_for_result(result: &UninstallResult) -> u32 {
 mod tests {
     use std::cell::RefCell;
     use std::io::Cursor;
+    use std::rc::Rc;
 
     use clap::Parser;
+    use unis_app::LeftoverSnapshotSession;
     use unis_core::{
         AppSource, BackupEntry, BackupPayload, ClassifiedLeftover, ElevationRequest, ExitOutcome,
         InstallScope, LeftoverCandidate, LeftoverClass, LeftoverReason, LeftoverReport,
-        LeftoverSource, OwnershipEvidence, PathFacts, RegistryHive, RegistryView, sha256_hex,
+        LeftoverSource, OwnershipEvidence, PathFacts, RegistryHive, RegistryView, SnapshotDiff,
+        SnapshotPlan, SystemLocations, UninstallSnapshot, sha256_hex,
     };
     use unis_platform::{
         ElevatedRunOutcome, PlatformError, ProcessObserver, ProcessRunOutcome, ProcessSpec,
@@ -1292,7 +1382,17 @@ mod tests {
     }
 
     fn preview_session() -> LeftoverPreviewSession {
-        let report = LeftoverReport {
+        LeftoverPreviewSession::from_report(&preview_report())
+    }
+
+    fn preview_session_with_diff() -> LeftoverPreviewSession {
+        let mut report = preview_report();
+        report.diff = Some(SnapshotDiff::default());
+        LeftoverPreviewSession::from_report(&report)
+    }
+
+    fn preview_report() -> LeftoverReport {
+        LeftoverReport {
             app_id: "registry:hkcu:64:Contoso".to_string(),
             app_name: "Contoso Editor".to_string(),
             items: vec![
@@ -1330,8 +1430,7 @@ mod tests {
                 ),
             ],
             diff: None,
-        };
-        LeftoverPreviewSession::from_report(&report)
+        }
     }
 
     fn backup_manifest() -> BackupManifest {
@@ -1720,5 +1819,262 @@ mod tests {
         );
         let value: serde_json::Value = serde_json::from_str(&output).expect("json");
         assert_eq!(value["result"]["overwritten_count"], 0);
+    }
+
+    struct RecordingRunner {
+        events: Rc<RefCell<Vec<String>>>,
+        exit_code: u32,
+    }
+
+    impl ProcessRunner for RecordingRunner {
+        fn run(
+            &self,
+            _spec: &ProcessSpec,
+            _timeout: Option<Duration>,
+            observer: &mut dyn ProcessObserver,
+        ) -> Result<ProcessRunOutcome, PlatformError> {
+            self.events.borrow_mut().push("run".to_string());
+            observer.on_started(1234);
+            Ok(ProcessRunOutcome::Exited {
+                exit_code: self.exit_code,
+            })
+        }
+    }
+
+    struct FlowBackend {
+        events: Rc<RefCell<Vec<String>>>,
+        apps: Vec<InstalledApp>,
+        runner: RecordingRunner,
+        elevation: FakeElevation,
+        baseline: Option<LeftoverSnapshotSession>,
+        session: LeftoverPreviewSession,
+        fail_scan: bool,
+    }
+
+    impl FlowBackend {
+        fn new(
+            events: Rc<RefCell<Vec<String>>>,
+            exit_code: u32,
+            baseline: Option<LeftoverSnapshotSession>,
+            session: LeftoverPreviewSession,
+        ) -> Self {
+            Self {
+                events: events.clone(),
+                apps: vec![app(InstallScope::CurrentUser)],
+                runner: RecordingRunner { events, exit_code },
+                elevation: FakeElevation {
+                    result: Ok(ElevatedRunOutcome::Exited { exit_code: 0 }),
+                    calls: RefCell::new(Vec::new()),
+                },
+                baseline,
+                session,
+                fail_scan: false,
+            }
+        }
+    }
+
+    impl CliBackend for FlowBackend {
+        fn list_installed(&self) -> Result<Vec<InstalledApp>, AppError> {
+            Ok(self.apps.clone())
+        }
+
+        fn runner(&self) -> &dyn ProcessRunner {
+            &self.runner
+        }
+
+        fn elevation(&self) -> &dyn ElevationBroker {
+            &self.elevation
+        }
+
+        fn capture_leftover_baseline(
+            &self,
+            _app: &InstalledApp,
+        ) -> Option<LeftoverSnapshotSession> {
+            self.events.borrow_mut().push("baseline".to_string());
+            self.baseline.clone()
+        }
+
+        fn scan_after_uninstall(
+            &self,
+            _app: &InstalledApp,
+            baseline: Option<&LeftoverSnapshotSession>,
+        ) -> Result<LeftoverPreviewSession, AppError> {
+            self.events.borrow_mut().push(if baseline.is_some() {
+                "scan:baseline".to_string()
+            } else {
+                "scan:standalone".to_string()
+            });
+            if self.fail_scan {
+                Err(AppError::Platform(PlatformError::Unsupported))
+            } else {
+                Ok(self.session.clone())
+            }
+        }
+
+        fn scan(&self, _target: &str) -> Result<LeftoverPreviewSession, AppError> {
+            Err(AppError::Platform(PlatformError::Unsupported))
+        }
+
+        fn clean(&self, _session: &LeftoverPreviewSession) -> Result<BackupManifest, AppError> {
+            Err(AppError::Platform(PlatformError::Unsupported))
+        }
+
+        fn prepare_restore(&self, _backup_id: &str) -> Result<RestorePlan, AppError> {
+            Err(AppError::Platform(PlatformError::Unsupported))
+        }
+
+        fn restore(
+            &self,
+            _backup_id: &str,
+            _overwrite_existing: bool,
+        ) -> Result<RestoreReport, AppError> {
+            Err(AppError::Platform(PlatformError::Unsupported))
+        }
+    }
+
+    fn baseline_session() -> LeftoverSnapshotSession {
+        LeftoverSnapshotSession {
+            locations: SystemLocations::default(),
+            plan: SnapshotPlan::default(),
+            snapshot: UninstallSnapshot::default(),
+        }
+    }
+
+    #[test]
+    fn uninstall_captures_baseline_before_running_and_reports_leftovers_in_json() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let backend = FlowBackend::new(
+            events.clone(),
+            0,
+            Some(baseline_session()),
+            preview_session_with_diff(),
+        );
+
+        let (result, output, _) = execute(
+            &["uninstall", "Contoso App", "--silent", "--yes", "--json"],
+            &backend,
+            "",
+            false,
+        );
+
+        assert_eq!(result.expect("exit code"), 0);
+        assert_eq!(
+            *events.borrow(),
+            [
+                "baseline".to_string(),
+                "run".to_string(),
+                "scan:baseline".to_string()
+            ]
+        );
+        let value: serde_json::Value = serde_json::from_str(&output).expect("json");
+        assert_eq!(value["result"]["outcome"], "success");
+        assert_eq!(value["leftovers"]["selection"]["selected_count"], 2);
+        assert_eq!(
+            value["leftovers"]["preview"]["items"]
+                .as_array()
+                .map(Vec::len),
+            Some(4)
+        );
+        assert!(value["leftovers"].get("diff").is_some());
+        assert!(value.get("backup").is_none());
+    }
+
+    #[test]
+    fn uninstall_human_output_shows_leftovers_without_cleaning_them() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let backend = FlowBackend::new(
+            events,
+            0,
+            Some(baseline_session()),
+            preview_session_with_diff(),
+        );
+
+        let (result, output, _) = execute(
+            &["uninstall", "Contoso App", "--silent", "--yes"],
+            &backend,
+            "",
+            false,
+        );
+
+        assert_eq!(result.expect("exit code"), 0);
+        assert!(output.contains("Uninstall completed: Contoso App"));
+        assert!(output.contains("compared with the pre-uninstall snapshot"));
+        assert!(output.contains("Safe to clean (2):"));
+        assert!(output.contains("Nothing was cleaned automatically"));
+    }
+
+    #[test]
+    fn uninstall_scans_without_baseline_when_snapshot_capture_returns_none() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let backend = FlowBackend::new(events.clone(), 0, None, preview_session());
+
+        let (result, output, _) = execute(
+            &["uninstall", "Contoso App", "--silent", "--yes"],
+            &backend,
+            "",
+            false,
+        );
+
+        assert_eq!(result.expect("exit code"), 0);
+        assert_eq!(
+            *events.borrow(),
+            [
+                "baseline".to_string(),
+                "run".to_string(),
+                "scan:standalone".to_string()
+            ]
+        );
+        assert!(output.contains("pre-uninstall snapshot unavailable"));
+    }
+
+    #[test]
+    fn failed_uninstall_does_not_scan_leftovers() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let backend = FlowBackend::new(
+            events.clone(),
+            1603,
+            Some(baseline_session()),
+            preview_session_with_diff(),
+        );
+
+        let (result, output, _) = execute(
+            &["uninstall", "Contoso App", "--silent", "--yes", "--json"],
+            &backend,
+            "",
+            false,
+        );
+
+        assert_eq!(result.expect("exit code"), 1603);
+        assert_eq!(
+            *events.borrow(),
+            ["baseline".to_string(), "run".to_string()]
+        );
+        let value: serde_json::Value = serde_json::from_str(&output).expect("json");
+        assert!(value.get("leftovers").is_none());
+    }
+
+    #[test]
+    fn leftover_scan_failure_keeps_uninstall_result_and_warns() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let mut backend = FlowBackend::new(
+            events,
+            0,
+            Some(baseline_session()),
+            preview_session_with_diff(),
+        );
+        backend.fail_scan = true;
+
+        let (result, output, error) = execute(
+            &["uninstall", "Contoso App", "--silent", "--yes", "--json"],
+            &backend,
+            "",
+            false,
+        );
+
+        assert_eq!(result.expect("exit code"), 0);
+        let value: serde_json::Value = serde_json::from_str(&output).expect("json");
+        assert_eq!(value["result"]["outcome"], "success");
+        assert!(value.get("leftovers").is_none());
+        assert!(error.contains("Warning: could not scan leftovers"));
     }
 }

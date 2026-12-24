@@ -147,6 +147,7 @@
   "status_backups_error": "备份：读取失败",
   "leftover_heading": "{app} 的残留预览",
   "leftover_summary": "可安全清理 {safe} 项 · 需确认 {review} 项 · 受保护 {protected} 项",
+  "leftover_snapshot_compared": "与卸载前快照对比：移除 {removed} 项，新增 {added} 项，变更 {changed} 项",
   "leftover_selected_summary": "已选择 {count} 项，约 {size}",
   "leftover_reset_selection": "恢复默认选择",
   "leftover_reset_selection_tooltip": "选中可安全清理项，并取消勾选需确认项",
