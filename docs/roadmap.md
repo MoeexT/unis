@@ -16,10 +16,10 @@
 - [x] 注册表枚举：HKLM/HKCU、64/32 位视图、WOW6432Node
 - [ ] MSI 产品枚举与去重
 - [ ] 列表、搜索、排序、图标与详情
-- [ ] 卸载计划：解析 UninstallString / QuietUninstallString / MSI ProductCode
-- [ ] 卸载执行：交互、静默、提权、退出码、超时、进度
+- [x] 卸载计划：解析 UninstallString / QuietUninstallString / MSI ProductCode
+- [x] 卸载执行：交互、静默、提权、退出码、超时、进度
 - [x] CLI：`list`（`--json`、`--all`）
-- [ ] CLI：`uninstall`
+- [x] CLI：`uninstall`
 
 ## M2 残留扫描与备份
 

@@ -2,7 +2,7 @@
 
 面向 Windows 10 / 11 的开源卸载工具，目标是在日常使用中替代 Uninstall Tool。
 
-> 状态：早期开发中。Windows 上可构建并运行最小 GPUI 窗口，`unis list --json` 已能列出已安装程序；其余功能仍在实现，行为与范围以 `docs/` 为准。
+> 状态：早期开发中。Windows 上可构建并运行最小 GPUI 窗口；`unis list --json` 已能列出已安装程序，`unis uninstall` 已支持计划预览与执行。其余功能仍在实现，行为与范围以 `docs/` 为准。
 
 ## 计划中的能力
 
@@ -30,6 +30,17 @@
 - [参考项目与取舍](docs/references.md)
 - [参与贡献](CONTRIBUTING.md)
 - [变更记录格式](changes/README.md)
+
+## CLI
+
+```powershell
+unis list --json
+unis uninstall "Contoso App" --dry-run
+unis uninstall "Contoso App" --silent --yes
+```
+
+`--silent` 使用静默卸载命令，`--yes` 只跳过确认；`--dry-run` 只显示计划。交互或静默执行都会区分成功、需重启、用户取消、超时与失败。
+默认等待卸载器 30 分钟，可用 `--timeout <秒>` 调整。
 
 ## 开发
 
