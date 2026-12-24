@@ -1,0 +1,8 @@
+/target
+/refs
+*.local
+/design.local
+/archives.local
+.DS_Store
+.idea
+.vscode

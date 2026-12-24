@@ -1,0 +1,72 @@
+//! Core domain types shared by the platform, application and UI layers.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+/// One installed application discovered from the registry or MSI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstalledApp {
+    /// Stable identifier within a snapshot, e.g. `registry:hklm:64:<key>` or `msi:{product-code}`.
+    pub id: String,
+    pub name: String,
+    pub version: Option<String>,
+    pub publisher: Option<String>,
+    pub install_location: Option<PathBuf>,
+    pub display_icon: Option<String>,
+    pub uninstall_string: Option<String>,
+    pub quiet_uninstall_string: Option<String>,
+    pub estimated_size_kb: Option<u64>,
+    pub install_date: Option<String>,
+    pub source: AppSource,
+    pub system_component: bool,
+    pub is_update: bool,
+}
+
+/// Where an installed application entry came from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AppSource {
+    Registry {
+        hive: RegistryHive,
+        view: RegistryView,
+        key: String,
+    },
+    Msi {
+        product_code: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RegistryHive {
+    CurrentUser,
+    LocalMachine,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RegistryView {
+    Registry64,
+    Registry32,
+}
+
+/// State of an uninstall or cleanup job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JobState {
+    Queued,
+    Preparing,
+    Elevating,
+    Running,
+    WaitingExit,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+/// Exit classification for an uninstall command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExitOutcome {
+    Success,
+    SuccessRebootRequired,
+    UserCancelled,
+    Failed,
+    TimedOut,
+}

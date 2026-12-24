@@ -1,0 +1,12 @@
+# Static CRT so unis.exe runs without the VC++ redistributable. Windows (MSVC) only: on other
+# targets it stops proc-macros from building.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[alias]
+lint = "clippy --workspace --all-targets -- -D warnings"
+
+# Versions published less than a week ago are skipped when resolving (unless already in
+# Cargo.lock), so a compromised release has time to be caught and yanked first.
+[registry]
+global-min-publish-age = "7 days"

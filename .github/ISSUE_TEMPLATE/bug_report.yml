@@ -1,0 +1,45 @@
+name: 缺陷报告 / Bug report
+description: 报告一个可复现的问题
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提交前请先搜索已有 Issue。安全问题不要在这里公开，请使用 GitHub 的私密漏洞报告。
+
+        Search existing issues first. Do not report security problems here; use GitHub's private vulnerability reporting.
+  - type: textarea
+    id: what
+    attributes:
+      label: 发生了什么
+      description: 实际行为与期望行为分别是什么？
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 逐步写出操作；能稳定复现时说明复现频率。
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: 环境
+      description: Windows 版本与内部版本号、架构（x64/ARM64）、unis 版本、安装方式（便携版/安装版）。
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志与补充（可选）
+      description: 日志位置见 docs/development.md。粘贴前确认不含用户名、个人路径或凭据；可附截图。
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我搜索过已有 Issue，这里只报告一个问题。
+          required: true
+        - label: 这不是安全问题，且内容不含个人敏感信息。
+          required: true

@@ -1,0 +1,110 @@
+# 开发指南
+
+## 环境要求
+
+- 构建与运行：Windows 10 1809+ 或 Windows 11（x64）
+- Rust stable，MSVC 工具链（`stable-x86_64-pc-windows-msvc`）
+- Visual Studio Build Tools 2022（C++ 生成工具与 Windows SDK）
+- 可选工具：Inno Setup 6.7.4+（打安装包）、`cargo-nextest`、`cargo-shear`、`cargo-deny`、`typos-cli`
+- WSL2 只用于编辑、脚本与文档；构建、测试与 GUI 运行在 Windows 侧
+- `rust-toolchain.toml` 固定 `stable` 通道与 `rustfmt`、`clippy` 组件
+
+## Windows 工具链（按需安装）
+
+以管理员身份打开 PowerShell，按需执行：
+
+```powershell
+winget install --id Microsoft.VisualStudio.2022.BuildTools -e --override "--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+winget install --id Rustlang.Rustup -e
+winget install --id JRSoftware.InnoSetup -e
+rustup default stable-x86_64-pc-windows-msvc
+```
+
+- 安装 Build Tools 需要管理员权限与 UAC 确认。
+- 代码落地时把仓库放到 Windows 文件系统（例如 `C:\Users\<name>\projects\unis`），不要在 WSL 的 `\\wsl.localhost\...` 路径上编译，避免跨文件系统 I/O 拖慢构建。
+- 纯逻辑 crate 可以在 WSL 里用 `cargo test -p unis-core` 快速迭代；涉及 `windows`、GPUI 或 GUI 的构建与测试回到 Windows。
+
+## 常用命令
+
+```bash
+cargo run -p unis                  # 启动 GUI
+cargo run -p unis -- list --json   # CLI
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo audit
+cargo deny check
+cargo shear
+typos
+```
+
+完整检查入口后续由 `cargo xtask check` 统一（fmt、clippy、测试、审计、无用依赖、拼写、文案与文档检查）。在它落地前按上表逐项运行。
+
+在 WSL 中可运行 `cargo test -p unis-core`、`cargo clippy -p unis-core -p unis-platform -p unis-app -p unis-cli --all-targets -- -D warnings`、`cargo test -p unis-cli`；`unis-ui` 与 `unis` 可执行文件依赖 GPUI，需在 Windows 侧构建与运行。
+
+## 验证分级
+
+完整规则见 [AGENTS.md](../AGENTS.md#验证范围与频率)。核心原则：
+
+- 只跑与改动相关的最小充分检查，同一批改动收敛后集中跑一次。
+- 文档改动核对事实与链接即可，不跑构建。
+- 涉及公共接口、数据格式、依赖或构建链的改动，以及发布前，跑完整检查。
+- 回复中写清跑了什么、没跑什么及原因。
+
+## 测试策略
+
+### 单元测试（`unis-core`）
+
+- 覆盖 `UninstallString` / `QuietUninstallString` 解析、MSI ProductCode 提取、注册表路径与 64/32 视图规则、残留规则匹配、快照差异、备份清单与状态机。
+- 夹具放在 `fixtures/`，使用虚构名称（Contoso）与合成数据，不含真实机器信息。
+
+### 平台层测试（`unis-platform`）
+
+- 通过 trait 注入内存注册表、临时目录与假进程；不在单元测试里写真实注册表或删真实文件。
+- 需要真实系统调用的测试标 `#[ignore]`，登记到下方"实机测试清单"。
+- 沙箱约定：测试通过 `UNIS_SANDBOX_ROOT` 把设置、日志、备份与 IPC 目录重定向到临时目录；`UNIS_DISPOSABLE_MACHINE=1` 是运行真实安装/卸载/删除测试的开关。
+
+### 集成与实机测试清单
+
+只在一次性机器或 CI 上运行，且必须设 `UNIS_DISPOSABLE_MACHINE=1`：
+
+- 真实 MSI 的静默卸载与退出码（含 3010/1603）
+- 真实 EXE 卸载器的交互/静默路径与 UAC 取消
+- 真实注册表 64/32 视图枚举与 HKLM/HKCU 卸载项读取
+- 真实文件删除（长路径、只读、junction/symlink 拒绝）与还原
+- Restart Manager 占用检测
+- 提权助手白名单与拒绝路径
+
+新增实机测试时把完整路径登记在本节；非 `#[ignore]` 的子进程辅助测试不用登记。
+
+### UI 测试
+
+- GPUI 无头测试覆盖视图逻辑与关键交互。
+- 界面步骤文件放 `tools/unis-probe/steps/*.json`（格式参考 Argus）：窗口尺寸、操作序列、等待、断言与截图名。
+- 只截取 unis 自己的窗口；在 CI 无显卡环境使用软件渲染时，允许固定容差。
+- 视觉改动附改动前后截图，注明主题、缩放、语言与窗口尺寸。
+
+### 性能
+
+记录并对比：冷启动、5000 条已安装程序列表加载与滚动、10000 个文件的残留扫描、备份/还原耗时。基线落地后放 `.github/perf/`，超出预算在 CI 中提示或失败。
+
+## 代码约定
+
+- 注释解释原因，不复述代码；标识符、日志、测试名用英文。
+- `unsafe` 块只做一件操作，并写 `// SAFETY:` 说明成立条件。
+- 不新增 `mod.rs`；锁使用 `parking_lot`；不提交 `todo!`、`dbg!`、调试用 `println!`。
+- `unis-core` 不依赖 `windows`、`gpui`、`unis-app`；`unis-ui` 不依赖 `unis-platform`。
+- 平台能力不返回"假成功"；失败带错误类型与原因，由应用层转成用户文案。
+
+## GPUI 与上游
+
+- 锁定 GPUI / `gpui-kit` 版本；升级单独提交，不与功能混在一起。
+- 需要打补丁时，把上游副本放 `third_party/`，改动导出为 patch 文件，并用 `cargo xtask gpui-patches check` 校验（参考 Arke 的 `third_party/README.md`）。
+- GPUI 的 Windows 平台问题（IME、DPI、帧调度、无障碍）优先在补丁集中管理，不散落在业务代码。
+
+## CI（规划）
+
+- `ci.yml`：PR 与 main 上跑 fmt、clippy、测试、`cargo audit`、`cargo deny`、`typos`、构建。
+- 夜间或手动工作流：一次性 Windows 环境做静默安装/卸载/升级冒烟、实机测试、UI 冒烟与性能对比。
+- 发布工作流：校验标签与版本，完整检查，构建 x64（后续 ARM64），生成安装包与便携版，跑安装/卸载冒烟后发布。细节见 [releasing.md](releasing.md)。
+- 工作流中的 action 固定到 commit SHA；只有发布 job 有写权限。
