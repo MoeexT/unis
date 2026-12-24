@@ -1,0 +1,38 @@
+name: smoke
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 18 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  install-smoke:
+    name: silent install · upgrade · uninstall
+    runs-on: windows-latest
+    env:
+      UNIS_DISPOSABLE_MACHINE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: build first package
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-release.ps1 -Version 0.1.0 -OutputDir dist\smoke-old
+      - name: build upgrade package
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-release.ps1 -Version 0.2.0 -OutputDir dist\smoke-new
+      - name: run install smoke
+        shell: powershell
+        run: >-
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\smoke-install.ps1
+          -SetupPath dist\smoke-old\unis-0.1.0-x64-setup.exe
+          -UpgradeSetupPath dist\smoke-new\unis-0.2.0-x64-setup.exe
+          -PortablePath dist\smoke-new\unis-0.2.0-x64.exe

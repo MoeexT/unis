@@ -30,6 +30,7 @@ rustup default stable-x86_64-pc-windows-msvc
 cargo run -p unis                  # 启动 GUI
 cargo run -p unis -- list --json   # CLI
 powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1  # 便携版与安装器
+$env:UNIS_DISPOSABLE_MACHINE = '1'; powershell -ExecutionPolicy Bypass -File scripts\smoke-install.ps1 -SetupPath dist\old\unis-0.1.0-x64-setup.exe -UpgradeSetupPath dist\new\unis-0.2.0-x64-setup.exe -PortablePath dist\new\unis-0.2.0-x64.exe
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
@@ -39,7 +40,7 @@ cargo shear
 typos
 ```
 
-完整检查入口后续由 `cargo xtask check` 统一（fmt、clippy、测试、审计、无用依赖、拼写、文案与文档检查）。在它落地前按上表逐项运行。
+完整检查入口后续由 `cargo xtask check` 统一（fmt、clippy、测试、审计、无用依赖、拼写、文案与文档检查）。在它落地前按上表逐项运行。`scripts\smoke-install.ps1 -ValidateOnly` 可在不修改系统的前提下核对脚本与输入路径；真实安装冒烟只在一次性机器或 CI 上执行。
 
 在 WSL 中可运行 `cargo test -p unis-core`、`cargo clippy -p unis-core -p unis-platform -p unis-app -p unis-cli --all-targets -- -D warnings`、`cargo test -p unis-cli`；`unis-ui` 与 `unis` 可执行文件依赖 GPUI，需在 Windows 侧构建与运行。
 
@@ -120,9 +121,10 @@ typos
 - 需要打补丁时，把上游副本放 `third_party/`，改动导出为 patch 文件，并用 `cargo xtask gpui-patches check` 校验（参考 Arke 的 `third_party/README.md`）。
 - GPUI 的 Windows 平台问题（IME、DPI、帧调度、无障碍）优先在补丁集中管理，不散落在业务代码。
 
-## CI（规划）
+## CI 与工作流
 
 - `ci.yml`：PR 与 main 上跑 fmt、clippy、测试、`cargo audit`、`cargo deny`、`typos`、构建。
-- 夜间或手动工作流：一次性 Windows 环境做静默安装/卸载/升级冒烟、实机测试、UI 冒烟与性能对比。
+- `smoke.yml`（手动或每晚）：在一次性 Windows 环境构建两个版本并运行 `scripts\smoke-install.ps1`，验证静默安装、卸载项与文件、覆盖安装保留设置和备份、静默卸载清理与备份保留、便携版不写卸载项。
+- 后续还需补充夜间或手动工作流中的实机测试、UI 冒烟与性能对比。
 - 发布工作流：校验标签与版本，完整检查，构建 x64（后续 ARM64），生成安装包与便携版，跑安装/卸载冒烟后发布。细节见 [releasing.md](releasing.md)。
 - 工作流中的 action 固定到 commit SHA；只有发布 job 有写权限。

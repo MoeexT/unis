@@ -11,7 +11,7 @@
 | `%LOCALAPPDATA%\unis\cache\` | 图标与程序目录缓存 | 枚举时 | 可随时删除；自卸载时删除 |
 | `%LOCALAPPDATA%\unis\backups\<id>\` | 清理前的文件隔离区与注册表导出 | 清理前 | 用户在界面中删除或还原 |
 | `%LOCALAPPDATA%\unis\ipc\` | 提权请求/结果临时文件 | 提权操作期间 | 操作结束立即删除 |
-| `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\unis`（所有用户安装时为 HKLM 对应键） | 安装版卸载项 | 安装时（安装版） | 卸载时删除 |
+| `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\{2FB128EA-E184-42FA-B787-C5F180EC001A}_is1`（所有用户安装时为 HKLM 对应键） | 安装版卸载项 | 安装时（安装版） | 卸载时删除 |
 | 开始菜单快捷方式 | 启动 unis | 安装时（可选） | 卸载时删除 |
 
 除上述位置外，unis 不写注册表、不装服务、不装驱动；卸载时还原该还原的注册表键值。
