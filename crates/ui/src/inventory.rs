@@ -15,6 +15,7 @@ use gpui_kit::component::{
     h_flex,
     input::{Input, InputEvent, InputState},
     radio::Radio,
+    scroll::ScrollableElement as _,
     status_bar::StatusBar,
     table::{Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState},
     v_flex,
@@ -2117,111 +2118,119 @@ impl InventoryView {
 
         v_flex()
             .id("app-details-scroll")
+            .test_support()
             .flex_1()
             .min_h_0()
             .w_full()
-            .overflow_y_scroll()
-            .p(metrics::SPACE_4)
-            .gap(metrics::SPACE_4)
             .child(
-                h_flex()
-                    .items_start()
-                    .gap(metrics::SPACE_3)
-                    .child(app_icon(
-                        &app.name,
-                        self.icons.get(&app.id),
-                        metrics::AVATAR_LG,
-                        cx,
-                    ))
+                v_flex()
+                    .id("app-details-scroll-area")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scrollbar()
+                    .p(metrics::SPACE_4)
+                    .gap(metrics::SPACE_4)
+                    .child(
+                        h_flex()
+                            .items_start()
+                            .gap(metrics::SPACE_3)
+                            .child(app_icon(
+                                &app.name,
+                                self.icons.get(&app.id),
+                                metrics::AVATAR_LG,
+                                cx,
+                            ))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(metrics::SPACE_1)
+                                    .child(
+                                        div()
+                                            .text_size(metrics::FONT_XL)
+                                            .font_semibold()
+                                            .line_clamp(3)
+                                            .child(app.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(metrics::FONT_SM)
+                                            .text_color(tokens.text_muted)
+                                            .child(publisher),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .gap(metrics::SPACE_1)
+                            .when(app.system_component, |this| {
+                                this.child(flag_badge(
+                                    strings.badge_system_component.clone(),
+                                    tokens.warning,
+                                    tokens.muted,
+                                ))
+                            })
+                            .when(app.is_update, |this| {
+                                this.child(flag_badge(
+                                    strings.badge_update.clone(),
+                                    tokens.warning,
+                                    tokens.muted,
+                                ))
+                            })
+                            .child(pill(scope, tokens.muted, tokens.text))
+                            .child(pill(source, tokens.accent_subtle, tokens.accent)),
+                    )
+                    .child(div().h(px(1.)).w_full().bg(tokens.border))
                     .child(
                         v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(metrics::SPACE_1)
-                            .child(
-                                div()
-                                    .text_size(metrics::FONT_XL)
-                                    .font_semibold()
-                                    .line_clamp(3)
-                                    .child(app.name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(metrics::FONT_SM)
-                                    .text_color(tokens.text_muted)
-                                    .child(publisher),
-                            ),
+                            .w_full()
+                            .gap(metrics::SPACE_2)
+                            .child(detail_fact(
+                                strings.detail_version.clone(),
+                                version,
+                                &tokens,
+                            ))
+                            .child(detail_fact(strings.detail_size.clone(), size, &tokens))
+                            .child(detail_fact(
+                                strings.detail_install_date.clone(),
+                                install_date,
+                                &tokens,
+                            )),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap(metrics::SPACE_3)
+                            .child(detail_code_field(
+                                strings.detail_install_location.clone(),
+                                "copy-install-location",
+                                install_location,
+                                strings.unknown.clone(),
+                                strings,
+                                &tokens,
+                                &mono_font,
+                            ))
+                            .child(detail_code_field(
+                                strings.detail_uninstall_command.clone(),
+                                "copy-uninstall-command",
+                                uninstall,
+                                uninstall_fallback,
+                                strings,
+                                &tokens,
+                                &mono_font,
+                            ))
+                            .child(detail_code_field(
+                                strings.detail_quiet_uninstall_command.clone(),
+                                "copy-quiet-uninstall-command",
+                                quiet_uninstall,
+                                strings.unknown.clone(),
+                                strings,
+                                &tokens,
+                                &mono_font,
+                            )),
                     ),
-            )
-            .child(
-                h_flex()
-                    .flex_wrap()
-                    .gap(metrics::SPACE_1)
-                    .when(app.system_component, |this| {
-                        this.child(flag_badge(
-                            strings.badge_system_component.clone(),
-                            tokens.warning,
-                            tokens.muted,
-                        ))
-                    })
-                    .when(app.is_update, |this| {
-                        this.child(flag_badge(
-                            strings.badge_update.clone(),
-                            tokens.warning,
-                            tokens.muted,
-                        ))
-                    })
-                    .child(pill(scope, tokens.muted, tokens.text))
-                    .child(pill(source, tokens.accent_subtle, tokens.accent)),
-            )
-            .child(div().h(px(1.)).w_full().bg(tokens.border))
-            .child(
-                v_flex()
-                    .w_full()
-                    .gap(metrics::SPACE_2)
-                    .child(detail_fact(
-                        strings.detail_version.clone(),
-                        version,
-                        &tokens,
-                    ))
-                    .child(detail_fact(strings.detail_size.clone(), size, &tokens))
-                    .child(detail_fact(
-                        strings.detail_install_date.clone(),
-                        install_date,
-                        &tokens,
-                    )),
-            )
-            .child(
-                v_flex()
-                    .w_full()
-                    .gap(metrics::SPACE_3)
-                    .child(detail_code_field(
-                        strings.detail_install_location.clone(),
-                        "copy-install-location",
-                        install_location,
-                        strings.unknown.clone(),
-                        strings,
-                        &tokens,
-                        &mono_font,
-                    ))
-                    .child(detail_code_field(
-                        strings.detail_uninstall_command.clone(),
-                        "copy-uninstall-command",
-                        uninstall,
-                        uninstall_fallback,
-                        strings,
-                        &tokens,
-                        &mono_font,
-                    ))
-                    .child(detail_code_field(
-                        strings.detail_quiet_uninstall_command.clone(),
-                        "copy-quiet-uninstall-command",
-                        quiet_uninstall,
-                        strings.unknown.clone(),
-                        strings,
-                        &tokens,
-                        &mono_font,
-                    )),
             )
     }
 
@@ -4224,16 +4233,23 @@ fn cleanup_cancelled_message(cancellation: &CleanupCancellation, strings: &Strin
 }
 
 fn scroll_body(content: AnyElement, _tokens: &theme::Tokens) -> AnyElement {
-    div()
+    v_flex()
         .id("modal-scroll-body")
         .test_support()
         .flex_1()
         .min_h_0()
         .w_full()
-        .overflow_y_scroll()
-        .px(metrics::SPACE_5)
-        .py(metrics::SPACE_4)
-        .child(content)
+        .child(
+            v_flex()
+                .id("modal-scroll-area")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_y_scrollbar()
+                .px(metrics::SPACE_5)
+                .py(metrics::SPACE_4)
+                .child(content),
+        )
         .into_any_element()
 }
 
@@ -4990,7 +5006,7 @@ mod headless_tests {
 
     use gpui_kit::component::{ActiveTheme as _, table::TableDelegate as _};
     use gpui_kit::test::TestWindowExt as _;
-    use gpui_kit::{Focusable as _, TestAppContext, px, size};
+    use gpui_kit::{Focusable as _, ScrollDelta, TestAppContext, point, px, size};
     use parking_lot::Mutex;
     use unis_app::{
         AppIcon, CleanupCancellation, CleanupOutcome, CleanupPhase, CleanupProgress,
@@ -6212,6 +6228,71 @@ mod headless_tests {
     }
 
     #[gpui_kit::test]
+    fn short_settings_dialog_scrolls_to_reach_the_column_reset(cx: &mut TestAppContext) {
+        let backend = Arc::new(MemorySettingsBackend::with_settings(UiSettings {
+            column_widths: ColumnWidths::from_array([320, 210, 140, 100, 150]),
+            ..UiSettings::default()
+        }));
+        let (view, cx) = open_view_with_settings(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            Arc::new(FakeActions::new()),
+            Locale::En,
+            backend.clone(),
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        let handle = cx.windows()[0];
+        cx.simulate_window_resize(handle, size(px(900.), px(560.)));
+        cx.update(|window, cx| {
+            window.click("open-settings", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+
+        cx.update(|window, cx| {
+            let card = window.find("modal-card").bounds();
+            let reset = window.find("settings-reset-columns").bounds();
+            assert!(
+                reset.origin.y + reset.size.height > card.origin.y + card.size.height,
+                "the column reset starts below the folded settings body: {reset:?} vs {card:?}"
+            );
+            window.scroll(
+                "modal-scroll-body",
+                ScrollDelta::Pixels(point(px(0.), px(-600.))),
+                cx,
+            );
+            window.render_frame(cx);
+        });
+        cx.update(|window, cx| {
+            let card = window.find("modal-card").bounds();
+            let reset = window.find("settings-reset-columns").bounds();
+            assert!(
+                reset.origin.y + reset.size.height <= card.origin.y + card.size.height,
+                "scrolling reveals the column reset: {reset:?} vs {card:?}"
+            );
+            window.click("settings-reset-columns", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            backend.last_saved().map(|settings| settings.column_widths),
+            Some(ColumnWidths::default())
+        );
+        let list_width = cx.update(|window, _| window.find("list-area").bounds().size.width);
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.settings.column_widths, ColumnWidths::default());
+            let fitted = super::fit_column_widths(ColumnWidths::default(), f32::from(list_width));
+            assert_eq!(
+                view.table.read(cx).col_width(0),
+                Some(px(f32::from(fitted.name)))
+            );
+            assert!(fitted.name < unis_core::NAME_COLUMN_DEFAULT_WIDTH);
+        });
+    }
+
+    #[gpui_kit::test]
     fn keyboard_moves_between_search_and_table(cx: &mut TestAppContext) {
         let (view, cx) = open_view(cx, FakeSource::ok(fixture_apps()), Locale::En);
         cx.run_until_parked();
@@ -6359,6 +6440,9 @@ mod headless_tests {
                 "Copy “Quiet uninstall command”",
             ),
         ];
+        cx.update(|window, _| {
+            assert!(window.try_find("app-details-scroll").is_some());
+        });
         for (id, value, label) in expected {
             cx.update(|window, cx| {
                 assert_eq!(window.find(id).label(), Some(label));

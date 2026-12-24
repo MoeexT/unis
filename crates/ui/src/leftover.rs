@@ -6,7 +6,9 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
-    h_flex, v_flex,
+    h_flex,
+    scroll::ScrollableElement as _,
+    v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -388,14 +390,21 @@ impl LeftoverPreviewView {
             .h_full()
             .min_h_0()
             .max_h_full()
-            .overflow_y_scroll()
-            .gap(metrics::SPACE_3)
-            .child(header)
-            .when(!empty, |this| this.child(selection_bar))
-            .when(empty, |this| {
-                this.child(self.render_empty(strings, &tokens))
-            })
-            .children(groups)
+            .child(
+                v_flex()
+                    .id("leftover-preview-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scrollbar()
+                    .gap(metrics::SPACE_3)
+                    .child(header)
+                    .when(!empty, |this| this.child(selection_bar))
+                    .when(empty, |this| {
+                        this.child(self.render_empty(strings, &tokens))
+                    })
+                    .children(groups),
+            )
     }
 }
 
