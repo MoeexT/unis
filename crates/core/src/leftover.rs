@@ -1,0 +1,1570 @@
+//! Pure leftover rules, snapshot planning and before/after evaluation.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::model::{AppSource, InstallScope, InstalledApp, RegistryHive, RegistryView};
+use crate::snapshot::{
+    RegistryKeyRef, RegistrySnapshotEntry, SnapshotDiff, UninstallSnapshot, diff_snapshots,
+};
+use crate::windows_path::{NormalizedPath, WindowsPathError};
+
+pub const UNINSTALL_REGISTRY_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
+
+/// Standard Windows locations used to decide what may be cleaned automatically.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SystemLocations {
+    pub windows_dir: Option<PathBuf>,
+    pub program_files: Option<PathBuf>,
+    pub program_files_x86: Option<PathBuf>,
+    pub program_data: Option<PathBuf>,
+    pub local_app_data: Option<PathBuf>,
+    pub roaming_app_data: Option<PathBuf>,
+    pub user_profile: Option<PathBuf>,
+    pub documents: Option<PathBuf>,
+    pub desktop: Option<PathBuf>,
+    pub downloads: Option<PathBuf>,
+    pub public_desktop: Option<PathBuf>,
+    pub start_menu: Option<PathBuf>,
+    pub common_start_menu: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeftoverSource {
+    InstallLocation,
+    ApplicationData,
+    Shortcut,
+    UninstallRegistryKey,
+    SoftwareRegistryKey,
+    FileAssociation,
+    ComRegistryKey,
+    Service,
+    StartupEntry,
+    ScheduledTask,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OwnershipEvidence {
+    Unknown,
+    NameMatch,
+    RegisteredInstallLocation,
+    RegisteredUninstallEntry,
+    VerifiedAssociation,
+    UserConfirmed,
+}
+
+impl OwnershipEvidence {
+    fn is_strong(self) -> bool {
+        !matches!(self, Self::Unknown | Self::NameMatch)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeftoverClass {
+    SafeToClean,
+    NeedsReview,
+    Protected,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeftoverReason {
+    RegisteredInstallLocation,
+    OwnedApplicationData,
+    VerifiedShortcut,
+    RegisteredUninstallKey,
+    OwnedSoftwareKey,
+    VerifiedFileAssociation,
+    VerifiedComRegistration,
+    OwnedService,
+    OwnedStartupEntry,
+    OwnedScheduledTask,
+    UserConfirmed,
+    NameMatchRequiresReview,
+    OwnershipUnknown,
+    PathNotObserved,
+    OutsideAllowedRoots,
+    SourceTargetMismatch,
+    NotAShortcut,
+    ProtectedRoot,
+    ProtectedSystemDirectory,
+    ProtectedUserDirectory,
+    ProtectedApplicationData,
+    ReparsePoint,
+    NestedReparsePoint,
+    InvalidPath,
+    InvalidRegistryPath,
+    ProtectedRegistryRoot,
+    RegistryScopeNotAllowed,
+    InvalidStartupValueName,
+}
+
+/// A filesystem or registry object a cleanup could target.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LeftoverTarget {
+    FileSystem(PathBuf),
+    RegistryKey(RegistryKeyRef),
+    RegistryValue { key: RegistryKeyRef, name: String },
+}
+
+impl LeftoverTarget {
+    pub fn sort_key(&self) -> String {
+        match self {
+            Self::FileSystem(path) => NormalizedPath::parse(path)
+                .map(|path| format!("fs:{}", path.as_str()))
+                .unwrap_or_else(|_| format!("fs:{}", path.to_string_lossy().to_lowercase())),
+            Self::RegistryKey(key) => format!(
+                "reg:{}",
+                key.key_id().unwrap_or_else(|| key.path.to_lowercase())
+            ),
+            Self::RegistryValue { key, name } => format!(
+                "reg:{}:{}",
+                key.key_id().unwrap_or_else(|| key.path.to_lowercase()),
+                name.to_lowercase()
+            ),
+        }
+    }
+}
+
+/// Reparse-point observations gathered without following links.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PathFacts {
+    pub is_reparse_point: bool,
+    pub contains_reparse_point: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeftoverCandidate {
+    pub target: LeftoverTarget,
+    pub source: LeftoverSource,
+    pub ownership: OwnershipEvidence,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_facts: Option<PathFacts>,
+}
+
+impl LeftoverCandidate {
+    pub fn filesystem(
+        path: impl Into<PathBuf>,
+        source: LeftoverSource,
+        ownership: OwnershipEvidence,
+        facts: PathFacts,
+    ) -> Self {
+        Self {
+            target: LeftoverTarget::FileSystem(path.into()),
+            source,
+            ownership,
+            path_facts: Some(facts),
+        }
+    }
+
+    pub fn registry_key(
+        key: RegistryKeyRef,
+        source: LeftoverSource,
+        ownership: OwnershipEvidence,
+    ) -> Self {
+        Self {
+            target: LeftoverTarget::RegistryKey(key),
+            source,
+            ownership,
+            path_facts: None,
+        }
+    }
+
+    pub fn registry_value(
+        key: RegistryKeyRef,
+        name: impl Into<String>,
+        source: LeftoverSource,
+        ownership: OwnershipEvidence,
+    ) -> Self {
+        Self {
+            target: LeftoverTarget::RegistryValue {
+                key,
+                name: name.into(),
+            },
+            source,
+            ownership,
+            path_facts: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClassifiedLeftover {
+    pub candidate: LeftoverCandidate,
+    pub classification: LeftoverClass,
+    pub reason: LeftoverReason,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SnapshotPlan {
+    #[serde(default)]
+    pub paths: Vec<PathSnapshotRoot>,
+    #[serde(default)]
+    pub registry: Vec<RegistrySnapshotRoot>,
+}
+
+impl SnapshotPlan {
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty() && self.registry.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathSnapshotRoot {
+    pub path: PathBuf,
+    pub normalized_path: NormalizedPath,
+    pub source: LeftoverSource,
+    pub ownership: OwnershipEvidence,
+}
+
+impl PathSnapshotRoot {
+    pub fn new(
+        path: impl Into<PathBuf>,
+        source: LeftoverSource,
+        ownership: OwnershipEvidence,
+    ) -> Result<Self, WindowsPathError> {
+        let path = path.into();
+        let normalized_path = NormalizedPath::parse(&path)?;
+        Ok(Self {
+            path,
+            normalized_path,
+            source,
+            ownership,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegistrySnapshotRoot {
+    pub key: RegistryKeyRef,
+    pub source: LeftoverSource,
+    pub ownership: OwnershipEvidence,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeftoverReport {
+    pub app_id: String,
+    pub app_name: String,
+    pub items: Vec<ClassifiedLeftover>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<SnapshotDiff>,
+}
+
+impl LeftoverReport {
+    pub fn count(&self, classification: LeftoverClass) -> usize {
+        self.items
+            .iter()
+            .filter(|item| item.classification == classification)
+            .count()
+    }
+}
+
+/// Classify one candidate against the safety rules.
+pub fn classify_leftover(
+    candidate: LeftoverCandidate,
+    locations: &SystemLocations,
+) -> ClassifiedLeftover {
+    let verdict = match &candidate.target {
+        LeftoverTarget::FileSystem(path) => classify_filesystem(&candidate, path, locations),
+        LeftoverTarget::RegistryKey(key) => classify_registry(&candidate, key, None, locations),
+        LeftoverTarget::RegistryValue { key, name } => {
+            classify_registry(&candidate, key, Some(name), locations)
+        }
+    };
+    ClassifiedLeftover {
+        candidate,
+        classification: verdict.classification,
+        reason: verdict.reason,
+    }
+}
+
+/// Build the file and registry roots worth observing before and after uninstalling.
+pub fn build_snapshot_plan(app: &InstalledApp, locations: &SystemLocations) -> SnapshotPlan {
+    let mut plan = SnapshotPlan::default();
+
+    if let Some(path) = &app.install_location {
+        add_path_root(
+            &mut plan,
+            path.clone(),
+            LeftoverSource::InstallLocation,
+            OwnershipEvidence::RegisteredInstallLocation,
+            locations,
+        );
+    }
+
+    match &app.source {
+        AppSource::Registry { hive, view, key } => {
+            add_uninstall_registry_root(
+                &mut plan,
+                *hive,
+                *view,
+                key,
+                OwnershipEvidence::RegisteredUninstallEntry,
+            );
+        }
+        AppSource::Msi { product_code } => {
+            let (hives, views) = match app.install_scope {
+                InstallScope::Machine => (
+                    &[RegistryHive::LocalMachine][..],
+                    &[RegistryView::Registry64, RegistryView::Registry32][..],
+                ),
+                InstallScope::CurrentUser => (
+                    &[RegistryHive::CurrentUser][..],
+                    &[RegistryView::Registry64][..],
+                ),
+            };
+            for hive in hives {
+                for view in views {
+                    add_uninstall_registry_root(
+                        &mut plan,
+                        *hive,
+                        *view,
+                        product_code,
+                        OwnershipEvidence::RegisteredUninstallEntry,
+                    );
+                }
+            }
+        }
+    }
+
+    if is_guessable_folder_name(&app.name) {
+        for base in [
+            locations.local_app_data.as_ref(),
+            locations.roaming_app_data.as_ref(),
+            locations.program_data.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let candidate = base.join(app.name.trim());
+            add_path_root(
+                &mut plan,
+                candidate,
+                LeftoverSource::ApplicationData,
+                OwnershipEvidence::NameMatch,
+                locations,
+            );
+        }
+    }
+
+    plan
+}
+
+/// Combine snapshot observations and caller-supplied candidates into a report.
+pub fn evaluate_leftover_snapshots(
+    app: &InstalledApp,
+    plan: &SnapshotPlan,
+    locations: &SystemLocations,
+    before: Option<&UninstallSnapshot>,
+    after: &UninstallSnapshot,
+    extra_candidates: &[LeftoverCandidate],
+) -> LeftoverReport {
+    let mut candidates = Vec::new();
+
+    for root in &plan.paths {
+        let Some(entry) = after.files.get(&root.normalized_path) else {
+            continue;
+        };
+        let contains_reparse_point = after.files.iter().any(|(path, observed)| {
+            path != &root.normalized_path
+                && root.normalized_path.is_same_or_ancestor_of(path)
+                && observed.reparse_point
+        });
+        candidates.push(LeftoverCandidate::filesystem(
+            root.path.clone(),
+            root.source,
+            root.ownership,
+            PathFacts {
+                is_reparse_point: entry.reparse_point,
+                contains_reparse_point,
+            },
+        ));
+    }
+
+    for root in &plan.registry {
+        let Some(key_id) = root.key.key_id() else {
+            continue;
+        };
+        if after
+            .registry
+            .get(&key_id)
+            .is_some_and(RegistrySnapshotEntry::is_key)
+        {
+            candidates.push(LeftoverCandidate::registry_key(
+                root.key.clone(),
+                root.source,
+                root.ownership,
+            ));
+        }
+    }
+
+    candidates.extend(extra_candidates.iter().cloned());
+
+    let mut seen = HashSet::new();
+    let mut items: Vec<ClassifiedLeftover> = candidates
+        .into_iter()
+        .filter(|candidate| seen.insert(candidate.target.sort_key()))
+        .map(|candidate| classify_leftover(candidate, locations))
+        .collect();
+    items.sort_by(|left, right| {
+        left.candidate
+            .target
+            .sort_key()
+            .cmp(&right.candidate.target.sort_key())
+    });
+
+    LeftoverReport {
+        app_id: app.id.clone(),
+        app_name: app.name.clone(),
+        items,
+        diff: before.map(|before| diff_snapshots(before, after)),
+    }
+}
+
+struct Verdict {
+    classification: LeftoverClass,
+    reason: LeftoverReason,
+}
+
+fn safe(reason: LeftoverReason) -> Verdict {
+    Verdict {
+        classification: LeftoverClass::SafeToClean,
+        reason,
+    }
+}
+
+fn needs_review(reason: LeftoverReason) -> Verdict {
+    Verdict {
+        classification: LeftoverClass::NeedsReview,
+        reason,
+    }
+}
+
+fn protected(reason: LeftoverReason) -> Verdict {
+    Verdict {
+        classification: LeftoverClass::Protected,
+        reason,
+    }
+}
+
+fn weak_ownership_reason(ownership: OwnershipEvidence) -> LeftoverReason {
+    match ownership {
+        OwnershipEvidence::NameMatch => LeftoverReason::NameMatchRequiresReview,
+        _ => LeftoverReason::OwnershipUnknown,
+    }
+}
+
+fn classify_filesystem(
+    candidate: &LeftoverCandidate,
+    path: &Path,
+    locations: &SystemLocations,
+) -> Verdict {
+    let Ok(normalized) = NormalizedPath::parse(path) else {
+        return protected(LeftoverReason::InvalidPath);
+    };
+    let Some(facts) = candidate.path_facts else {
+        return needs_review(LeftoverReason::PathNotObserved);
+    };
+    if facts.is_reparse_point {
+        return protected(LeftoverReason::ReparsePoint);
+    }
+    if facts.contains_reparse_point {
+        return protected(LeftoverReason::NestedReparsePoint);
+    }
+    if let Some(reason) = protected_filesystem_reason(&normalized, candidate.source, locations) {
+        return protected(reason);
+    }
+    if candidate.ownership == OwnershipEvidence::UserConfirmed {
+        return safe(LeftoverReason::UserConfirmed);
+    }
+
+    let strong = candidate.ownership.is_strong();
+    match candidate.source {
+        LeftoverSource::InstallLocation => {
+            if strong {
+                safe(LeftoverReason::RegisteredInstallLocation)
+            } else {
+                needs_review(weak_ownership_reason(candidate.ownership))
+            }
+        }
+        LeftoverSource::ApplicationData => {
+            if !is_application_root(&normalized, locations) {
+                return needs_review(LeftoverReason::OutsideAllowedRoots);
+            }
+            if strong {
+                safe(LeftoverReason::OwnedApplicationData)
+            } else {
+                needs_review(weak_ownership_reason(candidate.ownership))
+            }
+        }
+        LeftoverSource::Shortcut => {
+            if !is_shortcut_root(&normalized, locations) {
+                return needs_review(LeftoverReason::OutsideAllowedRoots);
+            }
+            if !normalized.as_str().ends_with(".lnk") || normalized.file_name().is_none() {
+                return needs_review(LeftoverReason::NotAShortcut);
+            }
+            if strong {
+                safe(LeftoverReason::VerifiedShortcut)
+            } else {
+                needs_review(weak_ownership_reason(candidate.ownership))
+            }
+        }
+        LeftoverSource::ScheduledTask => {
+            if !is_scheduled_task_path(&normalized, locations) {
+                return needs_review(LeftoverReason::OutsideAllowedRoots);
+            }
+            if strong {
+                safe(LeftoverReason::OwnedScheduledTask)
+            } else {
+                needs_review(weak_ownership_reason(candidate.ownership))
+            }
+        }
+        _ => needs_review(LeftoverReason::SourceTargetMismatch),
+    }
+}
+
+fn classify_registry(
+    candidate: &LeftoverCandidate,
+    key: &RegistryKeyRef,
+    value_name: Option<&str>,
+    _locations: &SystemLocations,
+) -> Verdict {
+    let Some(normalized) = key.normalized_path() else {
+        return protected(LeftoverReason::InvalidRegistryPath);
+    };
+    let protected_key = is_protected_registry_path(&normalized);
+    let allowed_startup_value = value_name.is_some_and(|name| !name.trim().is_empty())
+        && candidate.source == LeftoverSource::StartupEntry
+        && is_startup_run_key(&normalized);
+    if protected_key && !allowed_startup_value {
+        return protected(LeftoverReason::ProtectedRegistryRoot);
+    }
+    if normalized.split('\\').count() < 2 {
+        return protected(LeftoverReason::ProtectedRegistryRoot);
+    }
+    if candidate.ownership == OwnershipEvidence::UserConfirmed {
+        return safe(LeftoverReason::UserConfirmed);
+    }
+
+    let strong = candidate.ownership.is_strong();
+    let scope = match candidate.source {
+        LeftoverSource::UninstallRegistryKey if value_name.is_none() => {
+            is_uninstall_key(&normalized).then_some(LeftoverReason::RegisteredUninstallKey)
+        }
+        LeftoverSource::SoftwareRegistryKey if value_name.is_none() => {
+            is_app_software_key(&normalized).then_some(LeftoverReason::OwnedSoftwareKey)
+        }
+        LeftoverSource::FileAssociation if value_name.is_none() => {
+            is_classes_key(&normalized).then_some(LeftoverReason::VerifiedFileAssociation)
+        }
+        LeftoverSource::ComRegistryKey if value_name.is_none() => {
+            is_com_key(&normalized).then_some(LeftoverReason::VerifiedComRegistration)
+        }
+        LeftoverSource::Service if value_name.is_none() => {
+            is_service_key(key, &normalized).then_some(LeftoverReason::OwnedService)
+        }
+        LeftoverSource::StartupEntry if value_name.is_some() => {
+            let name = value_name.unwrap_or_default();
+            if name.trim().is_empty() {
+                return needs_review(LeftoverReason::InvalidStartupValueName);
+            }
+            is_startup_run_key(&normalized).then_some(LeftoverReason::OwnedStartupEntry)
+        }
+        _ => None,
+    };
+    let Some(safe_reason) = scope else {
+        return needs_review(LeftoverReason::RegistryScopeNotAllowed);
+    };
+    if strong {
+        safe(safe_reason)
+    } else {
+        needs_review(weak_ownership_reason(candidate.ownership))
+    }
+}
+
+fn protected_filesystem_reason(
+    path: &NormalizedPath,
+    source: LeftoverSource,
+    locations: &SystemLocations,
+) -> Option<LeftoverReason> {
+    if path.is_filesystem_root() {
+        return Some(LeftoverReason::ProtectedRoot);
+    }
+
+    if let Some(windows) = normalize_location(locations.windows_dir.as_deref())
+        && windows.is_same_or_ancestor_of(path)
+        && !(source == LeftoverSource::ScheduledTask && is_scheduled_task_path(path, locations))
+    {
+        return Some(LeftoverReason::ProtectedSystemDirectory);
+    }
+
+    for directory in [
+        locations.user_profile.as_deref(),
+        locations.documents.as_deref(),
+        locations.desktop.as_deref(),
+        locations.downloads.as_deref(),
+        locations.public_desktop.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if normalize_location(Some(directory)).is_some_and(|root| root == *path) {
+            return Some(LeftoverReason::ProtectedUserDirectory);
+        }
+    }
+
+    for directory in [
+        locations.program_files.as_deref(),
+        locations.program_files_x86.as_deref(),
+        locations.program_data.as_deref(),
+        locations.local_app_data.as_deref(),
+        locations.roaming_app_data.as_deref(),
+        locations.start_menu.as_deref(),
+        locations.common_start_menu.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if normalize_location(Some(directory)).is_some_and(|root| root == *path) {
+            return Some(LeftoverReason::ProtectedRoot);
+        }
+    }
+
+    if let Some(root) = locations
+        .program_files
+        .as_deref()
+        .and_then(|base| join_relative(base, "Common Files"))
+        && root == *path
+    {
+        return Some(LeftoverReason::ProtectedRoot);
+    }
+    if let Some(root) = locations
+        .program_files_x86
+        .as_deref()
+        .and_then(|base| join_relative(base, "Common Files"))
+        && root == *path
+    {
+        return Some(LeftoverReason::ProtectedRoot);
+    }
+
+    for (base, relative, reason) in [
+        (
+            locations.local_app_data.as_deref(),
+            "Programs",
+            LeftoverReason::ProtectedRoot,
+        ),
+        (
+            locations.local_app_data.as_deref(),
+            "Microsoft",
+            LeftoverReason::ProtectedRoot,
+        ),
+        (
+            locations.local_app_data.as_deref(),
+            "Packages",
+            LeftoverReason::ProtectedRoot,
+        ),
+        (
+            locations.local_app_data.as_deref(),
+            "unis",
+            LeftoverReason::ProtectedApplicationData,
+        ),
+        (
+            locations.roaming_app_data.as_deref(),
+            "Microsoft",
+            LeftoverReason::ProtectedRoot,
+        ),
+        (
+            locations.roaming_app_data.as_deref(),
+            "unis",
+            LeftoverReason::ProtectedApplicationData,
+        ),
+        (
+            locations.program_data.as_deref(),
+            "Microsoft",
+            LeftoverReason::ProtectedRoot,
+        ),
+        (
+            locations.program_data.as_deref(),
+            "Packages",
+            LeftoverReason::ProtectedRoot,
+        ),
+    ] {
+        if let Some(root) = base.and_then(|base| join_relative(base, relative)) {
+            let is_match = if reason == LeftoverReason::ProtectedApplicationData {
+                root.is_same_or_ancestor_of(path)
+            } else {
+                root == *path
+            };
+            if is_match {
+                return Some(reason);
+            }
+        }
+    }
+
+    None
+}
+
+fn is_application_root(path: &NormalizedPath, locations: &SystemLocations) -> bool {
+    [
+        locations.program_files.as_deref(),
+        locations.program_files_x86.as_deref(),
+        locations.program_data.as_deref(),
+        locations.local_app_data.as_deref(),
+        locations.roaming_app_data.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|root| {
+        normalize_location(Some(root)).is_some_and(|root| root.is_same_or_ancestor_of(path))
+    })
+}
+
+fn is_shortcut_root(path: &NormalizedPath, locations: &SystemLocations) -> bool {
+    [
+        locations.desktop.as_deref(),
+        locations.public_desktop.as_deref(),
+        locations.start_menu.as_deref(),
+        locations.common_start_menu.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|root| {
+        normalize_location(Some(root)).is_some_and(|root| root.is_same_or_ancestor_of(path))
+    })
+}
+
+fn is_scheduled_task_path(path: &NormalizedPath, locations: &SystemLocations) -> bool {
+    let Some(windows) = normalize_location(locations.windows_dir.as_deref()) else {
+        return false;
+    };
+    let Some(tasks_root) = join_normalized(&windows, r"System32\Tasks") else {
+        return false;
+    };
+    if !tasks_root.is_strict_ancestor_of(path) {
+        return false;
+    }
+    let Some(relative) = path
+        .as_str()
+        .strip_prefix(&format!("{}\\", tasks_root.as_str()))
+    else {
+        return false;
+    };
+    !relative
+        .split('\\')
+        .next()
+        .is_some_and(|first| first == "microsoft")
+}
+
+fn normalize_location(path: Option<&Path>) -> Option<NormalizedPath> {
+    path.and_then(|path| NormalizedPath::parse(path).ok())
+}
+
+fn join_relative(base: &Path, relative: &str) -> Option<NormalizedPath> {
+    join_normalized(&normalize_location(Some(base))?, relative)
+}
+
+fn join_normalized(base: &NormalizedPath, relative: &str) -> Option<NormalizedPath> {
+    let base = base.as_str().trim_end_matches('\\');
+    NormalizedPath::parse_str(&format!(r"{base}\{relative}")).ok()
+}
+
+fn is_protected_registry_path(path: &str) -> bool {
+    matches!(
+        path,
+        "software"
+            | "software\\microsoft"
+            | "software\\microsoft\\windows"
+            | "software\\microsoft\\windows\\currentversion"
+            | "software\\microsoft\\windows\\currentversion\\uninstall"
+            | "software\\microsoft\\windows\\currentversion\\run"
+            | "software\\microsoft\\windows\\currentversion\\runonce"
+            | "software\\classes"
+            | "software\\classes\\clsid"
+            | "software\\classes\\interface"
+            | "software\\classes\\appid"
+            | "software\\classes\\typelib"
+            | "software\\classes\\applications"
+            | "software\\wow6432node"
+            | "software\\wow6432node\\microsoft"
+            | "software\\wow6432node\\microsoft\\windows"
+            | "software\\wow6432node\\microsoft\\windows\\currentversion"
+            | "software\\wow6432node\\microsoft\\windows\\currentversion\\uninstall"
+            | "software\\wow6432node\\microsoft\\windows\\currentversion\\run"
+            | "software\\wow6432node\\microsoft\\windows\\currentversion\\runonce"
+            | "software\\wow6432node\\classes"
+            | "software\\wow6432node\\classes\\clsid"
+            | "software\\wow6432node\\classes\\interface"
+            | "software\\wow6432node\\classes\\appid"
+            | "software\\wow6432node\\classes\\typelib"
+            | "software\\wow6432node\\classes\\applications"
+            | "system"
+            | "system\\currentcontrolset"
+            | "system\\currentcontrolset\\services"
+            | "system\\currentcontrolset\\control"
+    ) || is_protected_registry_subtree(path)
+}
+
+fn is_protected_registry_subtree(path: &str) -> bool {
+    [
+        "software\\policies",
+        "software\\wow6432node\\policies",
+        "software\\microsoft\\windows\\currentversion\\policies",
+        "software\\wow6432node\\microsoft\\windows\\currentversion\\policies",
+    ]
+    .iter()
+    .any(|prefix| path == *prefix || path.starts_with(&format!("{prefix}\\")))
+}
+
+fn is_uninstall_key(path: &str) -> bool {
+    [
+        "software\\microsoft\\windows\\currentversion\\uninstall\\",
+        "software\\wow6432node\\microsoft\\windows\\currentversion\\uninstall\\",
+    ]
+    .iter()
+    .any(|prefix| {
+        path.strip_prefix(prefix)
+            .is_some_and(|rest| !rest.is_empty())
+    })
+}
+
+fn is_app_software_key(path: &str) -> bool {
+    let Some(rest) = path
+        .strip_prefix("software\\")
+        .or_else(|| path.strip_prefix("software\\wow6432node\\"))
+    else {
+        return false;
+    };
+    !(rest.is_empty()
+        || rest == "classes"
+        || rest.starts_with("classes\\")
+        || rest == "policies"
+        || rest.starts_with("policies\\")
+        || rest == "microsoft\\windows"
+        || rest.starts_with("microsoft\\windows\\"))
+}
+
+fn is_classes_key(path: &str) -> bool {
+    ["software\\classes\\", "software\\wow6432node\\classes\\"]
+        .iter()
+        .any(|prefix| {
+            path.strip_prefix(prefix)
+                .is_some_and(|rest| !rest.is_empty())
+        })
+}
+
+fn is_com_key(path: &str) -> bool {
+    ["software\\classes\\", "software\\wow6432node\\classes\\"]
+        .iter()
+        .any(|prefix| {
+            path.strip_prefix(prefix).is_some_and(|rest| {
+                ["clsid\\", "interface\\", "appid\\", "typelib\\"]
+                    .iter()
+                    .any(|kind| rest.strip_prefix(kind).is_some_and(|name| !name.is_empty()))
+            })
+        })
+}
+
+fn is_service_key(key: &RegistryKeyRef, path: &str) -> bool {
+    key.hive == RegistryHive::LocalMachine
+        && path
+            .strip_prefix("system\\currentcontrolset\\services\\")
+            .is_some_and(|name| !name.is_empty() && !name.contains('\\'))
+}
+
+fn is_startup_run_key(path: &str) -> bool {
+    matches!(
+        path,
+        "software\\microsoft\\windows\\currentversion\\run"
+            | "software\\microsoft\\windows\\currentversion\\runonce"
+            | "software\\wow6432node\\microsoft\\windows\\currentversion\\run"
+            | "software\\wow6432node\\microsoft\\windows\\currentversion\\runonce"
+    )
+}
+
+fn add_uninstall_registry_root(
+    plan: &mut SnapshotPlan,
+    hive: RegistryHive,
+    view: RegistryView,
+    key_name: &str,
+    ownership: OwnershipEvidence,
+) {
+    if key_name.is_empty() || key_name.contains(['\\', '/', '\0']) || matches!(key_name, "." | "..")
+    {
+        return;
+    }
+    let key = RegistryKeyRef::new(hive, view, format!("{UNINSTALL_REGISTRY_PATH}\\{key_name}"));
+    let Some(key_id) = key.key_id() else {
+        return;
+    };
+    if plan
+        .registry
+        .iter()
+        .any(|root| root.key.key_id().as_deref() == Some(key_id.as_str()))
+    {
+        return;
+    }
+    plan.registry.push(RegistrySnapshotRoot {
+        key,
+        source: LeftoverSource::UninstallRegistryKey,
+        ownership,
+    });
+}
+
+fn add_path_root(
+    plan: &mut SnapshotPlan,
+    path: PathBuf,
+    source: LeftoverSource,
+    ownership: OwnershipEvidence,
+    locations: &SystemLocations,
+) {
+    let Ok(normalized) = NormalizedPath::parse(&path) else {
+        return;
+    };
+    if normalized.is_filesystem_root()
+        || protected_filesystem_reason(&normalized, source, locations).is_some()
+    {
+        return;
+    }
+    if plan.paths.iter().any(|root| {
+        root.normalized_path == normalized
+            || root.normalized_path.is_same_or_ancestor_of(&normalized)
+            || normalized.is_same_or_ancestor_of(&root.normalized_path)
+    }) {
+        return;
+    }
+    plan.paths.push(PathSnapshotRoot {
+        path,
+        normalized_path: normalized,
+        source,
+        ownership,
+    });
+}
+
+fn is_guessable_folder_name(name: &str) -> bool {
+    let name = name.trim();
+    if name.is_empty() || name.contains(['\\', '/', '\0']) || matches!(name, "." | "..") {
+        return false;
+    }
+    !matches!(
+        name.to_lowercase().as_str(),
+        "microsoft"
+            | "windows"
+            | "programs"
+            | "packages"
+            | "common files"
+            | "unis"
+            | "temp"
+            | "system"
+            | "system32"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::snapshot::{FilesystemKind, FilesystemSnapshotEntry, SnapshotTimestamp};
+
+    fn locations() -> SystemLocations {
+        SystemLocations {
+            windows_dir: Some(PathBuf::from(r"C:\Windows")),
+            program_files: Some(PathBuf::from(r"C:\Program Files")),
+            program_files_x86: Some(PathBuf::from(r"C:\Program Files (x86)")),
+            program_data: Some(PathBuf::from(r"C:\ProgramData")),
+            local_app_data: Some(PathBuf::from(r"C:\Users\Contoso\AppData\Local")),
+            roaming_app_data: Some(PathBuf::from(r"C:\Users\Contoso\AppData\Roaming")),
+            user_profile: Some(PathBuf::from(r"C:\Users\Contoso")),
+            documents: Some(PathBuf::from(r"C:\Users\Contoso\Documents")),
+            desktop: Some(PathBuf::from(r"C:\Users\Contoso\Desktop")),
+            downloads: Some(PathBuf::from(r"C:\Users\Contoso\Downloads")),
+            public_desktop: Some(PathBuf::from(r"C:\Users\Public\Desktop")),
+            start_menu: Some(PathBuf::from(
+                r"C:\Users\Contoso\AppData\Roaming\Microsoft\Windows\Start Menu",
+            )),
+            common_start_menu: Some(PathBuf::from(
+                r"C:\ProgramData\Microsoft\Windows\Start Menu",
+            )),
+        }
+    }
+
+    fn key(hive: RegistryHive, path: &str) -> RegistryKeyRef {
+        RegistryKeyRef::new(hive, RegistryView::Registry64, path)
+    }
+
+    fn app(source: AppSource, install_location: Option<&str>, name: &str) -> InstalledApp {
+        InstalledApp {
+            id: "test:app".to_string(),
+            name: name.to_string(),
+            version: Some("1.0".to_string()),
+            publisher: Some("Contoso".to_string()),
+            install_location: install_location.map(PathBuf::from),
+            display_icon: None,
+            uninstall_string: None,
+            quiet_uninstall_string: None,
+            estimated_size_kb: None,
+            install_date: None,
+            source,
+            install_scope: InstallScope::Machine,
+            system_component: false,
+            is_update: false,
+        }
+    }
+
+    fn file_entry(path: &str, reparse_point: bool) -> FilesystemSnapshotEntry {
+        FilesystemSnapshotEntry {
+            path: PathBuf::from(path),
+            normalized_path: NormalizedPath::parse_str(path).expect("valid path"),
+            kind: FilesystemKind::Directory,
+            size: 0,
+            modified: Some(SnapshotTimestamp {
+                seconds: 1,
+                nanos: 0,
+            }),
+            reparse_point,
+        }
+    }
+
+    #[test]
+    fn classifies_install_location_and_application_data() {
+        let locations = locations();
+        let install = LeftoverCandidate::filesystem(
+            r"C:\Program Files\Contoso\App",
+            LeftoverSource::InstallLocation,
+            OwnershipEvidence::RegisteredInstallLocation,
+            PathFacts::default(),
+        );
+        assert_eq!(
+            classify_leftover(install, &locations).classification,
+            LeftoverClass::SafeToClean
+        );
+
+        let custom_install = LeftoverCandidate::filesystem(
+            r"D:\Apps\Contoso",
+            LeftoverSource::InstallLocation,
+            OwnershipEvidence::RegisteredInstallLocation,
+            PathFacts::default(),
+        );
+        assert_eq!(
+            classify_leftover(custom_install, &locations).classification,
+            LeftoverClass::SafeToClean
+        );
+
+        let owned_data = LeftoverCandidate::filesystem(
+            r"C:\Users\Contoso\AppData\Local\Contoso",
+            LeftoverSource::ApplicationData,
+            OwnershipEvidence::VerifiedAssociation,
+            PathFacts::default(),
+        );
+        assert_eq!(
+            classify_leftover(owned_data, &locations).classification,
+            LeftoverClass::SafeToClean
+        );
+
+        let guessed_data = LeftoverCandidate::filesystem(
+            r"C:\Users\Contoso\AppData\Local\Contoso",
+            LeftoverSource::ApplicationData,
+            OwnershipEvidence::NameMatch,
+            PathFacts::default(),
+        );
+        assert_eq!(
+            classify_leftover(guessed_data, &locations).classification,
+            LeftoverClass::NeedsReview
+        );
+
+        let outside_data = LeftoverCandidate::filesystem(
+            r"D:\Portable\Contoso",
+            LeftoverSource::ApplicationData,
+            OwnershipEvidence::VerifiedAssociation,
+            PathFacts::default(),
+        );
+        let verdict = classify_leftover(outside_data, &locations);
+        assert_eq!(verdict.classification, LeftoverClass::NeedsReview);
+        assert_eq!(verdict.reason, LeftoverReason::OutsideAllowedRoots);
+    }
+
+    #[test]
+    fn refuses_protected_roots_system_and_user_directories() {
+        let locations = locations();
+        let cases = [
+            r"C:\",
+            r"C:\Windows",
+            r"C:\Windows\System32\Contoso",
+            r"C:\Program Files",
+            r"C:\Program Files (x86)",
+            r"C:\ProgramData",
+            r"C:\Users\Contoso\AppData\Local",
+            r"C:\Users\Contoso\AppData\Roaming",
+            r"C:\Users\Contoso",
+            r"C:\Users\Contoso\Documents",
+            r"C:\Users\Contoso\Desktop",
+            r"C:\Users\Contoso\Downloads",
+            r"C:\Users\Contoso\AppData\Local\Programs",
+            r"C:\Users\Contoso\AppData\Local\Microsoft",
+            r"C:\Users\Contoso\AppData\Local\unis\backups",
+            r"C:\ProgramData\Microsoft",
+            r"C:\Program Files\Common Files",
+            r"C:\Users\Contoso\AppData\Roaming\Microsoft\Windows\Start Menu",
+        ];
+        for path in cases {
+            let candidate = LeftoverCandidate::filesystem(
+                path,
+                LeftoverSource::InstallLocation,
+                OwnershipEvidence::RegisteredInstallLocation,
+                PathFacts::default(),
+            );
+            let verdict = classify_leftover(candidate, &locations);
+            assert_eq!(verdict.classification, LeftoverClass::Protected, "{path}");
+        }
+    }
+
+    #[test]
+    fn refuses_reparse_points_and_unobserved_paths() {
+        let locations = locations();
+        let link = LeftoverCandidate::filesystem(
+            r"C:\Program Files\Contoso",
+            LeftoverSource::InstallLocation,
+            OwnershipEvidence::RegisteredInstallLocation,
+            PathFacts {
+                is_reparse_point: true,
+                contains_reparse_point: false,
+            },
+        );
+        assert_eq!(
+            classify_leftover(link, &locations).classification,
+            LeftoverClass::Protected
+        );
+
+        let nested = LeftoverCandidate::filesystem(
+            r"C:\Program Files\Contoso",
+            LeftoverSource::InstallLocation,
+            OwnershipEvidence::RegisteredInstallLocation,
+            PathFacts {
+                is_reparse_point: false,
+                contains_reparse_point: true,
+            },
+        );
+        let verdict = classify_leftover(nested, &locations);
+        assert_eq!(verdict.classification, LeftoverClass::Protected);
+        assert_eq!(verdict.reason, LeftoverReason::NestedReparsePoint);
+
+        let mut unobserved = LeftoverCandidate::filesystem(
+            r"C:\Program Files\Contoso",
+            LeftoverSource::InstallLocation,
+            OwnershipEvidence::RegisteredInstallLocation,
+            PathFacts::default(),
+        );
+        unobserved.path_facts = None;
+        assert_eq!(
+            classify_leftover(unobserved, &locations).classification,
+            LeftoverClass::NeedsReview
+        );
+    }
+
+    #[test]
+    fn classifies_shortcuts_and_scheduled_tasks() {
+        let locations = locations();
+        let shortcut = LeftoverCandidate::filesystem(
+            r"C:\Users\Contoso\Desktop\Contoso App.lnk",
+            LeftoverSource::Shortcut,
+            OwnershipEvidence::VerifiedAssociation,
+            PathFacts::default(),
+        );
+        assert_eq!(
+            classify_leftover(shortcut, &locations).classification,
+            LeftoverClass::SafeToClean
+        );
+
+        let wrong_extension = LeftoverCandidate::filesystem(
+            r"C:\Users\Contoso\Desktop\Contoso.exe",
+            LeftoverSource::Shortcut,
+            OwnershipEvidence::VerifiedAssociation,
+            PathFacts::default(),
+        );
+        assert_eq!(
+            classify_leftover(wrong_extension, &locations).reason,
+            LeftoverReason::NotAShortcut
+        );
+
+        let task = LeftoverCandidate::filesystem(
+            r"C:\Windows\System32\Tasks\Contoso\Update",
+            LeftoverSource::ScheduledTask,
+            OwnershipEvidence::VerifiedAssociation,
+            PathFacts::default(),
+        );
+        assert_eq!(
+            classify_leftover(task, &locations).classification,
+            LeftoverClass::SafeToClean
+        );
+
+        let tasks_root = LeftoverCandidate::filesystem(
+            r"C:\Windows\System32\Tasks",
+            LeftoverSource::ScheduledTask,
+            OwnershipEvidence::VerifiedAssociation,
+            PathFacts::default(),
+        );
+        assert_eq!(
+            classify_leftover(tasks_root, &locations).classification,
+            LeftoverClass::Protected
+        );
+
+        let builtin_task = LeftoverCandidate::filesystem(
+            r"C:\Windows\System32\Tasks\Microsoft\Windows\Update",
+            LeftoverSource::ScheduledTask,
+            OwnershipEvidence::VerifiedAssociation,
+            PathFacts::default(),
+        );
+        assert_eq!(
+            classify_leftover(builtin_task, &locations).classification,
+            LeftoverClass::Protected
+        );
+    }
+
+    #[test]
+    fn classifies_registry_scopes_and_shared_roots() {
+        let locations = locations();
+        let uninstall = LeftoverCandidate::registry_key(
+            key(
+                RegistryHive::CurrentUser,
+                r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Contoso",
+            ),
+            LeftoverSource::UninstallRegistryKey,
+            OwnershipEvidence::RegisteredUninstallEntry,
+        );
+        assert_eq!(
+            classify_leftover(uninstall, &locations).classification,
+            LeftoverClass::SafeToClean
+        );
+
+        let uninstall_root = LeftoverCandidate::registry_key(
+            key(
+                RegistryHive::CurrentUser,
+                r"Software\Microsoft\Windows\CurrentVersion\Uninstall",
+            ),
+            LeftoverSource::UninstallRegistryKey,
+            OwnershipEvidence::RegisteredUninstallEntry,
+        );
+        assert_eq!(
+            classify_leftover(uninstall_root, &locations).classification,
+            LeftoverClass::Protected
+        );
+
+        let software = LeftoverCandidate::registry_key(
+            key(RegistryHive::CurrentUser, r"Software\Contoso\App"),
+            LeftoverSource::SoftwareRegistryKey,
+            OwnershipEvidence::VerifiedAssociation,
+        );
+        assert_eq!(
+            classify_leftover(software, &locations).reason,
+            LeftoverReason::OwnedSoftwareKey
+        );
+
+        let association = LeftoverCandidate::registry_key(
+            key(
+                RegistryHive::CurrentUser,
+                r"Software\Classes\Contoso.Document",
+            ),
+            LeftoverSource::FileAssociation,
+            OwnershipEvidence::VerifiedAssociation,
+        );
+        assert_eq!(
+            classify_leftover(association, &locations).classification,
+            LeftoverClass::SafeToClean
+        );
+
+        let com = LeftoverCandidate::registry_key(
+            key(
+                RegistryHive::LocalMachine,
+                r"Software\Classes\CLSID\{01234567-0000-0000-0000-000000000000}",
+            ),
+            LeftoverSource::ComRegistryKey,
+            OwnershipEvidence::VerifiedAssociation,
+        );
+        assert_eq!(
+            classify_leftover(com, &locations).reason,
+            LeftoverReason::VerifiedComRegistration
+        );
+
+        let com_root = LeftoverCandidate::registry_key(
+            key(RegistryHive::LocalMachine, r"Software\Classes\CLSID"),
+            LeftoverSource::ComRegistryKey,
+            OwnershipEvidence::UserConfirmed,
+        );
+        assert_eq!(
+            classify_leftover(com_root, &locations).classification,
+            LeftoverClass::Protected
+        );
+
+        let service = LeftoverCandidate::registry_key(
+            key(
+                RegistryHive::LocalMachine,
+                r"SYSTEM\CurrentControlSet\Services\ContosoSvc",
+            ),
+            LeftoverSource::Service,
+            OwnershipEvidence::VerifiedAssociation,
+        );
+        assert_eq!(
+            classify_leftover(service, &locations).reason,
+            LeftoverReason::OwnedService
+        );
+
+        let wrong_hive_service = LeftoverCandidate::registry_key(
+            key(
+                RegistryHive::CurrentUser,
+                r"SYSTEM\CurrentControlSet\Services\ContosoSvc",
+            ),
+            LeftoverSource::Service,
+            OwnershipEvidence::VerifiedAssociation,
+        );
+        assert_eq!(
+            classify_leftover(wrong_hive_service, &locations).classification,
+            LeftoverClass::NeedsReview
+        );
+
+        let run_key = key(
+            RegistryHive::CurrentUser,
+            r"Software\Microsoft\Windows\CurrentVersion\Run",
+        );
+        let startup = LeftoverCandidate::registry_value(
+            run_key.clone(),
+            "ContosoAgent",
+            LeftoverSource::StartupEntry,
+            OwnershipEvidence::VerifiedAssociation,
+        );
+        assert_eq!(
+            classify_leftover(startup, &locations).reason,
+            LeftoverReason::OwnedStartupEntry
+        );
+
+        let run_key_target = LeftoverCandidate::registry_key(
+            run_key.clone(),
+            LeftoverSource::StartupEntry,
+            OwnershipEvidence::VerifiedAssociation,
+        );
+        assert_eq!(
+            classify_leftover(run_key_target, &locations).classification,
+            LeftoverClass::Protected
+        );
+
+        let empty_startup = LeftoverCandidate::registry_value(
+            run_key,
+            "",
+            LeftoverSource::StartupEntry,
+            OwnershipEvidence::VerifiedAssociation,
+        );
+        assert_eq!(
+            classify_leftover(empty_startup, &locations).classification,
+            LeftoverClass::Protected
+        );
+
+        let policy = LeftoverCandidate::registry_key(
+            key(RegistryHive::LocalMachine, r"Software\Policies\Contoso"),
+            LeftoverSource::SoftwareRegistryKey,
+            OwnershipEvidence::UserConfirmed,
+        );
+        assert_eq!(
+            classify_leftover(policy, &locations).classification,
+            LeftoverClass::Protected
+        );
+    }
+
+    #[test]
+    fn user_confirmation_never_overrides_protected_boundaries() {
+        let locations = locations();
+        let system = LeftoverCandidate::filesystem(
+            r"C:\Windows\Contoso",
+            LeftoverSource::ApplicationData,
+            OwnershipEvidence::UserConfirmed,
+            PathFacts::default(),
+        );
+        assert_eq!(
+            classify_leftover(system, &locations).classification,
+            LeftoverClass::Protected
+        );
+
+        let custom = LeftoverCandidate::filesystem(
+            r"D:\Custom\Contoso",
+            LeftoverSource::ApplicationData,
+            OwnershipEvidence::UserConfirmed,
+            PathFacts::default(),
+        );
+        assert_eq!(
+            classify_leftover(custom, &locations).classification,
+            LeftoverClass::SafeToClean
+        );
+
+        let registry = LeftoverCandidate::registry_key(
+            key(RegistryHive::CurrentUser, r"Software\Contoso\Custom"),
+            LeftoverSource::SoftwareRegistryKey,
+            OwnershipEvidence::UserConfirmed,
+        );
+        assert_eq!(
+            classify_leftover(registry, &locations).classification,
+            LeftoverClass::SafeToClean
+        );
+
+        let registry_root = LeftoverCandidate::registry_key(
+            key(RegistryHive::CurrentUser, r"Software"),
+            LeftoverSource::SoftwareRegistryKey,
+            OwnershipEvidence::UserConfirmed,
+        );
+        assert_eq!(
+            classify_leftover(registry_root, &locations).classification,
+            LeftoverClass::Protected
+        );
+    }
+
+    #[test]
+    fn builds_snapshot_plan_with_deduplication_and_protected_root_filtering() {
+        let locations = locations();
+        let registry_app = app(
+            AppSource::Registry {
+                hive: RegistryHive::LocalMachine,
+                view: RegistryView::Registry64,
+                key: "Contoso".to_string(),
+            },
+            Some(r"C:\Users\Contoso\AppData\Local\Contoso"),
+            "Contoso",
+        );
+
+        let plan = build_snapshot_plan(&registry_app, &locations);
+
+        assert_eq!(plan.paths.len(), 3);
+        assert!(plan.paths.iter().any(|root| {
+            root.source == LeftoverSource::InstallLocation
+                && root.normalized_path.as_str() == r"c:\users\contoso\appdata\local\contoso"
+        }));
+        assert_eq!(
+            plan.paths
+                .iter()
+                .filter(|root| root.normalized_path.as_str()
+                    == r"c:\users\contoso\appdata\local\contoso")
+                .count(),
+            1
+        );
+        assert_eq!(plan.registry.len(), 1);
+        assert_eq!(
+            plan.registry[0].key.key_id().as_deref(),
+            Some("hklm:64:key:software\\microsoft\\windows\\currentversion\\uninstall\\contoso")
+        );
+
+        let protected_install = app(
+            AppSource::Registry {
+                hive: RegistryHive::CurrentUser,
+                view: RegistryView::Registry64,
+                key: "Contoso".to_string(),
+            },
+            Some(r"C:\Windows\System32\Contoso"),
+            "Microsoft",
+        );
+        let plan = build_snapshot_plan(&protected_install, &locations);
+        assert!(plan.paths.is_empty());
+    }
+
+    #[test]
+    fn msi_plan_checks_both_machine_registry_views() {
+        let locations = locations();
+        let product_code = "{ABCDEF01-2345-6789-ABCD-EF0123456789}";
+        let machine = app(
+            AppSource::Msi {
+                product_code: product_code.to_string(),
+            },
+            None,
+            "Contoso MSI",
+        );
+        let plan = build_snapshot_plan(&machine, &locations);
+        assert_eq!(plan.registry.len(), 2);
+        assert!(
+            plan.registry
+                .iter()
+                .any(|root| root.key.view == RegistryView::Registry64)
+        );
+        assert!(
+            plan.registry
+                .iter()
+                .any(|root| root.key.view == RegistryView::Registry32)
+        );
+
+        let mut user = machine.clone();
+        user.install_scope = InstallScope::CurrentUser;
+        let plan = build_snapshot_plan(&user, &locations);
+        assert_eq!(plan.registry.len(), 1);
+        assert_eq!(plan.registry[0].key.hive, RegistryHive::CurrentUser);
+    }
+
+    #[test]
+    fn evaluates_snapshots_for_leftovers_and_nested_reparse_points() {
+        let locations = locations();
+        let registry_key = RegistryKeyRef::new(
+            RegistryHive::CurrentUser,
+            RegistryView::Registry64,
+            r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Contoso",
+        );
+        let snapshot_app = app(
+            AppSource::Registry {
+                hive: RegistryHive::CurrentUser,
+                view: RegistryView::Registry64,
+                key: "Contoso".to_string(),
+            },
+            Some(r"C:\Program Files\Contoso"),
+            "Contoso",
+        );
+        let plan = SnapshotPlan {
+            paths: vec![
+                PathSnapshotRoot::new(
+                    r"C:\Program Files\Contoso",
+                    LeftoverSource::InstallLocation,
+                    OwnershipEvidence::RegisteredInstallLocation,
+                )
+                .expect("root"),
+            ],
+            registry: vec![RegistrySnapshotRoot {
+                key: registry_key.clone(),
+                source: LeftoverSource::UninstallRegistryKey,
+                ownership: OwnershipEvidence::RegisteredUninstallEntry,
+            }],
+        };
+
+        let mut before = UninstallSnapshot::default();
+        before.files.insert(
+            NormalizedPath::parse_str(r"C:\Program Files\Contoso\app.exe").expect("path"),
+            file_entry(r"C:\Program Files\Contoso\app.exe", false),
+        );
+
+        let mut after = UninstallSnapshot::default();
+        for path in [
+            r"C:\Program Files\Contoso",
+            r"C:\Program Files\Contoso\link",
+        ] {
+            let entry = file_entry(path, path.ends_with("link"));
+            after.files.insert(entry.normalized_path.clone(), entry);
+        }
+        let reg_entry = RegistrySnapshotEntry::key(
+            registry_key.hive,
+            registry_key.view,
+            registry_key.path.clone(),
+        );
+        after
+            .registry
+            .insert(reg_entry.id().expect("id"), reg_entry);
+
+        let report = evaluate_leftover_snapshots(
+            &snapshot_app,
+            &plan,
+            &locations,
+            Some(&before),
+            &after,
+            &[],
+        );
+
+        assert_eq!(report.items.len(), 2);
+        assert_eq!(report.count(LeftoverClass::Protected), 1);
+        assert_eq!(report.count(LeftoverClass::SafeToClean), 1);
+        assert_eq!(report.diff.expect("diff").removed_files.len(), 1);
+    }
+}

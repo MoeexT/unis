@@ -6,6 +6,7 @@
 pub mod elevation;
 pub mod icons;
 pub mod inventory;
+pub mod leftover;
 pub mod uninstall;
 
 pub use elevation::{ELEVATED_FLAG, run_elevated_request, run_elevated_request_with};
@@ -14,6 +15,11 @@ pub use icons::{
 };
 pub use inventory::{
     installed_apps_from_entries, installed_apps_from_sources, list_installed, list_installed_from,
+};
+pub use leftover::{
+    LeftoverSnapshotSession, capture_after_snapshot, capture_after_snapshot_with,
+    capture_leftover_session, capture_leftover_session_with, compare_leftover_snapshots,
+    evaluate_captured_leftovers, leftover_snapshot_plan, leftover_snapshot_plan_with,
 };
 pub use uninstall::{
     NoopUninstallObserver, UninstallObserver, execute_uninstall, plan_uninstall, resolve_target,

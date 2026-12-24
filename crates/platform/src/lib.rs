@@ -5,9 +5,11 @@
 
 pub mod elevation;
 pub mod icons;
+pub mod locations;
 pub mod msi;
 pub mod process;
 pub mod registry;
+pub mod snapshot;
 
 pub use elevation::{
     ElevatedRunOutcome, ElevationBroker, PendingElevationFiles, WindowsElevationBroker,
@@ -19,12 +21,14 @@ pub use icons::{
     FileIconCache, IconCache, IconExtractor, IconImage, WindowsIconExtractor,
     default_icon_cache_dir, icon_cache_dir_with,
 };
+pub use locations::current_system_locations;
 pub use msi::{MsiProduct, MsiProductSource, WindowsMsiProducts};
 pub use process::{
     NoopProcessObserver, ProcessObserver, ProcessRunOutcome, ProcessRunner, ProcessSpec,
     TimeoutDecision, WindowsProcessRunner,
 };
 pub use registry::{UninstallEntry, UninstallRegistry, WindowsRegistry};
+pub use snapshot::{SnapshotLimits, SnapshotSource, WindowsSnapshotSource};
 
 /// Whether this build targets Windows.
 pub const IS_WINDOWS: bool = cfg!(target_os = "windows");
@@ -68,6 +72,14 @@ pub enum PlatformError {
     IconInvalid,
     #[error("the icon cache could not be read or written")]
     IconCache,
+    #[error("the snapshot could not read the filesystem")]
+    SnapshotIo,
+    #[error("the snapshot exceeded its safety limit")]
+    SnapshotTooLarge,
+    #[error("a snapshot root is invalid or too broad")]
+    SnapshotInvalidRoot,
+    #[error("the snapshot contained data that could not be decoded safely")]
+    SnapshotInvalidData,
 }
 
 #[cfg(windows)]

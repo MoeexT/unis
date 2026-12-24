@@ -55,12 +55,13 @@ typos
 
 ### 单元测试（`unis-core`）
 
-- 覆盖 `UninstallString` / `QuietUninstallString` 解析、MSI ProductCode 提取、注册表路径与 64/32 视图规则、残留规则匹配、快照差异、备份清单与状态机。
+- 覆盖 `UninstallString` / `QuietUninstallString` 解析、MSI ProductCode 提取、注册表路径与 64/32 视图规则；Windows 路径规范化与拒绝边界；受保护路径、重解析点、白名单来源与归属证据的残留分类；快照计划去重、文件与注册表快照差异。
 - 夹具放在 `fixtures/`，使用虚构名称（Contoso）与合成数据，不含真实机器信息。
 
 ### 平台层测试（`unis-platform`）
 
 - 通过 trait 注入内存注册表、临时目录与假进程；不在单元测试里写真实注册表或删真实文件。
+- 文件快照在临时目录中验证嵌套文件、缺失根、条目/深度上限，以及目录 junction 不被跟随；注册表快照的真实读取只放在下方实机测试清单中。
 - 需要真实系统调用的测试标 `#[ignore]`，登记到下方"实机测试清单"。
 - 沙箱约定：测试通过 `UNIS_SANDBOX_ROOT` 把设置、日志、备份与 IPC 目录重定向到临时目录；`UNIS_DISPOSABLE_MACHINE=1` 是运行真实安装/卸载/删除测试的开关。
 
@@ -72,6 +73,7 @@ typos
 - 真实 MSI 产品只读枚举（`unis_platform::msi::system::tests::enumerates_real_msi_products`）
 - 真实 EXE 卸载器的交互/静默路径与 UAC 取消
 - 真实注册表 64/32 视图枚举与 HKLM/HKCU 卸载项读取
+- 真实注册表只读快照读取（`unis_platform::snapshot::tests::captures_real_registry_key`）
 - 真实文件删除（长路径、只读、junction/symlink 拒绝）与还原
 - Restart Manager 占用检测
 - 提权助手白名单与拒绝路径
