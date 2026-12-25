@@ -8,7 +8,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, FocusTrapElement as _, Icon, SelectionKey, Sizable as _,
-    Theme, ThemeMode, TitleBar,
+    TITLE_BAR_HEIGHT, Theme, ThemeMode, TitleBar,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     clipboard::Clipboard,
@@ -874,6 +874,9 @@ impl InventoryView {
     }
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal.is_some() {
+            return;
+        }
         self.modal = Some(Modal::Settings);
         self.modal_focus.focus(window, cx);
         cx.notify();
@@ -1714,6 +1717,7 @@ impl InventoryView {
                             Button::new("language-toggle")
                                 .ghost()
                                 .xsmall()
+                                .disabled(self.modal.is_some())
                                 .label(strings.switch_language_short.clone())
                                 .tooltip(strings.switch_language.clone())
                                 .accessibility_label(strings.switch_language.clone())
@@ -1725,6 +1729,7 @@ impl InventoryView {
                             Button::new("theme-toggle")
                                 .ghost()
                                 .small()
+                                .disabled(self.modal.is_some())
                                 .icon(theme_icon)
                                 .tooltip(strings.toggle_theme.clone())
                                 .accessibility_label(strings.toggle_theme.clone())
@@ -1736,6 +1741,7 @@ impl InventoryView {
                             Button::new("open-settings")
                                 .ghost()
                                 .small()
+                                .disabled(self.modal.is_some())
                                 .icon(IconName::Settings)
                                 .tooltip(strings.settings_tooltip.clone())
                                 .accessibility_label(strings.settings.clone())
@@ -2551,9 +2557,10 @@ impl InventoryView {
                 .track_focus(&self.modal_focus)
                 .key_context("UnisModal")
                 .absolute()
-                .top_0()
+                .top(TITLE_BAR_HEIGHT)
                 .left_0()
-                .size_full()
+                .right_0()
+                .bottom_0()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -7712,6 +7719,92 @@ mod headless_tests {
         cx.update(|window, cx| window.render_frame(cx));
         cx.update(|window, _| {
             assert!(window.try_find("uninstall-progress-pid").is_some());
+        });
+    }
+
+    fn assert_dialog_keeps_title_bar_clear(window: &mut gpui_kit::Window, label: &str) {
+        let title_bar = window.find("title-bar").bounds();
+        let backdrop = window.find("modal-backdrop").bounds();
+        let card = window.find("modal-card").bounds();
+        let title_bottom = title_bar.origin.y + title_bar.size.height;
+        assert!(
+            title_bar.size.height > px(0.),
+            "title bar is not laid out at {label}"
+        );
+        assert!(
+            backdrop.origin.y + px(0.5) >= title_bottom,
+            "modal backdrop covers the title bar at {label}: backdrop {backdrop:?}, title bar {title_bar:?}"
+        );
+        assert!(
+            backdrop.origin.x <= px(0.5) && backdrop.origin.x + backdrop.size.width >= px(899.5),
+            "modal backdrop must span the window width below the title bar at {label}"
+        );
+        assert!(
+            backdrop.origin.y + backdrop.size.height >= px(559.5),
+            "modal backdrop must reach the window bottom at {label}"
+        );
+        assert!(
+            card.origin.y + px(0.5) >= title_bottom,
+            "modal card overlaps the title bar at {label}"
+        );
+        assert!(
+            card.origin.x >= px(0.)
+                && card.origin.x + card.size.width <= px(900.5)
+                && card.origin.y + card.size.height <= px(560.5),
+            "modal card overflows the window at {label}"
+        );
+        for id in ["language-toggle", "theme-toggle", "open-settings"] {
+            assert_eq!(
+                window.find(id).disabled(),
+                Some(true),
+                "{id} must stay disabled while a dialog is open at {label}"
+            );
+        }
+    }
+
+    #[gpui_kit::test]
+    fn dialogs_keep_the_title_bar_available_for_dragging(cx: &mut TestAppContext) {
+        let actions = Arc::new(FakeActions::new());
+        let (view, cx) =
+            open_view_with_actions(cx, FakeSource::ok(fixture_apps()), actions, Locale::En);
+        cx.run_until_parked();
+        let handle = cx.windows()[0];
+        cx.simulate_window_resize(handle, size(px(900.), px(560.)));
+        cx.update(|window, cx| window.render_frame(cx));
+        begin_uninstall(cx);
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert_dialog_keeps_title_bar_clear(window, "uninstall confirmation at 100%");
+        });
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.modal = Some(Modal::UninstallProgress {
+                    app_name: "Contoso Editor".to_string(),
+                    stage: UninstallProgress::State(unis_core::JobState::Elevating),
+                    pid: None,
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    cancelling: false,
+                });
+                cx.notify();
+            });
+        });
+        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+            cx.simulate_window_scale_factor_change(handle, scale);
+            cx.simulate_window_resize(handle, size(px(900.), px(560.)));
+            cx.update(|window, cx| {
+                window.render_frame(cx);
+                assert_dialog_keeps_title_bar_clear(
+                    window,
+                    &format!("uninstall progress at {scale}x"),
+                );
+            });
+        }
+        cx.update(|window, cx| {
+            window.click("open-settings", cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, _| {
+            assert!(matches!(view.modal, Some(Modal::UninstallProgress { .. })));
         });
     }
 

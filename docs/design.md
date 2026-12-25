@@ -36,6 +36,7 @@ Initial rules, expanded as the interface evolves. References: Argus's `docs/desi
 - The cleanup confirmation keeps **Back up selected items before cleaning** checked by default. Clearing it changes the explanation and confirm button to an irreversible permanent-delete action; progress and cancellation copy must state that deleted items cannot be restored.
 - **Scan leftovers** asks for an app name or registry identifier, supports submitting with Enter, and explains that name-derived candidates always need review.
 - Focus stays inside an open dialog and returns to the triggering control after close.
+- Dialog overlays start below the title bar, so the main window can still be dragged while an uninstall, cleanup, or other dialog is open; title-bar language, theme, and settings buttons are disabled while a dialog is active so they cannot replace it.
 - The title-bar settings button opens settings; while the settings dialog is open, focus stays inside it, and Esc or "Done" closes it back to the search box.
 
 ## Motion
