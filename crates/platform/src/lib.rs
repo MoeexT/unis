@@ -17,8 +17,9 @@ pub mod snapshot;
 
 pub use backup::{
     BackupCancellation, BackupLimits, BackupObserver, BackupPhase, BackupProgress, BackupRequest,
-    BackupRunOutcome, BackupStore, NoopBackupObserver, RestorePlan, RestorePlanItem, RestoreReport,
-    WindowsBackupStore, backup_root_with, default_backup_root,
+    BackupRunOutcome, BackupStore, DirectDeleteObserver, DirectDeleteOutcome, DirectDeleteProgress,
+    DirectDeleteStore, NoopBackupObserver, NoopDirectDeleteObserver, RestorePlan, RestorePlanItem,
+    RestoreReport, WindowsBackupStore, backup_root_with, default_backup_root,
 };
 pub use elevation::{
     ElevatedRunOutcome, ElevationBroker, PendingElevationFiles, WindowsElevationBroker,

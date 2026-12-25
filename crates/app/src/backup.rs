@@ -3,6 +3,7 @@
 use unis_core::{BackupManifest, BackupSummary, normalize_backup_targets};
 use unis_platform::{
     BackupObserver, BackupPhase, BackupProgress, BackupRequest, BackupRunOutcome, BackupStore,
+    DirectDeleteObserver, DirectDeleteOutcome, DirectDeleteProgress, DirectDeleteStore,
     OccupancyChecker, RestorePlan, RestoreReport, WindowsBackupStore, WindowsOccupancyChecker,
 };
 
@@ -16,6 +17,14 @@ pub enum CleanupPhase {
     CheckingOccupancy,
     Capturing,
     Finalizing,
+    Deleting,
+}
+
+/// Whether cleanup preserves selected leftovers in quarantine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CleanupMode {
+    Backup,
+    Permanent,
 }
 
 /// Progress reported while selected leftovers are being cleaned off the UI thread.
@@ -33,6 +42,7 @@ pub struct CleanupCancellation {
     pub completed_targets: usize,
     pub total_targets: usize,
     pub rolled_back: bool,
+    pub mode: CleanupMode,
 }
 
 /// Outcome of a cancellable cleanup.
@@ -40,6 +50,10 @@ pub struct CleanupCancellation {
 pub enum CleanupOutcome {
     Completed {
         manifest: BackupManifest,
+        skipped_targets: usize,
+    },
+    Deleted {
+        deleted_targets: usize,
         skipped_targets: usize,
     },
     NothingToDo,
@@ -115,6 +129,7 @@ pub fn backup_selected_leftovers_observed_with(
         completed_targets: 0,
         total_targets,
         rolled_back: true,
+        mode: CleanupMode::Backup,
     };
     if observer.should_cancel() {
         return Ok(CleanupOutcome::Cancelled(cancelled_before_capture()));
@@ -153,6 +168,7 @@ pub fn backup_selected_leftovers_observed_with(
                 completed_targets: cancellation.completed_targets,
                 total_targets: cancellation.total_targets,
                 rolled_back: cancellation.rolled_back,
+                mode: CleanupMode::Backup,
             }))
         }
     }
@@ -173,6 +189,127 @@ impl BackupObserver for PlatformCleanupObserver<'_> {
     fn progress(&mut self, progress: BackupProgress) {
         self.observer.progress(CleanupProgress {
             phase: cleanup_phase(progress.phase),
+            completed_targets: progress.completed_targets,
+            total_targets: progress.total_targets,
+        });
+    }
+
+    fn should_cancel(&self) -> bool {
+        self.observer.should_cancel()
+    }
+}
+
+/// Permanently delete the currently selected leftovers using the standard locations.
+pub fn delete_selected_leftovers(
+    session: &LeftoverPreviewSession,
+) -> Result<CleanupOutcome, AppError> {
+    let store = WindowsBackupStore::default_location()?;
+    delete_selected_leftovers_with(session, &WindowsOccupancyChecker::new(), &store)
+}
+
+/// Permanently delete selected leftovers after checking occupancy with injected ports.
+pub fn delete_selected_leftovers_with(
+    session: &LeftoverPreviewSession,
+    checker: &(impl OccupancyChecker + ?Sized),
+    store: &(impl DirectDeleteStore + ?Sized),
+) -> Result<CleanupOutcome, AppError> {
+    delete_selected_leftovers_observed_with(session, checker, store, &mut NoopCleanupObserver)
+}
+
+/// Permanently delete the selected leftovers using the standard locations, reporting
+/// progress and honouring cancellation between targets.
+pub fn delete_selected_leftovers_observed(
+    session: &LeftoverPreviewSession,
+    observer: &mut dyn CleanupObserver,
+) -> Result<CleanupOutcome, AppError> {
+    let store = WindowsBackupStore::default_location()?;
+    delete_selected_leftovers_observed_with(
+        session,
+        &WindowsOccupancyChecker::new(),
+        &store,
+        observer,
+    )
+}
+
+/// Permanently delete selected leftovers with injected ports.
+///
+/// Deletion is irreversible: cancellation only stops before the next target.
+/// Targets already deleted are never reported as rolled back.
+pub fn delete_selected_leftovers_observed_with(
+    session: &LeftoverPreviewSession,
+    checker: &(impl OccupancyChecker + ?Sized),
+    store: &(impl DirectDeleteStore + ?Sized),
+    observer: &mut dyn CleanupObserver,
+) -> Result<CleanupOutcome, AppError> {
+    let targets = normalize_backup_targets(&session.selected_targets());
+    if targets.is_empty() {
+        return Err(AppError::NoTargetsSelected);
+    }
+    let total_targets = targets.len();
+    let cancelled = |phase: CleanupPhase, completed_targets: usize| CleanupCancellation {
+        phase,
+        completed_targets,
+        total_targets,
+        rolled_back: completed_targets == 0,
+        mode: CleanupMode::Permanent,
+    };
+    if observer.should_cancel() {
+        return Ok(CleanupOutcome::Cancelled(cancelled(
+            CleanupPhase::CheckingOccupancy,
+            0,
+        )));
+    }
+    observer.progress(CleanupProgress {
+        phase: CleanupPhase::CheckingOccupancy,
+        completed_targets: 0,
+        total_targets,
+    });
+    let occupancy = check_occupancy_with(&targets, checker);
+    if observer.should_cancel() {
+        return Ok(CleanupOutcome::Cancelled(cancelled(
+            CleanupPhase::CheckingOccupancy,
+            0,
+        )));
+    }
+    if occupancy.has_blockers() {
+        return Err(AppError::OccupancyBlocked);
+    }
+    let mut platform_observer = DirectDeletePlatformObserver { observer };
+    match store.delete_targets_with_observer(&targets, &mut platform_observer)? {
+        DirectDeleteOutcome::Completed {
+            deleted_targets,
+            skipped_targets,
+        } => Ok(CleanupOutcome::Deleted {
+            deleted_targets,
+            skipped_targets,
+        }),
+        DirectDeleteOutcome::NothingToDo => Ok(CleanupOutcome::NothingToDo),
+        DirectDeleteOutcome::Cancelled {
+            completed_targets, ..
+        } => Ok(CleanupOutcome::Cancelled(cancelled(
+            CleanupPhase::Deleting,
+            completed_targets,
+        ))),
+        DirectDeleteOutcome::Failed {
+            deleted_targets,
+            skipped_targets,
+            error,
+        } => Err(AppError::PermanentDeleteFailed {
+            deleted_targets,
+            skipped_targets,
+            source: *error,
+        }),
+    }
+}
+
+struct DirectDeletePlatformObserver<'a> {
+    observer: &'a mut dyn CleanupObserver,
+}
+
+impl DirectDeleteObserver for DirectDeletePlatformObserver<'_> {
+    fn progress(&mut self, progress: DirectDeleteProgress) {
+        self.observer.progress(CleanupProgress {
+            phase: CleanupPhase::Deleting,
             completed_targets: progress.completed_targets,
             total_targets: progress.total_targets,
         });
@@ -748,6 +885,7 @@ mod tests {
                 completed_targets: 1,
                 total_targets: 2,
                 rolled_back: true,
+                mode: CleanupMode::Backup,
             })
         );
         assert_eq!(
@@ -797,6 +935,7 @@ mod tests {
                 completed_targets: 1,
                 total_targets: 2,
                 rolled_back: false,
+                mode: CleanupMode::Backup,
             })
         );
     }
@@ -827,6 +966,7 @@ mod tests {
                 completed_targets: 0,
                 total_targets: 2,
                 rolled_back: true,
+                mode: CleanupMode::Backup,
             })
         );
         assert!(checker.requests.lock().is_empty());
@@ -889,6 +1029,7 @@ mod tests {
                 completed_targets: 0,
                 total_targets: 2,
                 rolled_back: true,
+                mode: CleanupMode::Backup,
             })
         );
         assert_eq!(*checker.calls.lock(), 1);
@@ -999,5 +1140,171 @@ mod tests {
                 .expect("cleanup with every target gone");
 
         assert_eq!(outcome, CleanupOutcome::NothingToDo);
+    }
+
+    struct FakeDirectStore {
+        calls: Mutex<Vec<Vec<LeftoverTarget>>>,
+        outcome: DirectDeleteOutcome,
+    }
+
+    impl FakeDirectStore {
+        fn new(outcome: DirectDeleteOutcome) -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                outcome,
+            }
+        }
+    }
+
+    impl DirectDeleteStore for FakeDirectStore {
+        fn delete_targets(
+            &self,
+            targets: &[LeftoverTarget],
+        ) -> Result<DirectDeleteOutcome, PlatformError> {
+            self.calls.lock().push(targets.to_vec());
+            Ok(self.outcome.clone())
+        }
+
+        fn delete_targets_with_observer(
+            &self,
+            targets: &[LeftoverTarget],
+            observer: &mut dyn DirectDeleteObserver,
+        ) -> Result<DirectDeleteOutcome, PlatformError> {
+            self.calls.lock().push(targets.to_vec());
+            let total_targets = targets.len();
+            if observer.should_cancel() {
+                return Ok(DirectDeleteOutcome::Cancelled {
+                    completed_targets: 0,
+                    total_targets,
+                });
+            }
+            observer.progress(DirectDeleteProgress {
+                completed_targets: 0,
+                total_targets,
+            });
+            if let DirectDeleteOutcome::Completed {
+                deleted_targets, ..
+            } = &self.outcome
+            {
+                observer.progress(DirectDeleteProgress {
+                    completed_targets: *deleted_targets,
+                    total_targets,
+                });
+            }
+            Ok(self.outcome.clone())
+        }
+    }
+
+    #[test]
+    fn permanent_cleanup_deletes_without_backup_and_reports_progress() {
+        let session = preview_session();
+        let checker = free_checker();
+        let store = FakeDirectStore::new(DirectDeleteOutcome::Completed {
+            deleted_targets: 2,
+            skipped_targets: 0,
+        });
+        let mut observer = RecordingObserver::default();
+
+        let outcome =
+            delete_selected_leftovers_observed_with(&session, &checker, &store, &mut observer)
+                .expect("permanent cleanup");
+
+        assert_eq!(
+            outcome,
+            CleanupOutcome::Deleted {
+                deleted_targets: 2,
+                skipped_targets: 0,
+            }
+        );
+        assert_eq!(store.calls.lock()[0].len(), 2);
+        assert_eq!(
+            observer.progress,
+            vec![
+                CleanupProgress {
+                    phase: CleanupPhase::CheckingOccupancy,
+                    completed_targets: 0,
+                    total_targets: 2,
+                },
+                CleanupProgress {
+                    phase: CleanupPhase::Deleting,
+                    completed_targets: 0,
+                    total_targets: 2,
+                },
+                CleanupProgress {
+                    phase: CleanupPhase::Deleting,
+                    completed_targets: 2,
+                    total_targets: 2,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn permanent_cleanup_blocks_occupied_targets_before_deleting() {
+        let session = preview_session();
+        let checker = FakeChecker::new(vec![PathInspection::inspected(
+            r"C:\Program Files\Contoso",
+            vec![process()],
+            false,
+            None,
+        )]);
+        let store = FakeDirectStore::new(DirectDeleteOutcome::NothingToDo);
+
+        let result = delete_selected_leftovers_with(&session, &checker, &store);
+
+        assert!(matches!(result, Err(AppError::OccupancyBlocked)));
+        assert!(store.calls.lock().is_empty());
+    }
+
+    #[test]
+    fn permanent_cleanup_reports_partial_failure_truthfully() {
+        let session = preview_session();
+        let checker = free_checker();
+        let store = FakeDirectStore::new(DirectDeleteOutcome::Failed {
+            deleted_targets: 1,
+            skipped_targets: 0,
+            error: Box::new(PlatformError::BackupIo),
+        });
+        let mut observer = RecordingObserver::default();
+
+        let error =
+            delete_selected_leftovers_observed_with(&session, &checker, &store, &mut observer)
+                .expect_err("partial permanent cleanup must fail");
+
+        assert!(matches!(
+            error,
+            AppError::PermanentDeleteFailed {
+                deleted_targets: 1,
+                skipped_targets: 0,
+                ..
+            }
+        ));
+        assert!(error.to_string().contains("permanently deleted 1 item"));
+    }
+
+    #[test]
+    fn permanent_cleanup_cancellation_never_claims_rollback() {
+        let session = preview_session();
+        let checker = free_checker();
+        let store = FakeDirectStore::new(DirectDeleteOutcome::Cancelled {
+            completed_targets: 1,
+            total_targets: 2,
+        });
+        let mut observer = RecordingObserver::default();
+
+        let outcome =
+            delete_selected_leftovers_observed_with(&session, &checker, &store, &mut observer)
+                .expect("cancelled permanent cleanup");
+
+        assert_eq!(
+            outcome,
+            CleanupOutcome::Cancelled(CleanupCancellation {
+                phase: CleanupPhase::Deleting,
+                completed_targets: 1,
+                total_targets: 2,
+                rolled_back: false,
+                mode: CleanupMode::Permanent,
+            })
+        );
     }
 }

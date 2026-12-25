@@ -23,7 +23,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use unis_app::{
-    AppIcon, CleanupCancellation, CleanupOutcome, CleanupPhase, CleanupProgress,
+    AppIcon, CleanupCancellation, CleanupMode, CleanupOutcome, CleanupPhase, CleanupProgress,
     LeftoverPreviewSession, LeftoverSnapshotSession, RestorePlan, RestoreReport,
     describe_uninstall_command,
 };
@@ -224,6 +224,7 @@ enum Modal {
     },
     CleanupProgress {
         progress: CleanupProgress,
+        mode: CleanupMode,
         cancel: Arc<AtomicBool>,
         cancelling: bool,
     },
@@ -247,6 +248,7 @@ enum Modal {
         view: Entity<LeftoverPreviewView>,
         app_name: String,
         reboot_required: bool,
+        mode: CleanupMode,
     },
     Backups {
         error: Option<String>,
@@ -1014,6 +1016,7 @@ impl InventoryView {
                 view,
                 app_name,
                 reboot_required,
+                ..
             } => Some(Modal::Leftovers {
                 view,
                 app_name,
@@ -1281,6 +1284,7 @@ impl InventoryView {
             view,
             app_name,
             reboot_required,
+            mode: CleanupMode::Backup,
         });
         cx.notify();
     }
@@ -1290,6 +1294,7 @@ impl InventoryView {
             view,
             app_name,
             reboot_required,
+            ..
         }) = self.modal.take()
         else {
             return;
@@ -1303,11 +1308,23 @@ impl InventoryView {
         cx.notify();
     }
 
+    fn set_cleanup_mode(&mut self, backup: bool, cx: &mut Context<Self>) {
+        if let Some(Modal::CleanupConfirm { mode, .. }) = &mut self.modal {
+            *mode = if backup {
+                CleanupMode::Backup
+            } else {
+                CleanupMode::Permanent
+            };
+            cx.notify();
+        }
+    }
+
     fn confirm_cleanup(&mut self, cx: &mut Context<Self>) {
         let Some(Modal::CleanupConfirm {
             view,
             app_name,
             reboot_required,
+            mode,
         }) = self.modal.take()
         else {
             return;
@@ -1331,13 +1348,14 @@ impl InventoryView {
                 completed_targets: 0,
                 total_targets: session.summary().selected_count,
             },
+            mode,
             cancel: cancel.clone(),
             cancelling: false,
         });
         let (sender, receiver) = async_channel::unbounded::<CleanupFlowEvent>();
         let actions = self.actions.clone();
         let background = cx.background_executor().spawn(async move {
-            let result = actions.clean_leftovers(&session, &cancel, &mut |progress| {
+            let result = actions.clean_leftovers(&session, mode, &cancel, &mut |progress| {
                 let _ = sender.send_blocking(CleanupFlowEvent::Progress(progress));
             });
             let _ = sender.send_blocking(CleanupFlowEvent::Finished(result));
@@ -1431,6 +1449,27 @@ impl InventoryView {
                     title: strings.leftover_cleanup_done_title.clone(),
                     body,
                     show_backups: true,
+                });
+            }
+            Ok(CleanupOutcome::Deleted {
+                deleted_targets,
+                skipped_targets,
+            }) => {
+                self.reload(cx);
+                let count = deleted_targets.to_string();
+                let skipped = skipped_targets.to_string();
+                let mut values = vec![("count", count.as_str())];
+                let template = if skipped_targets == 0 {
+                    &strings.leftover_permanent_cleanup_done_body
+                } else {
+                    values.push(("skipped", skipped.as_str()));
+                    &strings.leftover_permanent_cleanup_done_body_skipped
+                };
+                self.modal = Some(Modal::Notice {
+                    tone: NoticeTone::Success,
+                    title: strings.leftover_permanent_cleanup_done_title.clone(),
+                    body: Strings::fill(template, &values),
+                    show_backups: false,
                 });
             }
             Ok(CleanupOutcome::NothingToDo) => {
@@ -2431,11 +2470,19 @@ impl InventoryView {
             ),
             Modal::CleanupProgress {
                 progress,
+                mode,
                 cancelling,
                 ..
             } => (
                 px(460.),
-                self.render_cleanup_progress_modal(*progress, *cancelling, strings, &tokens, cx),
+                self.render_cleanup_progress_modal(
+                    *progress,
+                    *mode,
+                    *cancelling,
+                    strings,
+                    &tokens,
+                    cx,
+                ),
             ),
             Modal::Notice {
                 tone,
@@ -2471,9 +2518,18 @@ impl InventoryView {
                 view,
                 app_name,
                 reboot_required,
+                mode,
             } => (
                 px(540.),
-                self.render_cleanup_confirm(view, app_name, *reboot_required, strings, &tokens, cx),
+                self.render_cleanup_confirm(
+                    view,
+                    app_name,
+                    *reboot_required,
+                    *mode,
+                    strings,
+                    &tokens,
+                    cx,
+                ),
             ),
             Modal::Backups { error } => (
                 px(760.),
@@ -3003,16 +3059,22 @@ impl InventoryView {
     fn render_cleanup_progress_modal(
         &self,
         progress: CleanupProgress,
+        mode: CleanupMode,
         cancelling: bool,
         strings: &'static Strings,
         tokens: &theme::Tokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let permanent = mode == CleanupMode::Permanent;
         let footer = Button::new("cleanup-progress-cancel")
             .outline()
             .small()
             .label(if cancelling {
-                strings.leftover_cleaning_cancelling.clone()
+                if permanent {
+                    strings.leftover_cleaning_cancelling_permanent.clone()
+                } else {
+                    strings.leftover_cleaning_cancelling.clone()
+                }
             } else {
                 strings.leftover_cancel_cleaning.clone()
             })
@@ -3020,13 +3082,21 @@ impl InventoryView {
             .on_click(cx.listener(|this, _, _, cx| this.cancel_active_cleanup(cx)))
             .into_any_element();
         modal_frame(
-            strings.leftover_cleaning_title.clone(),
+            if permanent {
+                strings.leftover_cleaning_permanent_title.clone()
+            } else {
+                strings.leftover_cleaning_title.clone()
+            },
             IconName::LoaderCircle,
-            tokens.accent,
+            if permanent {
+                tokens.danger
+            } else {
+                tokens.accent
+            },
             tokens,
             false,
             strings.close.clone(),
-            render_cleanup_progress_body(progress, cancelling, strings, tokens),
+            render_cleanup_progress_body(progress, mode, cancelling, strings, tokens),
             footer,
             cx,
         )
@@ -3353,11 +3423,13 @@ impl InventoryView {
         view: &Entity<LeftoverPreviewView>,
         app_name: &str,
         reboot_required: bool,
+        mode: CleanupMode,
         strings: &'static Strings,
         tokens: &theme::Tokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mono_font = cx.theme().mono_font_family.clone();
+        let permanent = mode == CleanupMode::Permanent;
         let session = view.read(cx).session();
         let summary = session.summary();
         let selected_targets: Vec<String> = session
@@ -3379,7 +3451,11 @@ impl InventoryView {
                     .text_size(metrics::FONT_MD)
                     .text_color(tokens.text)
                     .child(Strings::fill(
-                        &strings.leftover_cleanup_confirm_body,
+                        if permanent {
+                            &strings.leftover_cleanup_permanent_body
+                        } else {
+                            &strings.leftover_cleanup_confirm_body
+                        },
                         &[
                             ("count", &summary.selected_count.to_string()),
                             ("size", &format_size_bytes(summary.selected_bytes)),
@@ -3398,6 +3474,14 @@ impl InventoryView {
                         ],
                     )),
             );
+        body = body.child(
+            Checkbox::new("leftover-cleanup-backup")
+                .label(strings.leftover_cleanup_backup_option.clone())
+                .checked(!permanent)
+                .on_click(cx.listener(|this, checked, _window, cx| {
+                    this.set_cleanup_mode(*checked, cx);
+                })),
+        );
         if reboot_required {
             body = body.child(
                 h_flex()
@@ -3458,26 +3542,49 @@ impl InventoryView {
             }
             body = body.child(targets);
         }
+        let (hint_icon, hint_color, hint_text) = if permanent {
+            (
+                IconName::OctagonAlert,
+                tokens.danger,
+                strings.leftover_cleanup_permanent_warning.clone(),
+            )
+        } else {
+            (
+                IconName::ShieldCheck,
+                tokens.accent,
+                strings.leftover_cleanup_confirm_backup_hint.clone(),
+            )
+        };
         body = body.child(
             h_flex()
+                .id("leftover-cleanup-backup-hint")
+                .test_support()
                 .items_start()
                 .gap(metrics::SPACE_2)
                 .rounded(metrics::RADIUS_MD)
                 .border_1()
-                .border_color(tokens.border)
+                .border_color(if permanent {
+                    tokens.danger
+                } else {
+                    tokens.border
+                })
                 .px(metrics::SPACE_3)
                 .py(metrics::SPACE_2)
                 .child(
-                    Icon::new(IconName::ShieldCheck)
+                    Icon::new(hint_icon)
                         .with_size(metrics::ICON_SM)
-                        .text_color(tokens.accent),
+                        .text_color(hint_color),
                 )
                 .child(
                     div()
                         .flex_1()
                         .text_size(metrics::FONT_SM)
-                        .text_color(tokens.text_muted)
-                        .child(strings.leftover_cleanup_confirm_backup_hint.clone()),
+                        .text_color(if permanent {
+                            tokens.danger
+                        } else {
+                            tokens.text_muted
+                        })
+                        .child(hint_text),
                 ),
         );
         let footer = h_flex()
@@ -3491,16 +3598,29 @@ impl InventoryView {
             )
             .child(
                 Button::new("leftover-cleanup-confirm")
-                    .warning()
+                    .when(permanent, |this| this.danger())
+                    .when(!permanent, |this| this.warning())
                     .small()
-                    .label(strings.leftover_cleanup_confirm_action.clone())
+                    .label(if permanent {
+                        strings.leftover_cleanup_permanent_action.clone()
+                    } else {
+                        strings.leftover_cleanup_confirm_action.clone()
+                    })
                     .on_click(cx.listener(|this, _, _, cx| this.confirm_cleanup(cx))),
             )
             .into_any_element();
         modal_frame(
             strings.leftover_cleanup_confirm_title.clone(),
-            IconName::TriangleAlert,
-            tokens.warning,
+            if permanent {
+                IconName::OctagonAlert
+            } else {
+                IconName::TriangleAlert
+            },
+            if permanent {
+                tokens.danger
+            } else {
+                tokens.warning
+            },
             tokens,
             true,
             strings.close.clone(),
@@ -4369,24 +4489,35 @@ fn render_uninstall_progress_body(
 
 fn render_cleanup_progress_body(
     progress: CleanupProgress,
+    mode: CleanupMode,
     cancelling: bool,
     strings: &'static Strings,
     tokens: &theme::Tokens,
 ) -> AnyElement {
+    let permanent = mode == CleanupMode::Permanent;
     let stage_label = if cancelling {
-        strings.leftover_cleaning_cancelling.clone()
+        if permanent {
+            strings.leftover_cleaning_cancelling_permanent.clone()
+        } else {
+            strings.leftover_cleaning_cancelling.clone()
+        }
     } else {
         match progress.phase {
             CleanupPhase::CheckingOccupancy => strings.leftover_cleaning_stage_occupancy.clone(),
             CleanupPhase::Capturing => strings.leftover_cleaning_stage_capturing.clone(),
             CleanupPhase::Finalizing => strings.leftover_cleaning_stage_finalizing.clone(),
+            CleanupPhase::Deleting => strings.leftover_cleaning_stage_deleting.clone(),
         }
     };
     let show_count =
         progress.phase != CleanupPhase::CheckingOccupancy && progress.total_targets > 0;
     let count_line = show_count.then(|| {
         Strings::fill(
-            &strings.leftover_cleaning_progress_count,
+            if progress.phase == CleanupPhase::Deleting {
+                &strings.leftover_cleaning_progress_deleted
+            } else {
+                &strings.leftover_cleaning_progress_count
+            },
             &[
                 ("completed", &progress.completed_targets.to_string()),
                 ("total", &progress.total_targets.to_string()),
@@ -4411,7 +4542,11 @@ fn render_cleanup_progress_body(
             div()
                 .text_size(metrics::FONT_SM)
                 .text_color(tokens.text_muted)
-                .child(strings.leftover_cleaning_body.clone()),
+                .child(if permanent {
+                    strings.leftover_cleaning_permanent_body.clone()
+                } else {
+                    strings.leftover_cleaning_body.clone()
+                }),
         )
         .when_some(count_line, |this, line| {
             this.child(
@@ -4427,6 +4562,18 @@ fn render_cleanup_progress_body(
 }
 
 fn cleanup_cancelled_message(cancellation: &CleanupCancellation, strings: &Strings) -> String {
+    if cancellation.mode == CleanupMode::Permanent {
+        if cancellation.completed_targets == 0 {
+            return strings.leftover_cleanup_cancelled_permanent_nothing.clone();
+        }
+        return Strings::fill(
+            &strings.leftover_cleanup_cancelled_permanent_partial,
+            &[
+                ("completed", &cancellation.completed_targets.to_string()),
+                ("total", &cancellation.total_targets.to_string()),
+            ],
+        );
+    }
     if !cancellation.rolled_back {
         return Strings::fill(
             &strings.leftover_cleanup_cancelled_incomplete,
@@ -5225,7 +5372,7 @@ mod headless_tests {
     use gpui_kit::{Focusable as _, ScrollDelta, TestAppContext, point, px, size};
     use parking_lot::Mutex;
     use unis_app::{
-        AppIcon, CleanupCancellation, CleanupOutcome, CleanupPhase, CleanupProgress,
+        AppIcon, CleanupCancellation, CleanupMode, CleanupOutcome, CleanupPhase, CleanupProgress,
         LeftoverPreviewSession, LeftoverSnapshotSession, RestorePlan, RestorePlanItem,
         RestoreReport,
     };
@@ -5470,11 +5617,15 @@ mod headless_tests {
         fn clean_leftovers(
             &self,
             session: &LeftoverPreviewSession,
+            mode: CleanupMode,
             _cancel: &AtomicBool,
             progress: &mut dyn FnMut(CleanupProgress),
         ) -> Result<CleanupOutcome, String> {
             let mut state = self.state.lock();
-            state.calls.push("clean".to_string());
+            state.calls.push(match mode {
+                CleanupMode::Backup => "clean".to_string(),
+                CleanupMode::Permanent => "clean_permanent".to_string(),
+            });
             let result = state.clean.clone();
             drop(state);
             progress(CleanupProgress {
@@ -5482,6 +5633,13 @@ mod headless_tests {
                 completed_targets: 0,
                 total_targets: session.summary().selected_count,
             });
+            if mode == CleanupMode::Permanent {
+                progress(CleanupProgress {
+                    phase: CleanupPhase::Deleting,
+                    completed_targets: 0,
+                    total_targets: session.summary().selected_count,
+                });
+            }
             result
         }
 
@@ -6997,6 +7155,64 @@ mod headless_tests {
     }
 
     #[gpui_kit::test]
+    fn cleanup_can_delete_permanently_without_backup(cx: &mut TestAppContext) {
+        let actions = Arc::new(FakeActions::new());
+        actions.set_clean_outcome(Ok(CleanupOutcome::Deleted {
+            deleted_targets: 2,
+            skipped_targets: 1,
+        }));
+        let (view, cx) = open_view_with_actions(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            actions.clone(),
+            Locale::En,
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        begin_uninstall(cx);
+        run_uninstall(cx);
+        cx.update(|window, cx| {
+            window.click("clean-leftovers", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("leftover-cleanup-backup").is_some());
+            window.click("leftover-cleanup-backup", cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, _| match &view.modal {
+            Some(Modal::CleanupConfirm {
+                mode: CleanupMode::Permanent,
+                ..
+            }) => {}
+            _ => panic!("expected permanent cleanup confirmation"),
+        });
+        cx.update(|window, cx| {
+            window.click("leftover-cleanup-confirm", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, _| match &view.modal {
+            Some(Modal::Notice {
+                tone,
+                title,
+                body,
+                show_backups,
+            }) => {
+                assert_eq!(*tone, NoticeTone::Success);
+                assert_eq!(title, "Leftovers permanently deleted");
+                assert!(body.contains("No backup was created"), "{body}");
+                assert!(
+                    body.contains("1 selected item(s) no longer existed"),
+                    "{body}"
+                );
+                assert!(!*show_backups);
+            }
+            _ => panic!("expected permanent cleanup success notice"),
+        });
+        assert!(actions.calls().iter().any(|call| call == "clean_permanent"));
+        assert!(!actions.calls().iter().any(|call| call == "clean"));
+    }
+
+    #[gpui_kit::test]
     fn cleanup_failure_returns_to_preview_with_error(cx: &mut TestAppContext) {
         let actions = Arc::new(FakeActions::new());
         actions.set_clean_result(Err("Contoso data is in use".to_string()));
@@ -7118,18 +7334,35 @@ mod headless_tests {
             completed_targets: 0,
             total_targets: 3,
             rolled_back: true,
+            mode: CleanupMode::Backup,
         };
         let rolled_back = CleanupCancellation {
             phase: CleanupPhase::Capturing,
             completed_targets: 1,
             total_targets: 3,
             rolled_back: true,
+            mode: CleanupMode::Backup,
         };
         let incomplete = CleanupCancellation {
             phase: CleanupPhase::Capturing,
             completed_targets: 2,
             total_targets: 3,
             rolled_back: false,
+            mode: CleanupMode::Backup,
+        };
+        let permanent_nothing = CleanupCancellation {
+            phase: CleanupPhase::Deleting,
+            completed_targets: 0,
+            total_targets: 3,
+            rolled_back: true,
+            mode: CleanupMode::Permanent,
+        };
+        let permanent_partial = CleanupCancellation {
+            phase: CleanupPhase::Deleting,
+            completed_targets: 1,
+            total_targets: 3,
+            rolled_back: false,
+            mode: CleanupMode::Permanent,
         };
 
         let en = Locale::En.strings();
@@ -7142,6 +7375,13 @@ mod headless_tests {
         let message = cleanup_cancelled_message(&incomplete, en);
         assert!(message.contains("2 of 3"), "{message}");
         assert!(message.contains(".staging-*"), "{message}");
+        assert_eq!(
+            cleanup_cancelled_message(&permanent_nothing, en),
+            en.leftover_cleanup_cancelled_permanent_nothing
+        );
+        let message = cleanup_cancelled_message(&permanent_partial, en);
+        assert!(message.contains("permanently deleting 1 of 3"), "{message}");
+        assert!(message.contains("cannot be restored"), "{message}");
 
         let zh = Locale::ZhCn.strings();
         assert_eq!(
@@ -7152,7 +7392,13 @@ mod headless_tests {
         assert!(message.contains("1 / 3"), "{message}");
         let message = cleanup_cancelled_message(&incomplete, zh);
         assert!(message.contains("2 / 3"), "{message}");
-        assert!(message.contains(".staging-*"), "{message}");
+        assert_eq!(
+            cleanup_cancelled_message(&permanent_nothing, zh),
+            zh.leftover_cleanup_cancelled_permanent_nothing
+        );
+        let message = cleanup_cancelled_message(&permanent_partial, zh);
+        assert!(message.contains("已永久删除 1 / 3"), "{message}");
+        assert!(message.contains("无法还原"), "{message}");
     }
 
     #[gpui_kit::test]
@@ -7171,6 +7417,7 @@ mod headless_tests {
                         completed_targets: 0,
                         total_targets: 2,
                     },
+                    mode: CleanupMode::Backup,
                     cancel: cancel_for_modal,
                     cancelling: false,
                 });
@@ -7312,6 +7559,7 @@ mod headless_tests {
             completed_targets: 1,
             total_targets: 2,
             rolled_back: true,
+            mode: CleanupMode::Backup,
         })));
         let (view, cx) = open_view_with_actions(
             cx,
@@ -7371,6 +7619,7 @@ mod headless_tests {
             completed_targets: 2,
             total_targets: 3,
             rolled_back: false,
+            mode: CleanupMode::Backup,
         })));
         let (view, cx) =
             open_view_with_actions(cx, FakeSource::ok(fixture_apps()), actions, Locale::En);

@@ -36,9 +36,11 @@ The following paths and operations are **always rejected**, and tests must cover
 
 ## Backup and restore contract
 
+Backup is the default cleanup mode. Permanent deletion without a backup is available only as an explicit opt-in described below.
+
 - Before deleting files: move them into quarantine (same-volume rename; cross-volume copy, verify SHA-256, then delete the source), and record original path, kind, size, hash, and time in the manifest; paths containing reparse points are rejected for backup.
 - Before deleting registry entries: export `.reg` and JSON metadata; restore rebuilds and verifies only from structured JSON metadata and never executes external commands.
-- Backups are first written to a `.staging-<id>` staging directory; only after all targets complete and the manifest is verified is it atomically renamed to a published backup. Any failure rolls back moved sources and removes the staging directory, never leaving a half-written backup and never degrading to direct deletion.
+- Backups are first written to a `.staging-<id>` staging directory; only after all targets complete and the manifest is verified is it atomically renamed to a published backup. Any failure rolls back moved sources and removes the staging directory, never leaving a half-written backup; the backup flow never degrades to direct deletion.
 - If a target was already removed by the uninstaller or another program before cleanup, skip it and continue with the rest; if all selected targets are gone, do not create an empty backup, do not report failure, and report that there is nothing to clean.
 - Cleanup progress can be cancelled before the backup is published, during occupancy checking, moving into quarantine, and writing the manifest. With nothing moved yet it stops directly; with items in staging it rolls back moved items and removes staging, leaving no partial backup; incomplete rollback preserves staging and reports it truthfully instead of pretending restoration. If cancellation arrives after the backup is published, the completed backup is not undone and is reported as success.
 - Reading backups rejects tampered manifests, payload hash mismatches, invalid stored paths, and out-of-bound targets; corrupt backups never appear in listings and cannot be restored.
@@ -49,6 +51,13 @@ The following paths and operations are **always rejected**, and tests must cover
 - CLI `restore` validates the manifest, payload, target boundaries, and conflicts before any modification; when targets already exist without `--overwrite`, nothing is changed and exit code `183` is returned; `--dry-run` only outputs targets and conflicts.
 - Previews group items as "safe to clean / needs review / protected"; safe items are selected by default, needs-review items are not, and protected items cannot be selected.
 - Scanning an already-uninstalled app may derive file, shortcut, and registry candidates from the supplied name or registry id; every name-derived candidate remains "needs review" and requires explicit user selection before cleanup.
+
+## Permanent cleanup without backup
+
+- Direct deletion is never the default. The GUI keeps **Back up selected items before cleaning** checked, and the CLI requires `--no-backup`; both require a separate explicit confirmation that states the deletion cannot be undone.
+- Direct deletion uses the same allow-list, protected-path, reparse-point, normalization, occupancy, and skip-missing checks as backed-up cleanup. Existing file trees are preflighted recursively for reparse points and delete access before any selected target is removed.
+- Files, shortcuts, and registry entries deleted without a backup cannot be restored by unis. Cancellation stops before the next selected target and reports how many items were already permanently deleted without claiming rollback. If a deletion fails after earlier targets were removed, the failure reports how many items were already deleted and skipped.
+- If every selected target has already disappeared, no deletion or backup occurs and the result is "nothing to clean".
 
 ## Uninstall execution
 

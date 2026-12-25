@@ -10,7 +10,7 @@ The project is written in Rust with GPUI, calls Windows native APIs directly, us
 
 - Accurately and quickly list installed programs, broadly matching Windows "Settings → Apps"
 - Support interactive/silent uninstall for EXE and MSI programs, with correct elevation, exit codes, and timeouts
-- Provide leftover scanning and cleanup that is safe by default: preview first, back up first, restorable
+- Provide leftover scanning and cleanup that is safe by default: preview first, back up first, restorable, with an explicit no-backup permanent mode
 - Provide a stable CLI for batch scripts, automation, and testing
 - Provide a native GPUI interface usable daily on Windows 10 and Windows 11
 - Open source, no accounts, no ads, no telemetry
@@ -35,7 +35,7 @@ Content explicitly not done or not yet done is in [wont-do.md](wont-do.md). Serv
 | Installed list | Registry HKLM/HKCU (64/32-bit views) and MSI products; name, version, publisher, install location, icon, uninstall string, quiet uninstall string, size, install date, source; filter system components and updates; search, sort, icon cache | Differences from "Settings → Apps" are explainable; system components and updates are hidden by default; cold start for 5000 entries is under 1 second (initial baseline, tunable) |
 | Uninstall execution | EXE and MSI; interactive/silent; UAC cancellation; exit codes 0/1602/1603/3010/1641; timeout; progress and result | Every exit-code class has tests; cancelling UAC is not reported as success; timeout can terminate or prompt; reboot requirement is explicit |
 | Leftover scan | Rule matching + before/after uninstall snapshots; results grouped as safe to clean, needs review, protected; preview; Restart Manager occupancy detection | Zero false deletions on the fixture set; failures report the occupier or reason; protected paths are always rejected |
-| Backup and restore | Move files into quarantine, export registry, manifest records original path and hashes; one-click restore | Cleanup can be fully restored afterwards; backup failure aborts deletion; restore validates the manifest and asks before overwriting existing targets |
+| Backup and restore | Move files into quarantine, export registry, manifest records original path and hashes; one-click restore; explicit permanent deletion without backup | Cleanup can be fully restored afterwards by default; backup failure aborts deletion; no-backup deletion is opt-in with a clear irreversible warning; restore validates the manifest and asks before overwriting existing targets |
 | CLI | `list`, `uninstall`, `scan`, `restore`; `--json`; `--silent`/`--yes`; `--dry-run`; stable exit codes | Output schema and exit codes have contract tests; shares the same use-case layer as the GUI without duplicating logic |
 | Interface | GPUI: list, details, search/filter, uninstall confirmation, progress, result, settings | Fully keyboard accessible; no clipping at 100/125/150/200% scale; complete Chinese and English copy |
 | Delivery | Portable exe, installer, uninstall entry, self-uninstall | Silent install → verify uninstall entry → silent uninstall smoke flow passes |
@@ -44,7 +44,7 @@ Content explicitly not done or not yet done is in [wont-do.md](wont-do.md). Serv
 
 - Can replace Uninstall Tool in daily use
 - Listing needs no administrator privileges; only uninstall and cleanup request UAC
-- Safe by default: no deletion without preview, backup before delete, protected paths rejected, failures reversible
+- Safe by default: no deletion without preview, backup before delete unless explicitly disabled, protected paths rejected, default cleanup failures reversible
 - Scriptable with stable output; no telemetry or ads
 - Code, docs, and tests let new contributors or AI agents pick up quickly
 

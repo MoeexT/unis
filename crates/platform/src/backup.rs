@@ -63,6 +63,32 @@ pub enum BackupRunOutcome {
     Cancelled(BackupCancellation),
 }
 
+/// Progress reported while selected targets are permanently deleted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectDeleteProgress {
+    pub completed_targets: usize,
+    pub total_targets: usize,
+}
+
+/// Outcome of deleting selected targets without creating a backup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DirectDeleteOutcome {
+    Completed {
+        deleted_targets: usize,
+        skipped_targets: usize,
+    },
+    NothingToDo,
+    Cancelled {
+        completed_targets: usize,
+        total_targets: usize,
+    },
+    Failed {
+        deleted_targets: usize,
+        skipped_targets: usize,
+        error: Box<PlatformError>,
+    },
+}
+
 /// Observer polled and notified while a backup runs off the UI thread.
 pub trait BackupObserver {
     fn progress(&mut self, _progress: BackupProgress) {}
@@ -77,6 +103,21 @@ pub trait BackupObserver {
 pub struct NoopBackupObserver;
 
 impl BackupObserver for NoopBackupObserver {}
+
+/// Observer polled and notified while targets are permanently deleted.
+pub trait DirectDeleteObserver {
+    fn progress(&mut self, _progress: DirectDeleteProgress) {}
+
+    fn should_cancel(&self) -> bool {
+        false
+    }
+}
+
+/// Observer used by non-cancellable permanent cleanup callers.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoopDirectDeleteObserver;
+
+impl DirectDeleteObserver for NoopDirectDeleteObserver {}
 
 /// One target checked while preparing a restore.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -170,6 +211,28 @@ pub trait BackupStore {
         overwrite_existing: bool,
     ) -> Result<RestoreReport, PlatformError>;
     fn delete_backup(&self, backup_id: &str) -> Result<(), PlatformError>;
+}
+
+/// Permanently delete selected leftovers without creating a backup.
+pub trait DirectDeleteStore {
+    fn delete_targets(
+        &self,
+        targets: &[LeftoverTarget],
+    ) -> Result<DirectDeleteOutcome, PlatformError>;
+
+    fn delete_targets_with_observer(
+        &self,
+        targets: &[LeftoverTarget],
+        observer: &mut dyn DirectDeleteObserver,
+    ) -> Result<DirectDeleteOutcome, PlatformError> {
+        if observer.should_cancel() {
+            return Ok(DirectDeleteOutcome::Cancelled {
+                completed_targets: 0,
+                total_targets: targets.len(),
+            });
+        }
+        self.delete_targets(targets)
+    }
 }
 
 /// Return `%LOCALAPPDATA%\unis\backups`, or the sandboxed backup root.
@@ -327,6 +390,39 @@ impl BackupStore for WindowsBackupStore {
     }
 }
 
+impl DirectDeleteStore for WindowsBackupStore {
+    fn delete_targets(
+        &self,
+        targets: &[LeftoverTarget],
+    ) -> Result<DirectDeleteOutcome, PlatformError> {
+        #[cfg(windows)]
+        {
+            system::direct_delete(self, targets, &mut NoopDirectDeleteObserver)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = targets;
+            Err(PlatformError::Unsupported)
+        }
+    }
+
+    fn delete_targets_with_observer(
+        &self,
+        targets: &[LeftoverTarget],
+        observer: &mut dyn DirectDeleteObserver,
+    ) -> Result<DirectDeleteOutcome, PlatformError> {
+        #[cfg(windows)]
+        {
+            system::direct_delete(self, targets, observer)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (targets, observer);
+            Err(PlatformError::Unsupported)
+        }
+    }
+}
+
 #[cfg(windows)]
 mod system {
     use std::ffi::OsStr;
@@ -364,8 +460,9 @@ mod system {
 
     use super::{
         BackupCancellation, BackupLimits, BackupObserver, BackupPhase, BackupProgress,
-        BackupRequest, BackupRunOutcome, NoopBackupObserver, RestorePlan, RestorePlanItem,
-        RestoreReport, WindowsBackupStore,
+        BackupRequest, BackupRunOutcome, DirectDeleteObserver, DirectDeleteOutcome,
+        DirectDeleteProgress, NoopBackupObserver, RestorePlan, RestorePlanItem, RestoreReport,
+        WindowsBackupStore,
     };
     use crate::PlatformError;
 
@@ -589,6 +686,146 @@ mod system {
             manifest,
             skipped_targets,
         })
+    }
+
+    pub(super) fn direct_delete(
+        store: &WindowsBackupStore,
+        requested: &[LeftoverTarget],
+        observer: &mut dyn DirectDeleteObserver,
+    ) -> Result<DirectDeleteOutcome, PlatformError> {
+        let targets = normalize_backup_targets(requested);
+        if targets.is_empty() {
+            return Err(PlatformError::BackupInvalidRequest);
+        }
+        let total_targets = targets.len();
+        for target in &targets {
+            validate_target(store, target)?;
+        }
+        if observer.should_cancel() {
+            return Ok(DirectDeleteOutcome::Cancelled {
+                completed_targets: 0,
+                total_targets,
+            });
+        }
+
+        let mut any_present = false;
+        for target in &targets {
+            if observer.should_cancel() {
+                return Ok(DirectDeleteOutcome::Cancelled {
+                    completed_targets: 0,
+                    total_targets,
+                });
+            }
+            if !target_exists(target)? {
+                continue;
+            }
+            any_present = true;
+            if let LeftoverTarget::FileSystem(path) = target {
+                let cancel = DirectDeleteBackupObserver {
+                    observer: &mut *observer,
+                };
+                match ensure_tree_removable(path, Some(&cancel)) {
+                    Ok(()) => {}
+                    Err(PlatformError::BackupCancelled) => {
+                        return Ok(DirectDeleteOutcome::Cancelled {
+                            completed_targets: 0,
+                            total_targets,
+                        });
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        if !any_present {
+            return Ok(DirectDeleteOutcome::NothingToDo);
+        }
+
+        observer.progress(DirectDeleteProgress {
+            completed_targets: 0,
+            total_targets,
+        });
+        let mut deleted_targets = 0usize;
+        let mut skipped_targets = 0usize;
+        for target in &targets {
+            if observer.should_cancel() {
+                return Ok(DirectDeleteOutcome::Cancelled {
+                    completed_targets: deleted_targets,
+                    total_targets,
+                });
+            }
+            match delete_direct_target(target) {
+                Ok(true) => deleted_targets += 1,
+                Ok(false) => skipped_targets += 1,
+                Err(error) => {
+                    return Ok(DirectDeleteOutcome::Failed {
+                        deleted_targets,
+                        skipped_targets,
+                        error: Box::new(error),
+                    });
+                }
+            }
+            observer.progress(DirectDeleteProgress {
+                completed_targets: deleted_targets,
+                total_targets,
+            });
+        }
+        if deleted_targets == 0 {
+            Ok(DirectDeleteOutcome::NothingToDo)
+        } else {
+            Ok(DirectDeleteOutcome::Completed {
+                deleted_targets,
+                skipped_targets,
+            })
+        }
+    }
+
+    struct DirectDeleteBackupObserver<'a> {
+        observer: &'a mut dyn DirectDeleteObserver,
+    }
+
+    impl BackupObserver for DirectDeleteBackupObserver<'_> {
+        fn should_cancel(&self) -> bool {
+            self.observer.should_cancel()
+        }
+    }
+
+    fn delete_direct_target(target: &LeftoverTarget) -> Result<bool, PlatformError> {
+        match target {
+            LeftoverTarget::FileSystem(path) => {
+                match fs::symlink_metadata(path) {
+                    Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+                    Err(_) => return Err(PlatformError::BackupIo),
+                }
+                remove_path(path)?;
+                match fs::symlink_metadata(path) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+                    _ => Err(PlatformError::BackupIo),
+                }
+            }
+            LeftoverTarget::RegistryKey(key) => {
+                if !registry_key_exists(key)? {
+                    return Ok(false);
+                }
+                delete_registry_key(key)?;
+                if registry_key_exists(key)? {
+                    Err(PlatformError::BackupRegistry { code: 5 })
+                } else {
+                    Ok(true)
+                }
+            }
+            LeftoverTarget::RegistryValue { key, name } => {
+                if !registry_value_exists(key, name)? {
+                    return Ok(false);
+                }
+                delete_registry_value(key, name)?;
+                if registry_value_exists(key, name)? {
+                    Err(PlatformError::BackupRegistry { code: 5 })
+                } else {
+                    Ok(true)
+                }
+            }
+        }
     }
 
     fn cancel_backup(
@@ -3128,6 +3365,128 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn permanently_deletes_targets_without_creating_a_backup() {
+        let dir = tempdir().expect("temp dir");
+        let store = store(dir.path());
+        let target = dir.path().join("Contoso");
+        fs::create_dir_all(target.join("nested")).expect("dir");
+        let readonly = target.join("nested").join("readonly.txt");
+        fs::write(&readonly, b"permanent").expect("file");
+        let mut permissions = fs::metadata(&readonly).expect("metadata").permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&readonly, permissions).expect("readonly");
+        let missing = dir.path().join("Missing");
+
+        let outcome = store
+            .delete_targets(&[filesystem_target(&target), filesystem_target(&missing)])
+            .expect("permanent delete");
+
+        assert_eq!(
+            outcome,
+            DirectDeleteOutcome::Completed {
+                deleted_targets: 1,
+                skipped_targets: 1,
+            }
+        );
+        assert!(!target.exists());
+        assert!(store.list_backups().expect("list").is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn permanent_delete_reports_nothing_to_do_when_all_targets_are_gone() {
+        let dir = tempdir().expect("temp dir");
+        let store = store(dir.path());
+        let missing = dir.path().join("Missing");
+
+        let outcome = store
+            .delete_targets(&[filesystem_target(&missing)])
+            .expect("missing target");
+
+        assert_eq!(outcome, DirectDeleteOutcome::NothingToDo);
+        assert!(store.list_backups().expect("list").is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn permanent_delete_rejects_nested_junctions_before_deleting_anything() {
+        let dir = tempdir().expect("temp dir");
+        let store = store(dir.path());
+        let target = dir.path().join("Contoso");
+        let outside = dir.path().join("Outside");
+        fs::create_dir_all(&target).expect("target dir");
+        fs::create_dir_all(&outside).expect("outside dir");
+        fs::write(target.join("keep.txt"), b"keep").expect("target file");
+        fs::write(outside.join("secret.txt"), b"secret").expect("outside file");
+        let link = target.join("linked");
+        let status = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&outside)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("run mklink");
+        if !status.success() {
+            return;
+        }
+
+        let result = store.delete_targets(&[filesystem_target(&target)]);
+
+        assert!(matches!(result, Err(PlatformError::BackupUnsafeTarget)));
+        assert!(target.join("keep.txt").is_file());
+        assert!(outside.join("secret.txt").is_file());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn permanent_delete_cancels_between_targets_without_rollback_claims() {
+        struct CancelAfterFirst {
+            progress: Vec<DirectDeleteProgress>,
+        }
+
+        impl DirectDeleteObserver for CancelAfterFirst {
+            fn progress(&mut self, progress: DirectDeleteProgress) {
+                self.progress.push(progress);
+            }
+
+            fn should_cancel(&self) -> bool {
+                self.progress
+                    .iter()
+                    .any(|progress| progress.completed_targets >= 1)
+            }
+        }
+
+        let dir = tempdir().expect("temp dir");
+        let store = store(dir.path());
+        let first = dir.path().join("first.txt");
+        let second = dir.path().join("second.txt");
+        fs::write(&first, b"first").expect("first");
+        fs::write(&second, b"second").expect("second");
+        let mut observer = CancelAfterFirst {
+            progress: Vec::new(),
+        };
+
+        let outcome = store
+            .delete_targets_with_observer(
+                &[filesystem_target(&first), filesystem_target(&second)],
+                &mut observer,
+            )
+            .expect("cancelled permanent delete");
+
+        assert_eq!(
+            outcome,
+            DirectDeleteOutcome::Cancelled {
+                completed_targets: 1,
+                total_targets: 2,
+            }
+        );
+        assert!(!first.exists());
+        assert!(second.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn copy_fallback_verifies_before_removing_the_source() {
         let dir = tempdir().expect("temp dir");
         let mut store = store(dir.path());
@@ -3650,6 +4009,44 @@ mod tests {
                 .expect("missing registry value");
             assert_eq!(missing_value, BackupRunOutcome::NothingToDo);
             assert!(store.list_backups().expect("list").is_empty());
+        }
+
+        #[test]
+        #[ignore = "writes the real Windows registry; run only with UNIS_DISPOSABLE_MACHINE=1"]
+        fn permanently_deletes_a_real_registry_key() {
+            let path = format!(
+                r"Software\Contoso\unis-direct-delete-test-{}",
+                std::process::id()
+            );
+            delete_key(&path);
+            let root = create_key(&path);
+            set_sz(root, "Mode", "permanent");
+            // SAFETY: `root` came from a successful create and is closed once.
+            unsafe {
+                let _ = RegCloseKey(root);
+            }
+
+            let dir = tempdir().expect("temp dir");
+            let store = store(dir.path());
+            let key = RegistryKeyRef::new(
+                RegistryHive::CurrentUser,
+                RegistryView::Registry64,
+                path.clone(),
+            );
+            let outcome = store
+                .delete_targets(&[LeftoverTarget::RegistryKey(key)])
+                .expect("permanent registry delete");
+
+            assert_eq!(
+                outcome,
+                DirectDeleteOutcome::Completed {
+                    deleted_targets: 1,
+                    skipped_targets: 0,
+                }
+            );
+            assert!(!key_exists(&path));
+            assert!(store.list_backups().expect("list").is_empty());
+            delete_key(&path);
         }
     }
 }

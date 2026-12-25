@@ -7,7 +7,7 @@ Initial rules, expanded as the interface evolves. References: Argus's `docs/desi
 - **Information first**: the list is the star; name, publisher, version, size, and install date scan at a glance. Numbers use tabular digits and sort by display precision.
 - **Clear states**: installed, uninstalled, reboot required, scanning, safe to clean, needs review, and protected each have explicit text and color, never color alone.
 - **Destructive actions stand out**: uninstall and cleanup use warning colors; confirmation dialogs state the affected scope and whether it is backed up.
-- **Safe by default**: cleanup always previews first; backup status and a "restorable" entry are always visible; there is no default one-click silent-clean button.
+- **Safe by default**: cleanup always previews first; backup is checked by default and its "restorable" status is visible; disabling backup exposes a danger warning and changes the action to permanent deletion; there is no default one-click silent-clean button.
 
 ## Theme and colors
 
@@ -33,6 +33,7 @@ Initial rules, expanded as the interface evolves. References: Argus's `docs/desi
 - The search box auto-focuses; IME input works and composition does not trigger shortcuts.
 - Uninstall and cleanup progress can be cancelled; after cancellation, state what step was reached and never pretend changes were rolled back.
 - Leftover items that no longer exist before cleanup are skipped; when all targets are gone, report nothing to clean without creating an empty backup or error.
+- The cleanup confirmation keeps **Back up selected items before cleaning** checked by default. Clearing it changes the explanation and confirm button to an irreversible permanent-delete action; progress and cancellation copy must state that deleted items cannot be restored.
 - **Scan leftovers** asks for an app name or registry identifier, supports submitting with Enter, and explains that name-derived candidates always need review.
 - Focus stays inside an open dialog and returns to the triggering control after close.
 - The title-bar settings button opens settings; while the settings dialog is open, focus stays inside it, and Esc or "Done" closes it back to the search box.

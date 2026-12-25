@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use unis_app::{
-    CleanupObserver, CleanupOutcome, CleanupProgress, LeftoverPreviewSession,
+    CleanupMode, CleanupObserver, CleanupOutcome, CleanupProgress, LeftoverPreviewSession,
     LeftoverSnapshotSession, RestorePlan, RestoreReport, UninstallObserver,
 };
 use unis_core::{
@@ -50,6 +50,7 @@ pub trait AppActions: Send + Sync + 'static {
     fn clean_leftovers(
         &self,
         session: &LeftoverPreviewSession,
+        mode: CleanupMode,
         cancel: &AtomicBool,
         progress: &mut dyn FnMut(CleanupProgress),
     ) -> Result<CleanupOutcome, String>;
@@ -109,12 +110,20 @@ impl AppActions for SystemActions {
     fn clean_leftovers(
         &self,
         session: &LeftoverPreviewSession,
+        mode: CleanupMode,
         cancel: &AtomicBool,
         progress: &mut dyn FnMut(CleanupProgress),
     ) -> Result<CleanupOutcome, String> {
         let mut observer = CleanupProgressObserver { progress, cancel };
-        unis_app::backup_selected_leftovers_observed(session, &mut observer)
-            .map_err(|error| error.to_string())
+        match mode {
+            CleanupMode::Backup => {
+                unis_app::backup_selected_leftovers_observed(session, &mut observer)
+            }
+            CleanupMode::Permanent => {
+                unis_app::delete_selected_leftovers_observed(session, &mut observer)
+            }
+        }
+        .map_err(|error| error.to_string())
     }
 
     fn list_backups(&self) -> Result<Vec<BackupSummary>, String> {

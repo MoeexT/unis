@@ -8,10 +8,10 @@ use anyhow::bail;
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 use unis_app::{
-    AppError, CleanupOutcome, LeftoverPreviewSession, LeftoverSnapshotSession,
-    backup_selected_leftovers, execute_uninstall, plan_uninstall, prepare_restore, resolve_target,
-    restore_backup, scan_leftovers, scan_leftovers_after_uninstall, scan_leftovers_by_target,
-    try_capture_leftover_session,
+    AppError, CleanupMode, CleanupOutcome, LeftoverPreviewSession, LeftoverSnapshotSession,
+    backup_selected_leftovers, delete_selected_leftovers, execute_uninstall, plan_uninstall,
+    prepare_restore, resolve_target, restore_backup, scan_leftovers,
+    scan_leftovers_after_uninstall, scan_leftovers_by_target, try_capture_leftover_session,
 };
 use unis_core::{
     BackupManifest, ExitOutcome, InstalledApp, JobState, LeftoverClass, LeftoverPreview,
@@ -97,6 +97,9 @@ pub enum Command {
         /// Skip the confirmation prompt.
         #[arg(long)]
         yes: bool,
+        /// Permanently delete selected leftovers without creating a backup.
+        #[arg(long)]
+        no_backup: bool,
         /// Show what would be cleaned without changing anything.
         #[arg(long)]
         dry_run: bool,
@@ -141,7 +144,11 @@ trait CliBackend {
 
     fn scan(&self, target: &str) -> Result<LeftoverPreviewSession, AppError>;
 
-    fn clean(&self, session: &LeftoverPreviewSession) -> Result<CleanupOutcome, AppError>;
+    fn clean(
+        &self,
+        session: &LeftoverPreviewSession,
+        mode: CleanupMode,
+    ) -> Result<CleanupOutcome, AppError>;
 
     fn prepare_restore(&self, backup_id: &str) -> Result<RestorePlan, AppError>;
 
@@ -209,8 +216,15 @@ impl CliBackend for RealBackend {
         }
     }
 
-    fn clean(&self, session: &LeftoverPreviewSession) -> Result<CleanupOutcome, AppError> {
-        backup_selected_leftovers(session)
+    fn clean(
+        &self,
+        session: &LeftoverPreviewSession,
+        mode: CleanupMode,
+    ) -> Result<CleanupOutcome, AppError> {
+        match mode {
+            CleanupMode::Backup => backup_selected_leftovers(session),
+            CleanupMode::Permanent => delete_selected_leftovers(session),
+        }
     }
 
     fn prepare_restore(&self, backup_id: &str) -> Result<RestorePlan, AppError> {
@@ -379,9 +393,15 @@ fn run_cli(cli: Cli, backend: &dyn CliBackend, io: &mut CliIo<'_>) -> anyhow::Re
             target,
             include_review,
             yes,
+            no_backup,
             dry_run,
             json,
         } => {
+            let mode = if no_backup {
+                CleanupMode::Permanent
+            } else {
+                CleanupMode::Backup
+            };
             let mut session = backend.scan(&target)?;
             if include_review {
                 let review_keys: Vec<String> = session
@@ -405,7 +425,7 @@ fn run_cli(cli: Cli, backend: &dyn CliBackend, io: &mut CliIo<'_>) -> anyhow::Re
 
             if summary.selected_count == 0 {
                 if json {
-                    write_scan_output(io.output, dry_run, false, &session, None)?;
+                    write_scan_output(io.output, dry_run, false, &session, None, None)?;
                 } else if dry_run {
                     writeln!(io.output, "Dry run: nothing would be cleaned.")?;
                 } else if session.preview().is_empty() {
@@ -421,29 +441,46 @@ fn run_cli(cli: Cli, backend: &dyn CliBackend, io: &mut CliIo<'_>) -> anyhow::Re
 
             if dry_run {
                 if json {
-                    write_scan_output(io.output, true, false, &session, None)?;
+                    write_scan_output(io.output, true, false, &session, None, None)?;
+                } else if no_backup {
+                    writeln!(
+                        io.output,
+                        "Dry run: selected leftovers would be permanently deleted without creating a backup."
+                    )?;
                 } else {
                     writeln!(io.output, "Dry run: nothing was changed.")?;
                 }
                 return Ok(0);
             }
 
-            if !yes && !confirm(io, "Clean the selected leftovers? [y/N] ")? {
+            let prompt = if no_backup {
+                "Permanently delete the selected leftovers without a backup? This cannot be undone. [y/N] "
+            } else {
+                "Clean the selected leftovers? [y/N] "
+            };
+            if !yes && !confirm(io, prompt)? {
                 if json {
-                    write_scan_output(io.output, false, true, &session, None)?;
+                    write_scan_output(io.output, false, true, &session, None, None)?;
                 } else {
                     writeln!(io.output, "Cleanup cancelled.")?;
                 }
                 return Ok(EXIT_USER_CANCELLED);
             }
 
-            match backend.clean(&session)? {
+            match backend.clean(&session, mode)? {
                 CleanupOutcome::Completed {
                     manifest,
                     skipped_targets,
                 } => {
                     if json {
-                        write_scan_output(io.output, false, false, &session, Some(&manifest))?;
+                        write_scan_output(
+                            io.output,
+                            false,
+                            false,
+                            &session,
+                            Some(&manifest),
+                            None,
+                        )?;
                     } else {
                         writeln!(
                             io.output,
@@ -460,9 +497,35 @@ fn run_cli(cli: Cli, backend: &dyn CliBackend, io: &mut CliIo<'_>) -> anyhow::Re
                         }
                     }
                 }
+                CleanupOutcome::Deleted {
+                    deleted_targets,
+                    skipped_targets,
+                } => {
+                    if json {
+                        write_scan_output(
+                            io.output,
+                            false,
+                            false,
+                            &session,
+                            None,
+                            Some((deleted_targets, skipped_targets)),
+                        )?;
+                    } else {
+                        writeln!(
+                            io.output,
+                            "Permanently deleted {deleted_targets} item(s) without creating a backup."
+                        )?;
+                        if skipped_targets > 0 {
+                            writeln!(
+                                io.output,
+                                "Skipped {skipped_targets} selected item(s) that no longer exist."
+                            )?;
+                        }
+                    }
+                }
                 CleanupOutcome::NothingToDo => {
                     if json {
-                        write_scan_output(io.output, false, false, &session, None)?;
+                        write_scan_output(io.output, false, false, &session, None, None)?;
                     } else {
                         writeln!(
                             io.output,
@@ -980,6 +1043,10 @@ struct ScanOutput<'a> {
     selection: LeftoverSelectionSummary,
     #[serde(skip_serializing_if = "Option::is_none")]
     backup: Option<&'a BackupManifest>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deleted_targets: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skipped_targets: Option<usize>,
 }
 
 fn write_scan_output(
@@ -988,6 +1055,7 @@ fn write_scan_output(
     cancelled: bool,
     session: &LeftoverPreviewSession,
     backup: Option<&BackupManifest>,
+    deleted: Option<(usize, usize)>,
 ) -> anyhow::Result<()> {
     let value = ScanOutput {
         dry_run,
@@ -995,6 +1063,8 @@ fn write_scan_output(
         preview: session.preview(),
         selection: session.summary(),
         backup,
+        deleted_targets: deleted.map(|(deleted_targets, _)| deleted_targets),
+        skipped_targets: deleted.map(|(_, skipped_targets)| skipped_targets),
     };
     serde_json::to_writer_pretty(&mut *output, &value)?;
     writeln!(output)?;
@@ -1357,7 +1427,11 @@ mod tests {
             Err(AppError::Platform(PlatformError::Unsupported))
         }
 
-        fn clean(&self, _session: &LeftoverPreviewSession) -> Result<CleanupOutcome, AppError> {
+        fn clean(
+            &self,
+            _session: &LeftoverPreviewSession,
+            _mode: CleanupMode,
+        ) -> Result<CleanupOutcome, AppError> {
             Err(AppError::Platform(PlatformError::Unsupported))
         }
 
@@ -1803,6 +1877,7 @@ mod tests {
         report: RestoreReport,
         outcome: RefCell<CleanupOutcome>,
         cleaned: RefCell<Vec<LeftoverPreviewSession>>,
+        modes: RefCell<Vec<CleanupMode>>,
         restored: RefCell<Vec<(String, bool)>>,
         runner: FakeRunner,
         elevation: FakeElevation,
@@ -1838,6 +1913,7 @@ mod tests {
                     skipped_targets: 0,
                 }),
                 cleaned: RefCell::new(Vec::new()),
+                modes: RefCell::new(Vec::new()),
                 restored: RefCell::new(Vec::new()),
                 runner: FakeRunner::exited(0),
                 elevation: FakeElevation {
@@ -1865,8 +1941,13 @@ mod tests {
             Ok(self.session.clone())
         }
 
-        fn clean(&self, session: &LeftoverPreviewSession) -> Result<CleanupOutcome, AppError> {
+        fn clean(
+            &self,
+            session: &LeftoverPreviewSession,
+            mode: CleanupMode,
+        ) -> Result<CleanupOutcome, AppError> {
             self.cleaned.borrow_mut().push(session.clone());
+            self.modes.borrow_mut().push(mode);
             Ok(self.outcome.borrow().clone())
         }
 
@@ -1896,6 +1977,7 @@ mod tests {
             "scan",
             "Contoso App",
             "--include-review",
+            "--no-backup",
             "--yes",
             "--dry-run",
             "--json",
@@ -1904,12 +1986,14 @@ mod tests {
                 target,
                 include_review,
                 yes,
+                no_backup,
                 dry_run,
                 json,
             } => {
                 assert_eq!(target, "Contoso App");
                 assert!(include_review);
                 assert!(yes);
+                assert!(no_backup);
                 assert!(dry_run);
                 assert!(json);
             }
@@ -2016,6 +2100,7 @@ mod tests {
         assert_eq!(result.expect("exit code"), 0);
         let cleaned = backend.cleaned.borrow();
         assert_eq!(cleaned.len(), 1);
+        assert_eq!(*backend.modes.borrow(), vec![CleanupMode::Backup]);
         assert_eq!(
             cleaned[0].selected_targets(),
             vec![fs(r"C:\Program Files\Contoso"), registry_key()]
@@ -2070,6 +2155,59 @@ mod tests {
         assert_eq!(result.expect("exit code"), 0);
         assert!(output.contains("Cleaned 1 item(s) into backup 1700000000-contoso"));
         assert!(output.contains("Skipped 1 selected item(s) that no longer exist."));
+    }
+
+    #[test]
+    fn scan_no_backup_permanently_deletes_without_a_manifest() {
+        let backend = FakeServiceBackend::new();
+        *backend.outcome.borrow_mut() = CleanupOutcome::Deleted {
+            deleted_targets: 2,
+            skipped_targets: 1,
+        };
+
+        let (result, output, _) = execute(
+            &["scan", "Contoso App", "--no-backup", "--yes"],
+            &backend,
+            "",
+            false,
+        );
+        assert_eq!(result.expect("exit code"), 0);
+        assert!(output.contains("Permanently deleted 2 item(s) without creating a backup."));
+        assert!(output.contains("Skipped 1 selected item(s) that no longer exist."));
+        assert_eq!(*backend.modes.borrow(), vec![CleanupMode::Permanent]);
+
+        let (result, output, _) = execute(
+            &["scan", "Contoso App", "--no-backup", "--yes", "--json"],
+            &backend,
+            "",
+            false,
+        );
+        assert_eq!(result.expect("exit code"), 0);
+        let value: serde_json::Value = serde_json::from_str(&output).expect("json");
+        assert_eq!(value["deleted_targets"], 2);
+        assert_eq!(value["skipped_targets"], 1);
+        assert!(value.get("backup").is_none());
+        assert_eq!(
+            *backend.modes.borrow(),
+            vec![CleanupMode::Permanent, CleanupMode::Permanent]
+        );
+    }
+
+    #[test]
+    fn scan_no_backup_dry_run_explains_the_permanent_mode() {
+        let backend = FakeServiceBackend::new();
+        let (result, output, _) = execute(
+            &["scan", "Contoso App", "--no-backup", "--dry-run"],
+            &backend,
+            "",
+            false,
+        );
+
+        assert_eq!(result.expect("exit code"), 0);
+        assert!(output.contains(
+            "Dry run: selected leftovers would be permanently deleted without creating a backup."
+        ));
+        assert!(backend.cleaned.borrow().is_empty());
     }
 
     #[test]
@@ -2312,7 +2450,11 @@ mod tests {
             Err(AppError::Platform(PlatformError::Unsupported))
         }
 
-        fn clean(&self, _session: &LeftoverPreviewSession) -> Result<CleanupOutcome, AppError> {
+        fn clean(
+            &self,
+            _session: &LeftoverPreviewSession,
+            _mode: CleanupMode,
+        ) -> Result<CleanupOutcome, AppError> {
             Err(AppError::Platform(PlatformError::Unsupported))
         }
 
@@ -2567,7 +2709,11 @@ mod tests {
             Err(AppError::Platform(PlatformError::Unsupported))
         }
 
-        fn clean(&self, _session: &LeftoverPreviewSession) -> Result<CleanupOutcome, AppError> {
+        fn clean(
+            &self,
+            _session: &LeftoverPreviewSession,
+            _mode: CleanupMode,
+        ) -> Result<CleanupOutcome, AppError> {
             Err(AppError::Platform(PlatformError::Unsupported))
         }
 

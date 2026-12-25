@@ -30,6 +30,6 @@ This page lists requests that were evaluated and are either out of scope or not 
 | --- | --- |
 | Elevating at process start or staying elevated as administrator | Too much privilege surface; drag-and-drop, COM, and single-instance behavior all suffer |
 | Hard-coding special cases for individual software | Not maintainable; use general rules and user-editable rule files |
-| Permanently deleting leftovers without a backup before uninstalling | Data safety comes first; a failed backup must abort deletion |
+| Deleting leftovers without a backup unless the user explicitly opts in | Data safety comes first, so backup stays the default and the irreversible no-backup mode requires a separate warning and confirmation |
 | Following junctions/symlinks when deleting targets | Deleting a link's target can destroy unrelated directories |
 | Using OpenSpec or a separate PRD | Use `docs/` + `changes/` + executable scenarios to avoid multiple sources of truth; see [development.md](development.md) |

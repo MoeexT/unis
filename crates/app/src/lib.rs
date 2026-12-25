@@ -14,11 +14,13 @@ pub mod settings;
 pub mod uninstall;
 
 pub use backup::{
-    CleanupCancellation, CleanupObserver, CleanupOutcome, CleanupPhase, CleanupProgress,
-    NoopCleanupObserver, backup_selected_leftovers, backup_selected_leftovers_observed,
-    backup_selected_leftovers_observed_with, backup_selected_leftovers_with, delete_backup,
-    delete_backup_with, list_backups, list_backups_with, prepare_restore, prepare_restore_with,
-    restore_backup, restore_backup_with,
+    CleanupCancellation, CleanupMode, CleanupObserver, CleanupOutcome, CleanupPhase,
+    CleanupProgress, NoopCleanupObserver, backup_selected_leftovers,
+    backup_selected_leftovers_observed, backup_selected_leftovers_observed_with,
+    backup_selected_leftovers_with, delete_backup, delete_backup_with, delete_selected_leftovers,
+    delete_selected_leftovers_observed, delete_selected_leftovers_observed_with,
+    delete_selected_leftovers_with, list_backups, list_backups_with, prepare_restore,
+    prepare_restore_with, restore_backup, restore_backup_with,
 };
 pub use elevation::{ELEVATED_FLAG, run_elevated_request, run_elevated_request_with};
 pub use icons::{
@@ -73,6 +75,15 @@ pub enum AppError {
     NoTargetsSelected,
     #[error("selected leftovers are in use or their occupancy could not be verified")]
     OccupancyBlocked,
+    #[error(
+        "permanently deleted {deleted_targets} item(s) before permanent cleanup failed ({skipped_targets} already missing): {source}"
+    )]
+    PermanentDeleteFailed {
+        deleted_targets: usize,
+        skipped_targets: usize,
+        #[source]
+        source: unis_platform::PlatformError,
+    },
     #[error("restoring would overwrite {count} existing target(s)")]
     RestoreConflict { count: usize },
 }

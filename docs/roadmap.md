@@ -27,6 +27,7 @@ Only work with an agreed direction is listed. Rejected requests are in [wont-do.
 - [x] Leftover rules and before/after uninstall snapshots
 - [x] Scan leftover files, shortcuts, and registry keys of already-uninstalled apps
 - [x] Leftover preview and classification
+- [x] Explicit cleanup without a backup (permanent deletion)
 - [x] Occupancy detection (Restart Manager)
 - [x] Quarantine backup, manifests, and restore
 - [x] CLI: `scan`, `restore`
