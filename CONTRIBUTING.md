@@ -1,28 +1,28 @@
-# 参与贡献
+# Contributing
 
-感谢关注 unis。提交前请先看 [docs/scope.md](docs/scope.md) 与 [docs/wont-do.md](docs/wont-do.md)。
+Thanks for your interest in unis. Before submitting, read [docs/scope.md](docs/scope.md) and [docs/wont-do.md](docs/wont-do.md).
 
-## 报告问题与提建议
+## Reporting issues and proposing ideas
 
-- 一个 Issue 只写一个问题或一个需求，使用仓库的 Issue 表单。
-- 提功能建议前先搜索已有 Issue，并确认不在 [docs/wont-do.md](docs/wont-do.md) 中。
-- 缺陷报告请写明复现步骤、期望结果、Windows 版本与内部版本号、unis 版本、安装方式（便携版/安装版）与架构。
-- 日志请先检查不含用户名、个人路径与凭据；安全问题不要公开提交，走 GitHub 私密漏洞报告。
+- One Issue covers one problem or request, using the repository's Issue forms.
+- Search existing Issues before proposing a feature and confirm it is not listed in [docs/wont-do.md](docs/wont-do.md).
+- Bug reports should include reproduction steps, expected results, Windows version and build number, unis version, installation type (portable/installed), and architecture.
+- Check logs for user names, personal paths, and credentials before sharing; report security issues privately via GitHub security advisories instead of public Issues.
 
-## 拉取请求
+## Pull requests
 
-- 1.0 之前不接受外部拉取请求，请通过 Issue 反馈问题与建议；维护者自己的改动按以下要求执行。
-- 较大的改动（新功能、架构调整、新增依赖）请先开 Issue 讨论方向。
-- 一个 PR 只处理一件事；说明改动概述、原因、思路、影响与验证记录。
-- 界面改动必须附实际运行截图，注明主题、窗口尺寸与缩放；涉及交互或动画时附录屏或连续帧。
-- 行为变化需附测试，并更新对应文档与 `changes/` 条目。
-- 使用 AI 辅助编写时，在正文中注明模型名称与版本。
-- 提交信息遵循 Conventional Commits，格式与发布流程见 [docs/releasing.md](docs/releasing.md)。
+- External pull requests are not accepted before 1.0; please use Issues for feedback and suggestions. Maintainer changes follow the requirements below.
+- For larger changes (new features, architecture adjustments, new dependencies), open an Issue to discuss direction first.
+- One PR handles one thing; describe the change, motivation, approach, impact, and validation record.
+- Interface changes must include real running screenshots with theme, window size, and scale noted; include a recording or frame sequence for interactions or animations.
+- Behavior changes need tests plus updated documentation and a `changes/` entry.
+- When AI assistance is used, mention the model name and version in the description.
+- Commit messages follow Conventional Commits; see [docs/releasing.md](docs/releasing.md) for the format and release process.
 
-## 开发
+## Development
 
-环境、命令、测试策略与验证分级见 [docs/development.md](docs/development.md) 与 [AGENTS.md](AGENTS.md)。
+Environment, commands, test strategy, and validation levels are in [docs/development.md](docs/development.md) and [AGENTS.md](AGENTS.md).
 
-## 许可
+## License
 
-项目使用 [GNU Affero General Public License v3.0 only](LICENSE)（AGPL-3.0-only）。提交的贡献按同一许可授权。
+The project is licensed under the [GNU Affero General Public License v3.0 only](LICENSE) (AGPL-3.0-only). Contributions are licensed under the same terms.

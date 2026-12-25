@@ -1,72 +1,72 @@
-# 架构
+# Architecture
 
-## 原则
+## Principles
 
-- 分层清晰、依赖单向：领域逻辑不依赖 UI，也不依赖 Win32
-- 所有操作系统调用集中在平台层，可用假实现替换以便测试
-- UI 线程不做 IO；大列表使用快照与索引，不逐帧复制
-- 破坏性操作（删除、提权）只在应用层编排，并受 [safety.md](safety.md) 约束
-- 一个可执行文件同时提供 GUI 与 CLI，共享同一套用例
+- Clear layers with one-way dependencies: domain logic depends on neither UI nor Win32
+- All OS calls live in the platform layer and can be replaced with fakes for tests
+- The UI thread does no IO; large lists use snapshots and indices instead of copying every frame
+- Destructive operations (deletion, elevation) are orchestrated only in the app layer and obey [safety.md](safety.md)
+- One executable provides both GUI and CLI, sharing the same use cases
 
-## Crate 规划
+## Crate plan
 
-| Crate | 职责 | 依赖 |
+| Crate | Responsibility | Dependencies |
 | --- | --- | --- |
-| `unis-core` | 领域模型（已安装程序、卸载计划、残留项、备份清单、任务状态）、UninstallString 解析、残留规则、快照差异、计划生成；纯逻辑，不依赖 UI 与 OS | 无 |
-| `unis-platform` | Win32/WinRT 封装：注册表（含 64/32 位视图）、MSI、Shell 图标、快捷方式、进程与 Restart Manager、文件系统、提权启动、命名管道/临时文件 IPC；对测试提供 trait 与假实现 | `unis-core` |
-| `unis-app` | 用例编排：枚举、卸载作业状态机、残留扫描、备份/还原、任务队列（进度、取消）、设置、提权路由；定义端口 | `unis-core`、`unis-platform` |
-| `unis-ui` | GPUI 视图、组件、主题、键盘与焦点；只读应用状态、发命令 | `unis-app`、`unis-core` |
-| `unis-cli` | 参数解析、JSON 输出、退出码；调用 `unis-app` 用例 | `unis-app`、`unis-core` |
+| `unis-core` | Domain models (installed app, uninstall plan, leftover item, backup manifest, job state), UninstallString parsing, leftover rules, snapshot diffing, plan generation; pure logic with no UI or OS dependencies | none |
+| `unis-platform` | Win32/WinRT wrappers: registry (including 64/32-bit views), MSI, Shell icons, shortcuts, processes and Restart Manager, filesystem, elevation launch, named pipes/temp-file IPC; exposes traits and fakes for tests | `unis-core` |
+| `unis-app` | Use-case orchestration: enumeration, uninstall job state machine, leftover scanning, backup/restore, task queue (progress, cancellation), settings, elevation routing; defines ports | `unis-core`, `unis-platform` |
+| `unis-ui` | GPUI views, components, theme, keyboard and focus; reads app state and sends commands only | `unis-app`, `unis-core` |
+| `unis-cli` | Argument parsing, JSON output, exit codes; calls `unis-app` use cases | `unis-app`, `unis-core` |
 
-依赖只能向下：`core ← platform ← app ← ui/cli`。`unis-ui` 不直接调用 `unis-platform`；`unis-core` 不依赖 `windows`、`gpui` 或 `unis-app`。
+Dependencies only flow downward: `core ← platform ← app ← ui/cli`. `unis-ui` never calls `unis-platform` directly; `unis-core` does not depend on `windows`, `gpui`, or `unis-app`.
 
-## 进程与权限
+## Process and privileges
 
-- 主进程以普通权限启动，不自动提权，不安装常驻服务。
-- 需要管理员权限的操作（运行需要提权的卸载器、删除 HKLM/受保护目录、还原到受保护目录）由应用层构造**白名单请求**，通过 `ShellExecuteExW` 的 `runas` 启动 `unis.exe --elevated <请求文件>`。
-- 提权子进程读取请求文件，校验协议版本、应用 ID 与操作类型；卸载时重新枚举注册表并重建命令，只允许机器范围的 HKLM 条目或 MSI，不接受调用方传入的命令行。
-- 提权请求与结果文件放在系统已知的 `%LOCALAPPDATA%\unis\ipc\`，使用随机文件名与 `create_new` 打开，限制文件大小并在执行后删除；调用方等待子进程退出并校验结果。
-- 主进程与提权子进程不共享内存或单实例状态。
+- The main process starts with regular privileges, does not auto-elevate, and installs no resident service.
+- Operations needing administrator rights (running an elevated uninstaller, deleting HKLM/protected directories, restoring into protected directories) are turned by the app layer into **allow-listed requests** and launch `unis.exe --elevated <request file>` via `ShellExecuteExW`'s `runas`.
+- The elevated child reads the request file and validates protocol version, app id, and operation type; for uninstall it re-enumerates the registry and rebuilds the command, allowing only machine-scope HKLM entries or MSI and accepting no caller-provided command line.
+- Elevation requests and results live in `%LOCALAPPDATA%\unis\ipc\` with random names opened with `create_new`, size limits, and deletion after execution; the caller waits for the child and verifies its result.
+- The main process and elevated child share no memory or single-instance state.
 
-## 数据流
+## Data flows
 
-- **枚举**：后台线程调用平台层读取注册表与 MSI，生成不可变的 `Arc<[InstalledApp]>` 快照；UI 只持有索引、筛选与排序状态。
-- **卸载作业**：状态机 `Queued → Preparing → Elevating（如需）→ Running → WaitingExit → Done / Failed / Cancelled`；每个状态变化以事件送到 UI 与 CLI。等待卸载器退出时通过观察者轮询取消信号；取消只停止等待，不终止已启动的卸载器，结果标记为 `WaitCancelled`（CLI 退出码 `1602`）。
-- **残留扫描**：从应用条目生成目标（安装目录、快捷方式、注册表键等）→ 规则匹配 + 卸载前后快照 → 分类为可安全清理 / 需确认 / 受保护 → 预览 → 备份 → 删除 → 验证 → 报告。
-- **备份/还原**：`unis-app` 先归一化并去重目标、检查占用，再由 `BackupStore` 端口写入隔离区；每项先落到 `.staging-<id>` 并回读校验，全部完成后写入清单并原子重命名为正式备份。清理用例通过 `CleanupObserver` 上报阶段（检查占用、捕获、写入清单）与完成数，并在占用检查前后、目标之间、文件哈希/复制与注册表读取循环中轮询取消；取消后回滚暂存区中已捕获的目标并返回取消阶段、完成数与是否回滚完整，回滚不完整时保留暂存目录，备份发布完成后到达的取消不撤销已发布的备份。还原先整体校验清单、目标边界、payload 哈希与全部目标冲突，再逐项替换并回读校验；应用层在存在冲突且未确认覆盖时返回冲突错误。
-- **CLI 扫描与还原**：`unis-cli` 只做参数、输出与退出码编排；`uninstall` 在确认后、启动卸载器前采集只读基线快照，成功后（含需重启）用同一计划采集卸载后快照并对比，随结果输出残留摘要且绝不自动清理；基线不可用时退化为普通扫描，扫描失败不改变卸载退出码。`scan` 调用 `unis-app` 的扫描与清理用例（已安装应用复用快照计划，未安装目标按名称或注册表应用 id 生成候选计划，名称匹配项保持“需确认”），`restore` 调用 `prepare_restore`/`restore_backup`，不复制备份或分类逻辑。
-- **GUI 流程**：`unis-ui` 通过 `AppActions` 端口在后台执行卸载、残留扫描、备份、还原与删除，界面线程只维护状态与渲染；卸载前在后台采集只读基线快照，成功后用同一计划采集卸载后快照并对比，在残留预览中显示对比摘要；基线采集失败或缺失时退化为普通扫描。卸载阶段（记录基线、准备、提权、等待卸载器退出）与进程 PID 通过事件通道从后台送到界面线程更新进度弹窗，界面不做轮询；进度弹窗可取消等待，后台等待循环轮询取消标志，取消结果为 `WaitCancelled` 且不触发残留扫描。清理阶段（检查占用、移入隔离区、写入清单）与完成数同样经事件通道送入清理进度弹窗，弹窗可取消，取消中禁用按钮且 Esc 不关闭；取消结束回到残留预览，按实际结果说明是已还原的取消、回滚不完整的取消还是已发布的成功备份，取消不刷新备份列表。卸载、清理、覆盖还原与删除备份都在明确确认后执行，卸载或清理成功后自动刷新列表与备份状态。
-- **界面设置**：启动时在后台读取 `%APPDATA%\unis\settings.json`（设置 `UNIS_SANDBOX_ROOT` 时为 `<sandbox>\settings.json`），应用到语言、主题、系统组件筛选和列宽；读取完成前用户已改动的设置不会被旧结果覆盖。修改通过应用层在后台串行保存，恢复默认会删除设置文件；保存失败只提示错误并保留本次会话的状态。
-- **自卸载**：`unis-platform` 解析沙箱或 `%APPDATA%`/`%LOCALAPPDATA%` 下的 unis 自有位置，校验目标属于对应根目录，预检普通文件/目录与重解析点后清理设置、缓存、日志与 IPC，并保留隔离区备份；同目录普通文件 `unins000.exe` 存在时视为安装版。`unis-app` 暴露清理自有数据、检测与启动 Inno 卸载器的用例；`unis-cli` 通过 `--uninstall` 编排确认、`--quiet`、`--dry-run`、`--json` 与退出码。安装器的 `[UninstallRun]` 在删除程序文件前调用 `unis.exe --uninstall --quiet`。
+- **Enumeration**: background threads call the platform layer to read the registry and MSI, producing an immutable `Arc<[InstalledApp]>` snapshot; the UI holds only indices, filters, and sorting state.
+- **Uninstall job**: state machine `Queued → Preparing → Elevating (if needed) → Running → WaitingExit → Done / Failed / Cancelled`; each state change is sent to UI and CLI as an event. While waiting for the uninstaller exit, an observer polls the cancellation signal; cancellation only stops waiting and does not terminate the started uninstaller, marking the result `WaitCancelled` (CLI exit code `1602`).
+- **Leftover scan**: build targets from an app entry (install directory, shortcuts, registry keys, etc.) → rule matching + before/after uninstall snapshots → classify as safe to clean / needs review / protected → preview → backup → delete → verify → report.
+- **Backup/restore**: `unis-app` normalizes and deduplicates targets and checks occupancy, then the `BackupStore` port writes to quarantine; each item is first placed in `.staging-<id>` and verified by read-back, and the manifest is written and atomically renamed to a published backup only after everything succeeds. The cleanup use case reports stages (occupancy check, capture, manifest write) and completed counts via `CleanupObserver`, polling cancellation before and after occupancy checks, between targets, and inside file hash/copy and registry read loops. On cancellation, captured targets in staging are rolled back and the cancellation phase, completed count, and rollback completeness are returned; if rollback is incomplete the staging directory is preserved. Cancellation arriving after the backup is published does not undo the published backup. Restore first validates the manifest, target boundaries, payload hashes, and all target conflicts, then replaces items one by one and reads them back; the app layer returns a conflict error when conflicts exist without confirmation.
+- **CLI scan and restore**: `unis-cli` only handles arguments, output, and exit codes. `uninstall` captures a read-only baseline snapshot before launching the uninstaller after confirmation, then on success (including reboot required) captures the post-uninstall snapshot with the same plan and diffs them, outputting a leftover summary alongside the result without ever cleaning automatically; an unavailable baseline falls back to a standalone scan, and a scan failure does not change the uninstall exit code. `scan` calls `unis-app` scan and cleanup use cases (installed apps reuse the snapshot plan; uninstalled targets generate candidate plans by name or registry app id, keeping name matches as "needs review"); `restore` calls `prepare_restore`/`restore_backup`, without duplicating backup or classification logic.
+- **GUI flow**: `unis-ui` runs uninstall, leftover scanning, backup, restore, and deletion in the background via the `AppActions` port; the UI thread only maintains state and renders. Before uninstall it captures a read-only baseline in the background, and after success captures a post-uninstall snapshot with the same plan and shows the comparison summary in the leftover preview; a failed or missing baseline falls back to a standalone scan. Uninstall stages (baseline capture, preparing, elevation, waiting exit) and the process PID flow from background to UI via an event channel to update the progress dialog; the UI does not poll. The progress dialog can cancel waiting; the background wait loop polls the cancel flag, and cancellation yields `WaitCancelled` without triggering a leftover scan. Cleanup stages (occupancy check, move to quarantine, manifest write) and completed counts flow through the same event channel into the cleanup progress dialog, which can be cancelled; while cancelling, buttons are disabled and Esc does not close it. A cancelled cleanup returns to the leftover preview explaining whether it was rolled back, incomplete, or already published, without refreshing the backup list. Uninstall, cleanup, overwrite restore, and backup deletion all run only after explicit confirmation; successful uninstall or cleanup refreshes the list and backup state.
+- **Interface settings**: on startup, `%APPDATA%\unis\settings.json` (or `<sandbox>\settings.json` with `UNIS_SANDBOX_ROOT`) is read in the background and applied to language, theme, system-component visibility, and column widths; settings changed by the user before the read completes are not overwritten by stale results. Changes are saved serially in the background via the app layer; resetting to defaults deletes the settings file; save failures only show an error and keep the session state.
+- **Self-uninstall**: `unis-platform` resolves sandboxed or `%APPDATA%`/`%LOCALAPPDATA%` unis-owned locations, verifies targets belong to those roots, pre-checks regular files/directories and reparse points, then cleans settings, cache, logs, and IPC while keeping quarantine backups; a sibling regular file `unins000.exe` marks an installed build. `unis-app` exposes use cases to clean owned data, detect, and launch the Inno uninstaller; `unis-cli` orchestrates confirmation, `--quiet`, `--dry-run`, `--json`, and exit codes via `--uninstall`. The installer's `[UninstallRun]` calls `unis.exe --uninstall --quiet` before removing program files.
 
-## 平台层要点
+## Platform layer notes
 
-- 注册表：显式区分 `KEY_WOW64_64KEY` / `KEY_WOW64_32KEY` 与 `WOW6432Node`；同时读 HKCU 与 HKLM。
-- MSI：枚举当前用户可见的机器、每用户托管与每用户非托管上下文，只纳入已安装状态；应用层按 ProductCode 与注册表条目合并，机器范围优先。
-- 卸载串：区分 EXE 与 MSI（ProductCode），解析引号、参数与静默参数。
-- 占用检测：Restart Manager 分批注册目录内文件并在查询失败时二分拆分，隔离不可读文件；目录用 DELETE 访问的句柄探测补充当前目录占用；不跟随重解析点；单次扫描限制条目、深度与时间；未检查、截断或失败保持“未知”并附原因，注册表项标为不适用。
-- 文件删除：`\\?\` 长路径；重解析点只删链接本身；只读属性先清除；失败收集并继续。
-- 隔离区备份：默认位于 `%LOCALAPPDATA%\unis\backups\<id>\`（设置 `UNIS_SANDBOX_ROOT` 时为 `<sandbox>\backups\`）；同卷文件与目录直接重命名，跨卷先复制并校验 SHA-256 再删除源项；源项无法删除时保留完整隔离副本并发布清单。目录遍历拒绝重解析点，限制条目数与深度；清单记录原路径、类型、大小、哈希、时间与存储相对路径。
-- 注册表备份：捕获键树与值到 JSON 元数据并生成 UTF-16LE `.reg` 导出；还原时只依据结构化元数据重建并回读校验，不执行外部 `reg.exe`。备份体积在写入前按估算与实际上限双重检查。
-- 备份校验：读取清单时校验 ID、条目存储路径、payload 哈希与 `.reg`/JSON 一致性；还原前拒绝受保护路径、越界目标、隔离区内部目标与重解析点，损坏或被篡改的备份不参与列表与还原。
-- 界面设置：`settings.json` 上限 64 KiB；读取时逐字段容错并把列宽限制在允许范围，内容损坏、字段非法或超限时回退默认值；保存先写入同目录临时文件并同步，再原子替换，拒绝非普通文件与重解析点；重置幂等删除文件。
-- 自卸载：目标路径只允许是沙箱根或 `%APPDATA%\unis` / `%LOCALAPPDATA%\unis` 的直接子项；预检并拒绝重解析点、子项链接与非普通文件；只清理设置、缓存、日志、IPC，保留备份；Inno 卸载器必须是同目录普通文件 `unins000.exe`。
-- 图标与快捷方式：Shell API / COM，后台线程解码，按内容去重缓存。
-- 不引入 WMI；查询失败保持"未知"并给出原因，不编造数据。
+- Registry: explicitly distinguish `KEY_WOW64_64KEY` / `KEY_WOW64_32KEY` and `WOW6432Node`; read both HKCU and HKLM.
+- MSI: enumerate machine, per-user managed, and per-user unmanaged contexts visible to the current user, including only installed products; the app layer merges by ProductCode and registry entry, preferring machine scope.
+- Uninstall strings: distinguish EXE and MSI (ProductCode); parse quotes, arguments, and silent switches.
+- Occupancy detection: register directory files with Restart Manager in batches and bisect on query failure, isolating unreadable files; supplement directory occupancy with DELETE-access handle probes; do not follow reparse points; bound entries, depth, and time per scan; unchecked, truncated, or failed states stay "unknown" with a reason; registry keys are marked not applicable.
+- File deletion: `\\?\` long paths; reparse points delete only the link itself; clear read-only attributes first; collect failures and continue.
+- Quarantine backup: default `%LOCALAPPDATA%\unis\backups\<id>\` (or `<sandbox>\backups\` with `UNIS_SANDBOX_ROOT`); same-volume files and directories are renamed directly, cross-volume ones are copied with SHA-256 verification before deleting the source; if the source cannot be deleted, the complete quarantine copy is kept and the manifest published. Directory traversal rejects reparse points and bounds entries and depth; the manifest records original path, kind, size, hash, time, and stored relative path.
+- Registry backup: capture the key tree and values into JSON metadata and generate a UTF-16LE `.reg` export; restore rebuilds only from structured metadata and verifies by read-back, never invoking external `reg.exe`. Backup size is checked against both estimated and actual limits before writing.
+- Backup validation: reading a manifest validates ID, entry stored paths, payload hashes, and `.reg`/JSON consistency; restore rejects protected paths, out-of-bound targets, targets inside quarantine, and reparse points; corrupt or tampered backups are excluded from listing and restore.
+- Interface settings: `settings.json` is limited to 64 KiB; reads tolerate errors per field and clamp column widths, falling back to defaults for corrupt data, invalid fields, or oversize files; saving writes a sibling temp file, syncs, then atomically replaces, rejecting non-regular files and reparse points; reset idempotently deletes the file.
+- Self-uninstall: targets may only be direct children of the sandbox root or `%APPDATA%\unis` / `%LOCALAPPDATA%\unis`; pre-check and reject reparse points, link children, and non-regular files; only clean settings, cache, logs, and IPC, keeping backups; the Inno uninstaller must be a sibling regular file `unins000.exe`.
+- Icons and shortcuts: Shell API / COM, decoded on background threads, deduplicated by content and cached.
+- No WMI; query failures stay "unknown" with a reason rather than inventing data.
 
-## GPUI 策略
+## GPUI strategy
 
-- 使用 `gpui-kit`（Apache-2.0）起步，版本锁定；不在业务代码里直接依赖 GPUI 内部细节。
-- 只有必须修改 GPUI 时才 fork：放 `third_party/`，改动保存为 patch 文件，并用 `cargo xtask gpui-patches check` 检查（参考 Arke 的做法）。
-- 主题 token、通用组件集中在 `unis-ui`；视图不写死颜色与尺寸（见 [design.md](design.md)）。
-- 大列表虚拟化绘制；表格行复用；不在 `render` 中构建仅用于比较的状态副本。
+- Start with `gpui-kit` (Apache-2.0), version locked; do not depend directly on GPUI internals in business code.
+- Fork only when GPUI must be changed: place it in `third_party/`, keep changes as patch files, and check them with `cargo xtask gpui-patches check` (following Arke's approach).
+- Theme tokens and shared components live in `unis-ui`; views do not hard-code colors or sizes (see [design.md](design.md)).
+- Large lists are virtualized; table rows are reused; `render` does not build state copies for comparison only.
 
-## 测试边界
+## Test boundaries
 
-- 解析、规则、清单、差异、状态机在 `unis-core` 用纯单元测试覆盖。
-- 平台能力经 trait 注入；测试用内存注册表、临时目录、假进程与假提权。
-- 真实系统行为只放在 `#[ignore]` 的实机测试与一次性环境冒烟里；测试绝不写真实用户文件或真实注册表。
+- Parsing, rules, manifests, diffs, and state machines are covered by pure unit tests in `unis-core`.
+- Platform capabilities are injected via traits; tests use in-memory registries, temporary directories, fake processes, and fake elevation.
+- Real-system behavior lives only in `#[ignore]` machine tests and disposable-environment smoke runs; tests never write real user files or the real registry.
 
-## 参考
+## References
 
-来自 Argus/Arke 的具体取舍见 [references.md](references.md)。
+Specific choices taken from Argus/Arke are in [references.md](references.md).

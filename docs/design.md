@@ -1,55 +1,55 @@
-# 界面设计规则
+# Interface design rules
 
-初版规则，随界面实现补充。参考 Argus 的 `docs/design/README.md` 与 Arke 的 `docs/design.md`（仓库地址与本地克隆见 [references.md](references.md)）。
+Initial rules, expanded as the interface evolves. References: Argus's `docs/design/README.md` and Arke's `docs/design.md` (repository links and local clones in [references.md](references.md)).
 
-## 原则
+## Principles
 
-- **信息优先**：列表是主角；名称、发布者、版本、大小、安装日期一眼可扫。数字使用等宽数字并按显示精度排序。
-- **状态清楚**：已安装、已卸载、需重启、扫描中、可清理、需确认、受保护各有明确文字与颜色，不只靠颜色区分。
-- **破坏性操作醒目**：卸载与清理使用警告色；确认框中写明将影响的范围与是否已备份。
-- **默认安全**：清理前必须预览；备份状态与"可还原"入口始终可见；不提供一键静默清理的默认按钮。
+- **Information first**: the list is the star; name, publisher, version, size, and install date scan at a glance. Numbers use tabular digits and sort by display precision.
+- **Clear states**: installed, uninstalled, reboot required, scanning, safe to clean, needs review, and protected each have explicit text and color, never color alone.
+- **Destructive actions stand out**: uninstall and cleanup use warning colors; confirmation dialogs state the affected scope and whether it is backed up.
+- **Safe by default**: cleanup always previews first; backup status and a "restorable" entry are always visible; there is no default one-click silent-clean button.
 
-## 主题与颜色
+## Theme and colors
 
-- 全部颜色、圆角、阴影、字号、间距来自 `unis-ui` 的主题 token；视图与组件不写字面颜色或临时尺寸。
-- 主题可选跟随系统、浅色或深色；跟随系统时响应 Windows 外观变化，显式选择会保存并在下次启动恢复。Windows 11 支持 Mica 与系统强调色，Windows 10 使用不透明背景。
-- 文本与背景对比度不低于 4.5:1，状态标记与相邻颜色不低于 3:1；键盘焦点显示焦点框。
-- 强调色用于选中、焦点与主按钮；破坏性操作使用独立的警告色，不混用。
+- All colors, radii, shadows, font sizes, and spacing come from `unis-ui` theme tokens; views and components do not write literal colors or ad-hoc sizes.
+- Theme choices are follow-system, light, or dark; follow-system reacts to Windows appearance changes, and an explicit choice is saved and restored next launch. Windows 11 supports Mica and system accent color; Windows 10 uses opaque backgrounds.
+- Text contrast against backgrounds is at least 4.5:1, state badges at least 3:1 against adjacent colors; keyboard focus shows a focus ring.
+- Accent color is for selection, focus, and primary buttons; destructive actions use a separate danger color, never mixed.
 
-## 布局与组件
+## Layout and components
 
-- 主窗口：顶部工具栏（搜索、筛选、刷新）、程序列表、可选的右侧/底部详情、状态栏（数量、扫描结果、备份占用）。
-- 按钮、输入框、下拉、开关、复选框、对话框、表格、提示统一来自 `unis-ui::components`，不在页面内另写一份。
-- 长列表虚拟化；列可调整宽度并记住偏好；表头可排序的列使用枚举，不按字符串分支。
-- 列表列宽：窗口宽度不足以容纳偏好列宽时，各列先保留最小宽度，再把可用宽度中超出最小宽度总和的余量按偏好余量的比例分配给各列，不出现横向裁切；窗口变宽后恢复偏好列宽。窄窗口里拖拽列边界只把这一列的增量写入偏好，其他列因窗口变窄而临时收缩的宽度不保存。
-- 详情面板：版本、大小、安装日期用紧凑的键值行；安装位置、卸载命令、静默卸载命令用等宽字体完整换行显示，右侧提供复制按钮，复制后短暂显示完成状态。值为空时显示“未知”，MSI 程序没有卸载命令时说明由 Windows Installer 管理，这些情况下不显示复制按钮。
-- 可滚动区域（详情面板、弹窗正文、残留预览）在滚动时显示主题滚动条，提示还有被窗口高度折叠的内容；滚动条是覆盖层，不改变内容宽度，内容不超出视口时不显示。
-- 空状态、加载中、无结果、权限不足、卸载失败都有专门画面与下一步操作。
-- 设置对话框集中管理界面语言、主题、系统组件与更新显示、列宽恢复默认与恢复全部默认设置；修改立即生效并在后台保存，读写失败时给出可关闭的错误提示，不阻止继续使用。
+- Main window: top toolbar (search, filter, refresh), program list, optional right/bottom details, status bar (count, scan result, backup usage).
+- Buttons, inputs, selects, switches, checkboxes, dialogs, tables, and tooltips all come from `unis-ui::components`; pages do not reimplement them.
+- Long lists virtualize; columns can be resized and preferences remembered; sortable headers use enums rather than string branching.
+- List column widths: when the window is too narrow for preferred widths, each column keeps its minimum width first, then remaining space above the minimum sum is distributed proportionally to preferred extras so nothing is clipped horizontally; widening restores preferred widths. Dragging a column edge in a narrow window saves only that column's delta, not temporary shrinkage of other columns.
+- Details pane: version, size, and install date use compact key-value rows; install location, uninstall command, and quiet uninstall command wrap fully in a monospace font with copy buttons on the right that briefly show a done state. Empty values show "Unknown"; MSI programs without an uninstall command explain that Windows Installer manages them and hide the copy button.
+- Scrollable areas (details pane, modal body, leftover preview) show themed scrollbars while scrolling to hint at content folded by window height; scrollbars are overlays that do not change content width and are hidden when content fits.
+- Empty, loading, no-results, permission-denied, and uninstall-failed states each have dedicated screens and next actions.
+- The settings dialog centrally manages interface language, theme, system-component/update visibility, column reset, and reset-all; changes apply immediately and save in the background; read/write failures show a dismissible error without blocking use.
 
-## 交互与键盘
+## Interaction and keyboard
 
-- 全流程可只用键盘完成：上下选择、Enter 打开详情、Ctrl+F 搜索、Delete 卸载（可配置确认）、Esc 关闭对话框。
-- 搜索框自动聚焦；IME 输入正常，组合输入不触发快捷键。
-- 卸载与清理的进度可取消；取消后给出已执行到哪一步，不假装已回滚。
-- 清理前已不存在的残留项会被跳过；全部目标都已不存在时提示没有需要清理的项目，不创建空备份，也不报错。
-- 对话框打开时焦点限制在框内，关闭后回到触发控件。
-- 标题栏设置按钮打开设置；设置弹窗打开时焦点限制在框内，Esc 或“完成”关闭后回到搜索框。
+- Every flow is keyboard-completable: Up/Down selection, Enter opens details, Ctrl+F search, Delete uninstall (confirmation configurable), Esc closes dialogs.
+- The search box auto-focuses; IME input works and composition does not trigger shortcuts.
+- Uninstall and cleanup progress can be cancelled; after cancellation, state what step was reached and never pretend changes were rolled back.
+- Leftover items that no longer exist before cleanup are skipped; when all targets are gone, report nothing to clean without creating an empty backup or error.
+- Focus stays inside an open dialog and returns to the triggering control after close.
+- The title-bar settings button opens settings; while the settings dialog is open, focus stays inside it, and Esc or "Done" closes it back to the search box.
 
-## 动效
+## Motion
 
-- 页面切换、对话框、进度与列表更新使用短时（约 120–200ms）缓动；不使用持续循环动效。
-- 尊重系统"减少动画"设置；关闭动画时直接切换。
-- 涉及持续绘制的改动需要测量开销，不因动效拖慢列表滚动。
+- Page switches, dialogs, progress, and list updates use short (about 120–200 ms) easing; no continuous looping animations.
+- Respect Windows "reduce motion"; when disabled, switch instantly.
+- Changes involving continuous drawing must measure overhead and not slow list scrolling.
 
-## 文案
+## Copy
 
-- 简体中文界面用书面语、短句，一句只说一件事；按钮用动词（如"卸载""扫描残留""还原"）。
-- 错误文案说明发生了什么、影响范围与下一步；不直接暴露 Win32 错误码，但可在详情中展开原始码。
-- 所有界面文字进入 `locales/`（zh-CN 与 en），代码里不写死。
+- Simplified Chinese interface copy uses written-style short sentences, one fact per sentence; buttons use verbs such as "Uninstall", "Scan leftovers", "Restore".
+- Error copy explains what happened, the impact, and the next step; raw Win32 codes are not exposed directly but can be expanded in details.
+- All interface text lives in `locales/` (zh-CN and en); no hard-coded strings in code.
 
-## 可访问性与测试
+## Accessibility and testing
 
-- 控件有可读名称、角色与状态；图标按钮有文字提示。
-- 新增界面时补 GPUI 测试与步骤文件场景（操作 → 断言/截图），核对 100/125/150/200% 缩放与中英文。
-- 只截取 unis 自己的窗口，不抓取整个桌面，不抢占前台焦点。
+- Controls have readable names, roles, and states; icon buttons have text tooltips.
+- New interface work adds GPUI tests and step-file scenarios (actions → assertions/screenshots), verifying 100/125/150/200% scale and both languages.
+- Capture only unis's own window, never the whole desktop, and never steal foreground focus.

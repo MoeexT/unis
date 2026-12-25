@@ -1,35 +1,35 @@
-# 不做与暂不做
+# Not doing / not yet doing
 
-本页列出已评估、不纳入或暂不纳入 unis 规划的需求及原因。与 [scope.md](scope.md) 冲突时以本页为准；有新场景或数据时可以先开 Issue 讨论。
+This page lists requests that were evaluated and are either out of scope or not yet planned for unis, with reasons. It takes precedence over [scope.md](scope.md) when they conflict; open an Issue to discuss new scenarios or data.
 
-## 超出项目范围
+## Out of project scope
 
-| 需求 | 原因 | 替代做法 |
+| Request | Reason | Alternative |
 | --- | --- | --- |
-| 服务、驱动、启动项管理页面 | Argus 已经完整实现；unis 只做卸载相关能力 | 使用 Argus；残留扫描只识别并清理属于被卸载软件的条目，不提供独立管理页 |
-| 常驻管理员服务 | 安全面大；v1 只需要按操作提权 | 每次操作通过 `runas` 启动一次性提权助手 |
-| 企业批量卸载、多用户审计、远程管理 | 个人工具定位，不引入服务端与账号体系 | 脚本调用 CLI |
-| Linux / macOS 支持 | 依赖 Windows 专属接口 | 无 |
-| HTTP / RPC 服务 | 常驻监听带来鉴权与维护成本 | CLI 或按需启动的进程 |
-| 驱动或系统组件强制删除、绕过 Windows 保护 | 会破坏系统，且容易被安全软件拦截 | 只清理明确属于第三方应用的残留 |
-| 遥测、广告、账号 | 与个人工具、开源原则冲突 | 无 |
+| Service, driver, and startup management pages | Argus already implements them fully; unis only covers uninstall-related capabilities | Use Argus; leftover scanning only identifies and cleans entries belonging to the uninstalled software and does not provide a standalone manager |
+| Resident administrator service | Large attack surface; v1 only needs per-operation elevation | Start a one-shot elevated helper via `runas` for each operation |
+| Enterprise batch uninstall, multi-user auditing, remote management | Personal-tool positioning; no server or account system | Script the CLI |
+| Linux / macOS support | Depends on Windows-specific APIs | None |
+| HTTP / RPC service | Resident listeners add authentication and maintenance costs | CLI or an on-demand process |
+| Force-deleting drivers or system components, bypassing Windows protections | Can break the system and is often blocked by security software | Only clean leftovers clearly belonging to third-party applications |
+| Telemetry, ads, accounts | Conflicts with the personal, open-source positioning | None |
 
-## v1 不做
+## Not in v1
 
-| 需求 | 原因 | 替代做法 |
+| Request | Reason | Alternative |
 | --- | --- | --- |
-| 安装追踪（Install Tracker） | 需要 USN Journal / ETW / 常驻监控，复杂度高 | v1 用规则 + 卸载前后快照；后续再评估 |
-| AppX / MSIX 卸载 | 接口与体验差异大，先保证桌面程序可靠 | v1 至少识别并提示去系统设置处理 |
-| 自动创建系统还原点 | 耗时、权限与行为不可控 | 提供隔离区备份与还原 |
-| 插件系统 | 单人维护成本高，兼容与安全负担大 | 后续只读集成或外部 CLI |
-| 无确认的自动批量清理 | 误删风险高 | 必须预览；脚本用 `--yes` 显式确认 |
+| Install Tracker | Requires USN Journal / ETW / a resident monitor and is complex | v1 uses rules plus before/after uninstall snapshots; re-evaluate later |
+| AppX / MSIX uninstall | Interfaces and experience differ significantly; desktop apps come first | v1 at least identifies them and points users to Windows Settings |
+| Automatic System Restore points | Time-consuming with uncontrollable permissions and behavior | Quarantine backup and restore |
+| Plugin system | High maintenance cost for a single maintainer and a compatibility/security burden | Re-evaluate read-only integrations or an external CLI later |
+| Unconfirmed automatic batch cleanup | High risk of accidental deletion | Preview is mandatory; scripts opt in explicitly with `--yes` |
 
-## 按设计不做
+## By design
 
-| 需求 | 原因 |
+| Request | Reason |
 | --- | --- |
-| 主进程启动即提权、长期以管理员身份运行 | 提权面过大；拖放、COM、单实例都会受影响 |
-| 按单个软件硬编码特判 | 维护不可持续；用通用规则与用户可编辑的规则文件 |
-| 卸载前不备份就永久删除残留 | 数据安全优先；备份失败要中止删除 |
-| 跟随 junction / symlink 删除目标 | 可能误删链接指向的无关目录 |
-| 使用 OpenSpec 或独立 PRD | 采用 `docs/` + `changes/` + 可执行场景，避免多份真相；见 [development.md](development.md) |
+| Elevating at process start or staying elevated as administrator | Too much privilege surface; drag-and-drop, COM, and single-instance behavior all suffer |
+| Hard-coding special cases for individual software | Not maintainable; use general rules and user-editable rule files |
+| Permanently deleting leftovers without a backup before uninstalling | Data safety comes first; a failed backup must abort deletion |
+| Following junctions/symlinks when deleting targets | Deleting a link's target can destroy unrelated directories |
+| Using OpenSpec or a separate PRD | Use `docs/` + `changes/` + executable scenarios to avoid multiple sources of truth; see [development.md](development.md) |

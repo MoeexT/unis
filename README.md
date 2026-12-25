@@ -1,36 +1,36 @@
 # unis
 
-面向 Windows 10 / 11 的开源卸载工具，目标是在日常使用中替代 Uninstall Tool。
+An open-source uninstall utility for Windows 10 and Windows 11, aiming to replace Uninstall Tool in everyday use.
 
-> 状态：早期开发中。原生 GPUI 界面已提供已安装程序列表、卸载确认与执行、残留预览与清理、隔离区备份管理与设置；CLI 的 `list`、`uninstall`、`scan`、`restore` 与 `--uninstall` 自卸载也可用；发布脚本可生成便携版与 Inno Setup 安装器。行为与范围以 `docs/` 为准。
+> Status: early development. The native GPUI interface provides an installed-app list, uninstall confirmation and execution, leftover preview and cleanup, quarantine backup management, and settings; the CLI supports `list`, `uninstall`, `scan`, `restore`, and `--uninstall` self-uninstall; release scripts produce a portable executable and an Inno Setup installer. Behavior and scope follow `docs/`.
 
-## 当前能力
+## Current capabilities
 
-- **已安装程序列表**：注册表（HKLM/HKCU、64/32 位视图）与 MSI，支持搜索、排序、图标和详情
-- **卸载**：交互与静默、按需提权、退出码与重启提示
-- **残留扫描**：规则匹配 + 卸载前后快照，卸载成功后显示对比摘要，预览后清理
-- **备份与还原**：清理前把文件移入隔离区、导出注册表，可还原
-- **CLI**：列出、卸载、扫描、还原，支持 `--json` 与静默模式
-- **界面**：GPUI，纯 Rust，无 WebView；卸载时显示实时阶段与进程 PID、可取消等待，清理时显示阶段与进度、可取消并如实说明已还原或保留的暂存内容；支持键盘操作、中英文与浅色/深色主题，并在设置中记住语言、主题、系统组件与更新显示和列表列宽
-- **交付**：`scripts/build-release.ps1` 生成单文件便携版、Inno Setup 6.7.4+ 安装器（带卸载项与自卸载）、许可证与 SHA-256 清单
+- **Installed-app list**: registry (HKLM/HKCU, 64/32-bit views) and MSI, with search, sorting, icons, and details
+- **Uninstall**: interactive and silent modes, on-demand elevation, exit codes, and reboot notices
+- **Leftover scan**: rule matching plus before/after uninstall snapshots, a comparison summary after a successful uninstall, preview before cleanup
+- **Backup and restore**: move files into quarantine and export registry entries before cleanup, then restore them later
+- **CLI**: list, uninstall, scan, and restore, with `--json` and silent modes
+- **Interface**: GPUI, pure Rust, no WebView; uninstall shows live stages and the process PID with cancellable waiting; cleanup shows stages and progress, can be cancelled, and accurately reports restored or preserved staging content; keyboard support, Chinese/English, light/dark themes, and persisted language, theme, system-component/update visibility, and list column widths
+- **Delivery**: `scripts/build-release.ps1` produces a single-file portable executable, an Inno Setup 6.7.4+ installer (with uninstall entry and self-uninstall), a license, and a SHA-256 manifest
 
-## 明确不做
+## Out of scope
 
-见 [docs/wont-do.md](docs/wont-do.md)。服务与启动项管理交给 [Argus](https://github.com/Ray-lea/Argus)，本项目只做卸载相关能力。
+See [docs/wont-do.md](docs/wont-do.md). Service and startup management belongs to [Argus](https://github.com/Ray-lea/Argus); this project focuses only on uninstall-related capabilities.
 
-## 文档
+## Documentation
 
-- [范围与 MVP](docs/scope.md)
-- [路线图](docs/roadmap.md)
-- [不做与暂不做](docs/wont-do.md)
-- [架构](docs/architecture.md)
-- [系统改动与安全边界](docs/safety.md)
-- [界面设计规则](docs/design.md)
-- [开发指南](docs/development.md)
-- [提交与发布](docs/releasing.md)
-- [参考项目与取舍](docs/references.md)
-- [参与贡献](CONTRIBUTING.md)
-- [变更记录格式](changes/README.md)
+- [Scope and MVP](docs/scope.md)
+- [Roadmap](docs/roadmap.md)
+- [Out of scope](docs/wont-do.md)
+- [Architecture](docs/architecture.md)
+- [System changes and safety boundaries](docs/safety.md)
+- [Interface design rules](docs/design.md)
+- [Development guide](docs/development.md)
+- [Commits and releases](docs/releasing.md)
+- [References and trade-offs](docs/references.md)
+- [Contributing](CONTRIBUTING.md)
+- [Change record format](changes/README.md)
 
 ## CLI
 
@@ -48,24 +48,23 @@ unis --uninstall
 unis --uninstall --yes --json
 ```
 
-`--silent` 使用静默卸载命令，`--yes` 只跳过确认；`--dry-run` 只显示计划。交互或静默执行都会区分成功、需重启、用户取消、超时与失败。执行前会采集只读的卸载前快照；成功后会用同一计划比较卸载后状态并输出残留摘要（`--json` 增加 `leftovers` 字段），但不会自动清理，卸载失败、取消或超时也不会扫描。
-默认等待卸载器 30 分钟，可用 `--timeout <秒>` 调整。
+`--silent` uses the quiet uninstall command; `--yes` only skips confirmation; `--dry-run` only shows the plan. Both interactive and silent runs distinguish success, reboot required, user cancellation, timeout, and failure. A read-only pre-uninstall snapshot is captured before execution; after success the same plan compares the post-uninstall state and prints a leftover summary (`--json` adds a `leftovers` field), but never cleans automatically, and a failed, cancelled, or timed-out uninstall does not scan. The default uninstaller wait is 30 minutes, adjustable with `--timeout <seconds>`.
 
-`scan` 按应用 id 或名称扫描残留；应用已不在已安装列表中时，按名称或注册表应用 id 继续扫描候选目录与卸载键（名称匹配项归入“需确认”）。默认只选中“可安全清理”项，`--include-review` 额外选中“需确认”项；`--dry-run` 只打印分组预览，清理前需要确认，非交互调用需 `--yes`。清理会先检测占用，再把选中项移入隔离区并输出备份 id；清理前已不存在的选中项会被跳过，若全部都已不存在则不创建备份并提示无需清理。
+`scan` scans leftovers by application id or name; if the app is no longer in the installed list, it keeps scanning candidate folders and uninstall keys by name or registry app id (name matches need review). Only safe-to-clean items are selected by default; `--include-review` also selects needs-review items. `--dry-run` only prints the grouped preview; cleanup requires confirmation, and non-interactive calls need `--yes`. Cleanup checks occupancy, then moves selected items into quarantine and prints the backup id. Selected items that no longer exist are skipped; if all are gone, no empty backup is created and nothing-to-do is reported.
 
-`restore <备份 id>` 会先校验备份与全部目标；原路径已存在时必须加 `--overwrite`，否则不修改任何目标并返回退出码 `183`；`--dry-run` 只列出目标与冲突。退出码：`0` 成功，`1602` 用户取消，`183` 还原冲突，其他错误为 `1`；卸载另按 `3010`/`1641`/`1602`/`1603` 区分结果。
+`restore <backup id>` validates the backup and all targets first; if a target path already exists, `--overwrite` is required, otherwise nothing is modified and exit code `183` is returned. `--dry-run` only lists targets and conflicts. Exit codes: `0` success, `1602` user cancelled, `183` restore conflict, other errors `1`; uninstall additionally distinguishes `3010`/`1641`/`1602`/`1603` outcomes.
 
-`--uninstall` 用于卸载 unis 本身：安装版会确认后启动同目录的 Inno 卸载器，卸载器在删除程序文件前调用 `unis.exe --uninstall --quiet` 清理设置、缓存、日志与 IPC 文件；便携版没有卸载器，确认后只清理这些自有数据，便携 exe 需手动删除。两种方式都保留隔离区备份。非交互调用需 `--yes`，拒绝确认返回 `1602`，`--dry-run` 只显示计划；`--quiet` 是安装器使用的无提示钩子，不会启动 Inno 卸载器。
+`--uninstall` removes unis itself: the installed build confirms and then launches the sibling Inno uninstaller, which runs `unis.exe --uninstall --quiet` before deleting program files to clean settings, cache, logs, and IPC files; the portable build has no uninstaller, so after confirmation it only removes that owned data and asks you to delete the executable manually. Both keep quarantine backups. Non-interactive calls need `--yes`, declining confirmation returns `1602`, and `--dry-run` only shows the plan; `--quiet` is the silent installer hook and never launches the Inno uninstaller.
 
-## 开发
+## Development
 
-环境、构建、测试与验证分级见 [docs/development.md](docs/development.md)。快速检查：
+Environment, build, test, and validation levels are in [docs/development.md](docs/development.md). Quick check:
 
 ```bash
 cargo test -p unis-core
 cargo lint
 ```
 
-## 许可
+## License
 
-[GNU Affero General Public License v3.0 only](LICENSE)（AGPL-3.0-only）。
+[GNU Affero General Public License v3.0 only](LICENSE) (AGPL-3.0-only).

@@ -1,87 +1,87 @@
-# 系统改动与安全边界
+# System changes and safety boundaries
 
-本页是 unis 对用户的承诺：它会改什么、删什么、如何备份与还原，以及权限边界。实现与测试以此为准。
+This page is unis's promise to users: what it changes, what it deletes, how it backs up and restores, and where privilege boundaries lie. Implementation and tests follow it.
 
-## unis 自己写入的位置
+## Locations unis writes itself
 
-| 位置 | 内容 | 何时写入 | 如何移除 |
+| Location | Content | When written | How removed |
 | --- | --- | --- | --- |
-| `%APPDATA%\unis\settings.json` | 界面语言、主题、系统组件显示与列宽 | 用户修改设置时 | 设置中重置，或自卸载时删除 |
-| `%LOCALAPPDATA%\unis\logs\` | 诊断日志（去除用户路径与账户名，按大小轮转） | 运行时 | 自卸载时删除 |
-| `%LOCALAPPDATA%\unis\cache\` | 图标与程序目录缓存 | 枚举时 | 可随时删除；自卸载时删除 |
-| `%LOCALAPPDATA%\unis\backups\<id>\` | 清理前的文件隔离区与注册表导出 | 清理前 | 用户在界面中删除或还原 |
-| `%LOCALAPPDATA%\unis\ipc\` | 提权请求/结果临时文件 | 提权操作期间 | 操作结束立即删除 |
-| `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\{2FB128EA-E184-42FA-B787-C5F180EC001A}_is1`（所有用户安装时为 HKLM 对应键） | 安装版卸载项 | 安装时（安装版） | 卸载时删除 |
-| 开始菜单快捷方式 | 启动 unis | 安装时（可选） | 卸载时删除 |
+| `%APPDATA%\unis\settings.json` | Interface language, theme, system-component visibility, column widths | When the user changes settings | Reset in settings or self-uninstall |
+| `%LOCALAPPDATA%\unis\logs\` | Diagnostic logs (user paths and account names stripped, size-rotated) | At runtime | Self-uninstall |
+| `%LOCALAPPDATA%\unis\cache\` | Icon and program-directory cache | During enumeration | Deletable at any time; removed on self-uninstall |
+| `%LOCALAPPDATA%\unis\backups\<id>\` | Pre-cleanup file quarantine and registry exports | Before cleanup | Deleted or restored by the user in the interface |
+| `%LOCALAPPDATA%\unis\ipc\` | Temporary elevation request/result files | During elevated operations | Immediately after the operation |
+| `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\{2FB128EA-E184-42FA-B787-C5F180EC001A}_is1` (HKLM equivalent for all-users installs) | Installed-build uninstall entry | At install time (installed build) | At uninstall |
+| Start Menu shortcut | Launches unis | At install time (optional) | At uninstall |
 
-除上述位置外，unis 不写注册表、不装服务、不装驱动；卸载时还原该还原的注册表键值。
+Outside these locations unis writes no registry entries, services, or drivers; uninstall restores whatever registry keys and values should be restored.
 
-## 允许清理的范围
+## Allowed cleanup scope
 
-残留清理只允许命中以下来源，且每项必须来自当前被卸载应用的条目或用户明确确认的选择：
+Leftover cleanup may only target the following sources, and every item must come from the current uninstalled app's entries or an explicit user-confirmed selection:
 
-- 注册表记录的 `InstallLocation`，且不在受保护路径内
-- `%ProgramFiles%`、`%ProgramFiles(x86)%`、`%ProgramData%`、`%LOCALAPPDATA%`、`%APPDATA%` 下属于该应用的目录
-- 指向该应用可执行文件的开始菜单与桌面快捷方式
-- 该应用的卸载键、软件键，以及明确指向其安装路径的文件关联/COM 键
-- 该应用自己创建的服务/启动项/计划任务（只识别与清理，不提供管理页面）
+- `InstallLocation` recorded in the registry, not inside a protected path
+- Directories under `%ProgramFiles%`, `%ProgramFiles(x86)%`, `%ProgramData%`, `%LOCALAPPDATA%`, `%APPDATA%` belonging to the app
+- Start Menu and Desktop shortcuts pointing to the app's executable
+- The app's uninstall key, software keys, and file-association/COM keys that clearly point to its install paths
+- Services/startup entries/scheduled tasks created by the app itself (identify and clean only; no management pages)
 
-以下路径与操作**一律拒绝**，测试必须覆盖：
+The following paths and operations are **always rejected**, and tests must cover them:
 
-- 盘符根、`%SystemRoot%`、`System32`、`SysWOW64`、`Program Files` 根目录本身
-- 用户主目录根、`Documents`、`Desktop`、`Downloads` 等用户目录本身
-- 包含任意重解析点（junction/symlink）的路径；重解析点只删链接本身，不进入目标
-- 白名单之外的目录或注册表键；无法确定归属的项标为"需确认"，不自动清理
+- Drive roots, `%SystemRoot%`, `System32`, `SysWOW64`, and the `Program Files` root itself
+- User profile roots, `Documents`, `Desktop`, `Downloads`, and other user folders themselves
+- Paths containing any reparse point (junction/symlink); reparse points delete only the link itself, never entering the target
+- Directories or registry keys outside the allow-list; items whose ownership cannot be determined are marked "needs review" and never cleaned automatically
 
-## 备份与还原契约
+## Backup and restore contract
 
-- 删除文件前：移动到隔离区（同卷重命名；跨卷先复制、校验 SHA-256 后再删除源项），清单记录原路径、类型、大小、哈希与时间；包含重解析点的路径拒绝备份。
-- 删除注册表前：导出 `.reg` 与 JSON 元数据；还原只依据结构化 JSON 元数据重建并校验，不执行外部命令。
-- 备份先写入 `.staging-<id>` 暂存目录，全部目标完成并校验清单后才原子重命名为正式备份；任何一项失败都会回滚已移动的源项并清理暂存目录，不留下半成品备份，也不降级为直接删除。
-- 清理前若某个目标已被卸载程序或其他程序移除，则跳过该项并继续处理其余目标；若所选目标全部已不存在，则不创建空备份、不报告失败，并提示没有需要清理的项目。
-- 清理进度可取消：取消只在备份发布前生效，阶段包括检查占用、移入隔离区与写入清单。尚未移动任何项目时直接停止；已有项目移入暂存区时回滚已移动项并删除暂存目录，不留下半成品备份；回滚不完整时保留暂存目录并如实报告，不假装已还原。取消请求若在备份发布完成后才到达，不撤销已完成的备份，按成功结果报告。
-- 读取备份时拒绝被篡改的清单、payload 哈希不符、非法存储路径与越界目标；损坏的备份不会出现在列表里，也不能用于还原。
-- 还原：先整体校验清单、payload、目标边界与所有目标是否已存在；原路径已存在时必须显式确认覆盖，且在任何修改之前完成冲突检查；逐项还原后校验哈希或回读注册表键值。
-- 备份默认保留到用户主动清理；删除备份只允许删除隔离区内的合法备份目录。
-- 任何批量删除都必须先展示预览；CLI 需要 `--yes` 显式确认；`--dry-run` 只打印计划。
-- CLI 的 `scan` 默认只选中“可安全清理”项，只有显式传 `--include-review` 才会选择“需确认”项；非交互清理必须传 `--yes`，交互终端可键入确认，拒绝或取消返回退出码 `1602`；`scan --dry-run` 不修改任何文件或注册表。
-- CLI 的 `restore` 在任何修改前校验清单、payload、目标边界与冲突；目标已存在且未传 `--overwrite` 时不修改任何内容并返回退出码 `183`，`--dry-run` 只输出目标与冲突情况。
-- 预览按"可安全清理 / 需确认 / 受保护"分组；可安全清理项默认选中，需确认项默认不选中，受保护项不可选择。
+- Before deleting files: move them into quarantine (same-volume rename; cross-volume copy, verify SHA-256, then delete the source), and record original path, kind, size, hash, and time in the manifest; paths containing reparse points are rejected for backup.
+- Before deleting registry entries: export `.reg` and JSON metadata; restore rebuilds and verifies only from structured JSON metadata and never executes external commands.
+- Backups are first written to a `.staging-<id>` staging directory; only after all targets complete and the manifest is verified is it atomically renamed to a published backup. Any failure rolls back moved sources and removes the staging directory, never leaving a half-written backup and never degrading to direct deletion.
+- If a target was already removed by the uninstaller or another program before cleanup, skip it and continue with the rest; if all selected targets are gone, do not create an empty backup, do not report failure, and report that there is nothing to clean.
+- Cleanup progress can be cancelled before the backup is published, during occupancy checking, moving into quarantine, and writing the manifest. With nothing moved yet it stops directly; with items in staging it rolls back moved items and removes staging, leaving no partial backup; incomplete rollback preserves staging and reports it truthfully instead of pretending restoration. If cancellation arrives after the backup is published, the completed backup is not undone and is reported as success.
+- Reading backups rejects tampered manifests, payload hash mismatches, invalid stored paths, and out-of-bound targets; corrupt backups never appear in listings and cannot be restored.
+- Restore validates the manifest, payload, target boundaries, and all target conflicts up front; existing original paths require explicit overwrite confirmation, with the conflict check completing before any modification; each restored item is verified by hash or registry read-back.
+- Backups are kept until the user removes them; deleting a backup may only remove a valid backup directory inside quarantine.
+- Every batch deletion must show a preview first; the CLI requires explicit `--yes` confirmation; `--dry-run` only prints the plan.
+- CLI `scan` selects only "safe to clean" items by default; `--include-review` explicitly selects "needs review" items; non-interactive cleanup needs `--yes`, interactive terminals accept typed confirmation, and rejection/cancellation returns exit code `1602`; `scan --dry-run` modifies no files or registry.
+- CLI `restore` validates the manifest, payload, target boundaries, and conflicts before any modification; when targets already exist without `--overwrite`, nothing is changed and exit code `183` is returned; `--dry-run` only outputs targets and conflicts.
+- Previews group items as "safe to clean / needs review / protected"; safe items are selected by default, needs-review items are not, and protected items cannot be selected.
 
-## 卸载执行
+## Uninstall execution
 
-- 优先使用 `QuietUninstallString`（静默）或 `UninstallString`（交互）；静默 EXE 没有 `QuietUninstallString` 时拒绝执行，不猜测 `/S` 等私有参数。MSI 使用 `msiexec.exe /x {ProductCode}`，静默时加 `/qn /norestart`。
-- 退出码：`0` 成功；`3010`/`1641` 成功但需重启，明确提示；`1602` 用户取消；`1603` 失败；其他按失败并附原始退出码。
-- 超时：默认等待 30 分钟，可用 `--timeout` 调整；交互终端给出继续等待、终止或转到后台的选择，非交互调用停止等待并明确报告进程可能仍在运行。不静默强杀卸载进程。
-- 取消等待：界面中的“取消等待”只停止等待，不终止卸载程序，也不回滚已经发生的更改；结果明确说明已进入等待退出阶段、卸载程序可能仍在运行，返回退出码 `1602`，且不自动扫描残留。
-- 提权：只为机器范围的 HKLM 卸载项与 MSI 请求一次性助手。请求文件只含协议版本、应用 ID 与模式；助手按 ID 重新读取注册表并重建卸载命令，不接受调用方提供的程序路径或参数。HKCU 条目永不通过助手提权；若其卸载器自身要求管理员，unis 拒绝并提示改用 Windows 设置。UAC 取消记为"用户取消"，不重试、不报错为失败。
-- 卸载前采集只读基线快照；卸载成功（含需重启）后用同一计划采集卸载后快照并对比，用于残留预览与 CLI 摘要。
-- 基线采集失败不阻止卸载，退化为普通残留扫描；卸载失败、取消或超时不自动扫描。自动扫描只展示结果，不自动清理，清理仍需用户确认。
+- Prefer `QuietUninstallString` (silent) or `UninstallString` (interactive); a silent EXE without `QuietUninstallString` is refused instead of guessing private switches like `/S`. MSI uses `msiexec.exe /x {ProductCode}`, adding `/qn /norestart` when silent.
+- Exit codes: `0` success; `3010`/`1641` success with reboot required, explicitly reported; `1602` user cancelled; `1603` failed; anything else failed with the original exit code attached.
+- Timeout: wait 30 minutes by default, adjustable via `--timeout`; interactive terminals offer keep waiting, terminate, or move to background; non-interactive calls stop waiting and report that the process may still be running. Never silently kill the uninstaller.
+- Cancel waiting: "Cancel waiting" in the interface only stops waiting; it does not terminate the uninstaller or roll back changes already made. The result explains that the waiting-exit phase was reached and the uninstaller may still be running, returns exit code `1602`, and does not auto-scan leftovers.
+- Elevation: a one-shot helper is requested only for machine-scope HKLM uninstall entries and MSI. Request files contain only protocol version, app id, and mode; the helper re-reads the registry by id to rebuild the uninstall command and accepts no caller-provided program path or arguments. HKCU entries never elevate through the helper; if their uninstaller itself needs administrator rights, unis refuses and points to Windows Settings. Cancelling UAC is recorded as "user cancelled" with no retry and not as failure.
+- Capture a read-only baseline snapshot before uninstall; on success (including reboot required) capture the post-uninstall snapshot with the same plan and diff them for the leftover preview and CLI summary.
+- A failed baseline capture does not block uninstall and falls back to a standalone leftover scan; failed, cancelled, or timed-out uninstalls do not auto-scan. Automatic scanning only shows results and never auto-cleans; cleanup still requires user confirmation.
 
-## 自卸载
+## Self-uninstall
 
-- 安装版的卸载项由 Inno Setup 创建；卸载时 Inno 卸载器先运行 `unis.exe --uninstall --quiet`，再删除程序文件、快捷方式与卸载项。
-- `--quiet` 是安装器使用的内部钩子：不提示，也不启动 Inno 卸载器，只清理当前卸载器用户环境中的 `settings.json`、`cache`、`logs` 与 `ipc`；隔离区备份保留。所有用户安装只清理运行卸载器的用户的自有数据，不会跨用户删除。
-- 普通 `unis --uninstall` 在安装版发现同目录普通文件 `unins000.exe` 后要求确认并启动它；便携版没有卸载器，确认后只清理自有数据，便携 exe 仍由用户手动删除。非交互调用必须传 `--yes`，拒绝确认返回退出码 `1602`；`--dry-run` 只报告计划，`--json` 输出稳定结果。
-- 自卸载清理前校验每个目标都是 unis 自有根目录的直接子项，并拒绝根目录或子项的重解析点（junction/symlink）与非普通文件，不跟随链接；发现异常时返回失败，不越过边界。
-- 隔离区备份不会被自卸载删除，只有用户在备份管理中明确删除时才会移除。
+- The installed build's uninstall entry is created by Inno Setup; during uninstall the Inno uninstaller first runs `unis.exe --uninstall --quiet`, then removes program files, shortcuts, and the uninstall entry.
+- `--quiet` is an internal hook used by the installer: no prompts and no nested Inno uninstaller; it only cleans `settings.json`, `cache`, `logs`, and `ipc` in the uninstaller user's environment; quarantine backups are kept. All-users installs only clean the running uninstaller user's owned data and never delete across users.
+- A normal `unis --uninstall` on an installed build detects a sibling regular file `unins000.exe`, asks for confirmation, and launches it; the portable build has no uninstaller, so it only cleans owned data after confirmation and leaves the exe for manual deletion. Non-interactive calls need `--yes`; declining returns `1602`; `--dry-run` only reports the plan; `--json` outputs stable results.
+- Self-uninstall validates that every target is a direct child of a unis-owned root and rejects reparse points on roots or children (junction/symlink) and non-regular files, never following links; anomalies fail the operation without crossing boundaries.
+- Quarantine backups are never removed by self-uninstall; only explicit deletion in backup management removes them.
 
-## 占用检测
+## Occupancy detection
 
-- 清理前用 Restart Manager 检测文件占用，并用目录句柄探测补充当前目录占用；不自动结束进程、不重启程序。
-- 被占用或无法确认（无权限、超时、超过扫描上限）的目标不自动删除，结果列出占用进程或无法确认的原因；目录被占用但无法确定进程时单独标明。
-- 占用检测只读，不修改文件、注册表或进程状态。
+- Before cleanup, use Restart Manager to detect file occupancy and supplement with directory handle probes; never terminate processes or restart programs automatically.
+- Occupied or unverifiable targets (no permission, timeout, scan limit exceeded) are not deleted automatically; results list occupier processes or the reason for uncertainty; occupied directories without an identifiable process are marked separately.
+- Occupancy detection is read-only and changes no files, registry entries, or process state.
 
-## 提权边界
+## Elevation boundary
 
-- 主进程绝不自动提权；不以管理员身份常驻。
-- 提权助手只接受白名单操作：运行指定卸载命令、删除/还原指定路径、写/删指定注册表键。
-- 助手校验调用者传入的操作类型、参数与路径；拒绝任意 shell、脚本与未登记的操作。
-- 提权操作在日志中只记录操作类型、结果与错误码，不记录凭据与命令行中的敏感参数。
+- The main process never auto-elevates and never stays running as administrator.
+- The elevated helper accepts only allow-listed operations: run a specified uninstall command, delete/restore specified paths, write/delete specified registry keys.
+- The helper validates operation type, arguments, and paths from the caller; arbitrary shells, scripts, and unregistered operations are rejected.
+- Elevation logs record only operation type, result, and error code, never credentials or sensitive command-line parameters.
 
-## 隐私与日志
+## Privacy and logs
 
-- 不收集遥测、不联网查库、不上传程序列表。
-- 日志默认不写用户名、计算机名、用户目录全路径与文件内容；错误信息中的路径按规则脱敏。
-- 不记录卸载命令中的密码等敏感参数。
-- 仓库、Issue、截图与测试夹具不包含真实用户信息；示例数据用 Contoso 等虚构值。
+- No telemetry, no online lookups, no uploading of program lists.
+- Logs never include user names, machine names, full user-directory paths, or file contents by default; paths in error messages are redacted by rule.
+- Passwords and other sensitive parameters in uninstall commands are never logged.
+- Repositories, Issues, screenshots, and test fixtures contain no real user information; example data uses fictional names such as Contoso.

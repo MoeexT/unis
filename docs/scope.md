@@ -1,58 +1,58 @@
-# 范围与 MVP
+# Scope and MVP
 
-## 定位
+## Positioning
 
-unis 是一个面向个人用户的开源 Windows 卸载工具，目标是替代需要付费购买的 Uninstall Tool：快速列出已安装程序，可靠地执行卸载，找出并清理残留，同时用备份/还原保证数据安全。
+unis is an open-source Windows uninstall utility for individual users, aiming to replace the paid Uninstall Tool: quickly list installed programs, uninstall reliably, find and clean leftovers, and guarantee data safety with backup/restore.
 
-项目用 Rust 与 GPUI 编写，直接调用 Windows 原生接口，不使用 WebView，不收集遥测。
+The project is written in Rust with GPUI, calls Windows native APIs directly, uses no WebView, and collects no telemetry.
 
-## 目标
+## Goals
 
-- 准确、快速地列出机器上已安装的程序，并与 Windows"设置 → 应用"基本一致
-- 支持 EXE 与 MSI 程序的交互/静默卸载，正确处理提权、退出码与超时
-- 提供残留扫描与清理，默认安全：先预览、先备份、可还原
-- 提供稳定的 CLI，可用于批处理、脚本与自动化测试
-- 原生 GPUI 界面，可在 Windows 10 与 Windows 11 上日常使用
-- 开源，无账号、无广告、无遥测
+- Accurately and quickly list installed programs, broadly matching Windows "Settings → Apps"
+- Support interactive/silent uninstall for EXE and MSI programs, with correct elevation, exit codes, and timeouts
+- Provide leftover scanning and cleanup that is safe by default: preview first, back up first, restorable
+- Provide a stable CLI for batch scripts, automation, and testing
+- Provide a native GPUI interface usable daily on Windows 10 and Windows 11
+- Open source, no accounts, no ads, no telemetry
 
-## 非目标
+## Non-goals
 
-明确不做或暂不做的内容见 [wont-do.md](wont-do.md)。服务、驱动与启动项管理交给 [Argus](https://github.com/Ray-lea/Argus)，本项目不重复实现。
+Content explicitly not done or not yet done is in [wont-do.md](wont-do.md). Service, driver, and startup management belongs to [Argus](https://github.com/Ray-lea/Argus); this project does not duplicate it.
 
-## 目标系统
+## Target systems
 
-- Windows 10 1809（build 17763）及以上，Windows 11
-- x64 优先；ARM64 在 MVP 后跟进
-- 不追求 Windows 7/8 或旧版 Windows Server
-- 图形：支持 DirectX 11 的设备与驱动
-- 普通权限即可列出程序；卸载与清理按需提权
-- 构建与测试在 Windows 11 + MSVC 工具链上进行；WSL2 只用于编辑、脚本与文档
+- Windows 10 1809 (build 17763) and later, Windows 11
+- x64 first; ARM64 follows after MVP
+- No Windows 7/8 or old Windows Server
+- Graphics: devices and drivers supporting DirectX 11
+- Regular privileges are enough to list programs; uninstall and cleanup elevate on demand
+- Build and test on Windows 11 + MSVC toolchain; WSL2 is only for editing, scripts, and docs
 
-## MVP 范围与验收
+## MVP scope and acceptance
 
-| 能力 | MVP 内容 | 验收标准 |
+| Capability | MVP content | Acceptance criteria |
 | --- | --- | --- |
-| 已安装列表 | 注册表 HKLM/HKCU（64/32 位视图）与 MSI 产品；名称、版本、发布者、安装位置、图标、卸载串、静默卸载串、大小、安装日期、来源；过滤系统组件与更新；搜索、排序、图标缓存 | 与"设置 → 应用"对照，差异可解释；系统组件与更新默认隐藏；5000 条数据冷启动不超过 1 秒（初版基线，可调） |
-| 卸载执行 | EXE 与 MSI；交互/静默；UAC 取消；退出码 0/1602/1603/3010/1641；超时；进度与结果 | 每类退出码都有测试；取消 UAC 不误报成功；超时可终止或提示；重启要求明确提示 |
-| 残留扫描 | 规则匹配 + 卸载前后快照；结果分为可安全清理、需确认、受保护；预览；用 Restart Manager 检测占用 | 在 fixture 集上零误删；失败时给出占用者或原因；受保护路径一律拒绝 |
-| 备份与还原 | 文件移入隔离区、注册表导出、清单记录原路径与哈希；一键还原 | 清理后能完整还原；备份失败则中止删除；还原前校验清单，目标已存在时先确认 |
-| CLI | `list`、`uninstall`、`scan`、`restore`；`--json`；`--silent`/`--yes`；`--dry-run`；稳定退出码 | 输出 schema 与退出码有契约测试；与 GUI 共用同一用例层，不复制逻辑 |
-| 界面 | GPUI：列表、详情、搜索与筛选、卸载确认、进度、结果、设置 | 全流程键盘可达；100/125/150/200% 缩放无裁切；中英文文案完整 |
-| 交付 | 便携 exe、安装器、卸载项、自卸载 | 静默安装 → 核对卸载项 → 静默卸载的冒烟流程通过 |
+| Installed list | Registry HKLM/HKCU (64/32-bit views) and MSI products; name, version, publisher, install location, icon, uninstall string, quiet uninstall string, size, install date, source; filter system components and updates; search, sort, icon cache | Differences from "Settings → Apps" are explainable; system components and updates are hidden by default; cold start for 5000 entries is under 1 second (initial baseline, tunable) |
+| Uninstall execution | EXE and MSI; interactive/silent; UAC cancellation; exit codes 0/1602/1603/3010/1641; timeout; progress and result | Every exit-code class has tests; cancelling UAC is not reported as success; timeout can terminate or prompt; reboot requirement is explicit |
+| Leftover scan | Rule matching + before/after uninstall snapshots; results grouped as safe to clean, needs review, protected; preview; Restart Manager occupancy detection | Zero false deletions on the fixture set; failures report the occupier or reason; protected paths are always rejected |
+| Backup and restore | Move files into quarantine, export registry, manifest records original path and hashes; one-click restore | Cleanup can be fully restored afterwards; backup failure aborts deletion; restore validates the manifest and asks before overwriting existing targets |
+| CLI | `list`, `uninstall`, `scan`, `restore`; `--json`; `--silent`/`--yes`; `--dry-run`; stable exit codes | Output schema and exit codes have contract tests; shares the same use-case layer as the GUI without duplicating logic |
+| Interface | GPUI: list, details, search/filter, uninstall confirmation, progress, result, settings | Fully keyboard accessible; no clipping at 100/125/150/200% scale; complete Chinese and English copy |
+| Delivery | Portable exe, installer, uninstall entry, self-uninstall | Silent install → verify uninstall entry → silent uninstall smoke flow passes |
 
-## 成功标准
+## Success criteria
 
-- 日常使用中可以不再打开 Uninstall Tool
-- 列出不需要管理员权限；只有卸载与清理才请求 UAC
-- 默认安全：不预览不删除、删除前备份、受保护路径拒绝、失败可回退
-- 可被脚本调用；输出稳定；无遥测与广告
-- 代码、文档与测试可让新的贡献者或 AI 代理快速接手
+- Can replace Uninstall Tool in daily use
+- Listing needs no administrator privileges; only uninstall and cleanup request UAC
+- Safe by default: no deletion without preview, backup before delete, protected paths rejected, failures reversible
+- Scriptable with stable output; no telemetry or ads
+- Code, docs, and tests let new contributors or AI agents pick up quickly
 
-## 已定决策
+## Agreed decisions
 
-- **许可证**：AGPL-3.0-only，沿用 Argus/Arke 的许可（见 [LICENSE](../LICENSE)）。
-- **PR 政策**：1.0 前不接受外部 PR，只收 Issue；维护者自己的 PR 照常按模板与检查清单执行。
-- **构建环境**：Windows 11 + MSVC 工具链；WSL2 只用于编辑、脚本与文档。
-- **安装器**：Inno Setup 6.7.4 及以上（Arke 路线）；默认当前用户安装，可选所有用户；静默安装/卸载用于测试与更新。
-- **界面语言**：先支持 zh-CN 与 en。
-- **更新**：1.0 之后再评估应用内更新与 minisign 签名。
+- **License**: AGPL-3.0-only, following Argus/Arke ([LICENSE](../LICENSE)).
+- **PR policy**: no external PRs before 1.0, Issues only; maintainer PRs follow the template and checklist.
+- **Build environment**: Windows 11 + MSVC toolchain; WSL2 only for editing, scripts, and docs.
+- **Installer**: Inno Setup 6.7.4 or later (Arke route); default per-user install with optional all-users; silent install/uninstall for testing and updates.
+- **Interface languages**: zh-CN and en first.
+- **Updates**: in-app updates and minisign signing evaluated after 1.0.

@@ -1,36 +1,36 @@
-# 参考项目与取舍
+# Reference projects and trade-offs
 
-本地只读参考克隆在 `refs/Argus`（[Ray-lea/Argus](https://github.com/Ray-lea/Argus)）与 `refs/Arke`（[Koimsurai/Arke](https://github.com/Koimsurai/Arke)），已在 `.gitignore` 中。本项目与它们同为 AGPL-3.0，复用代码在许可上兼容，但仍优先学习做法与公开 API、独立实现；复用需保留声明并遵守 Arke 的 `NOTICE` 条款。
+Local read-only reference clones live in `refs/Argus` ([Ray-lea/Argus](https://github.com/Ray-lea/Argus)) and `refs/Arke` ([Koimsurai/Arke](https://github.com/Koimsurai/Arke)); both are ignored by `.gitignore`. This project shares AGPL-3.0 with them, so code reuse is license-compatible, but we still prefer learning from their approaches and public APIs and implementing independently. Reuse requires preserving notices and following Arke's `NOTICE` terms.
 
-## 采用的做法
+## Practices adopted
 
-| 做法 | 来源 | 在 unis 的落点 |
+| Practice | Source | Where it lands in unis |
 | --- | --- | --- |
-| Rust + `windows` crate + GPUI，单 exe 原生应用 | Argus / Arke | [architecture.md](architecture.md) |
-| 按目录的 `AGENTS.md`、验证分级表与"改了什么→做什么" | Argus | [AGENTS.md](../AGENTS.md)、[development.md](development.md) |
-| 源码检查作为策略（主题 token、文案、分层边界） | Arke | 后续 `unis-ui` 测试与 `unis-platform` 边界检查 |
-| 变更按文件映射到检查（`verify`） | Argus | 后续 `cargo xtask verify` |
-| UI 步骤文件：操作序列 → 断言与截图 | Argus | 后续 `tools/unis-probe/steps/` |
-| 性能基线与预算（exe 体积预算以后评估） | Arke | `.github/perf/`、`perf.yml` |
-| 一次性环境做安装/卸载/升级冒烟 | Argus | 后续夜间/手动工作流 |
-| 测试用沙箱根目录，绝不碰真实用户文件 | Arke | `UNIS_SANDBOX_ROOT`、`UNIS_DISPOSABLE_MACHINE` |
-| "系统改动契约"文档 | Arke `docs/system-changes.md` | [safety.md](safety.md) |
-| changeset：一句用户能看懂的话 + 元数据 | Arke | [changes/README.md](../changes/README.md) |
-| 单人项目先只收 Issue，保持代码质量可控 | Arke | [CONTRIBUTING.md](../CONTRIBUTING.md) |
-| GPUI 补丁保存为 patch 文件并自动校验 | Arke / Argus | [development.md](development.md#gpui-与上游) |
-| 不提供常驻特权服务，按操作提权 | Argus 的特权服务复杂度作为反例 | [safety.md](safety.md) |
-| AGPL-3.0-only 许可 | Argus / Arke | [LICENSE](../LICENSE) |
-| Inno Setup 6.7.4+ 安装器与静默卸载流程 | Arke | [releasing.md](releasing.md#安装器) |
+| Rust + `windows` crate + GPUI, single-exe native app | Argus / Arke | [architecture.md](architecture.md) |
+| Per-directory `AGENTS.md`, validation levels, and "what changed → what to check" | Argus | [AGENTS.md](../AGENTS.md), [development.md](development.md) |
+| Source checks as policy (theme tokens, copy, layer boundaries) | Arke | Future `unis-ui` tests and `unis-platform` boundary checks |
+| Map changes to checks by file (`verify`) | Argus | Future `cargo xtask verify` |
+| UI step files: action sequence → assertions and screenshots | Argus | Future `tools/unis-probe/steps/` |
+| Performance baselines and budgets (exe size budget evaluated later) | Arke | `.github/perf/`, `perf.yml` |
+| Disposable-environment install/uninstall/upgrade smoke | Argus | Future nightly/manual workflow |
+| Sandbox root for tests, never touching real user files | Arke | `UNIS_SANDBOX_ROOT`, `UNIS_DISPOSABLE_MACHINE` |
+| "System changes contract" documentation | Arke `docs/system-changes.md` | [safety.md](safety.md) |
+| changesets: one user-readable sentence plus metadata | Arke | [changes/README.md](../changes/README.md) |
+| Issues only for a solo project to keep code quality controllable | Arke | [CONTRIBUTING.md](../CONTRIBUTING.md) |
+| Save GPUI patches as patch files and verify automatically | Arke / Argus | [development.md](development.md#gpui-and-upstream) |
+| No resident privileged service; elevate per operation | Argus's privileged-service complexity as a counterexample | [safety.md](safety.md) |
+| AGPL-3.0-only license | Argus / Arke | [LICENSE](../LICENSE) |
+| Inno Setup 6.7.4+ installer and silent uninstall flow | Arke | [releasing.md](releasing.md#installer) |
 
-## 明确不照搬
+## Explicitly not copied
 
-- **OpenSpec / 独立 PRD**：改用 `docs/` + `changes/` + 可执行场景；理由见 [wont-do.md](wont-do.md)。
-- **常驻 LocalSystem 服务与驱动**：Argus 为任务管理器做过，成本与攻击面不适合卸载工具。
-- **15+ 个 CI 工作流与多语言文档矩阵**：起步阶段只保留必要检查，等社区规模上来再加。
-- **插件系统、安装追踪、多用户审计**：暂不在范围内。
-- **大量 UI/硬件特化代码**：unis 只针对卸载场景，不追求功能数量。
+- **OpenSpec / separate PRD**: use `docs/` + `changes/` + executable scenarios; rationale in [wont-do.md](wont-do.md).
+- **Resident LocalSystem service and driver**: Argus built one for its task manager; the cost and attack surface do not fit an uninstall utility.
+- **15+ CI workflows and a multi-language documentation matrix**: keep only essential checks at this stage and add more once the community grows.
+- **Plugin system, Install Tracker, multi-user auditing**: not in scope for now.
+- **Extensive UI/hardware-specific code**: unis targets uninstall scenarios and does not chase feature count.
 
-## 参考入口
+## Reference entry points
 
-- Argus：`refs/Argus/AGENTS.md`、`refs/Argus/docs/development/release.md`、`refs/Argus/docs/not-planned.md`、`refs/Argus/tools/window-probe/`、`refs/Argus/scripts/lib/verify.mjs`
-- Arke：`refs/Arke/CONTRIBUTING.md`、`refs/Arke/docs/design.md`、`refs/Arke/docs/system-changes.md`、`refs/Arke/.changeset/README.md`、`refs/Arke/.github/workflows/`
+- Argus: `refs/Argus/AGENTS.md`, `refs/Argus/docs/development/release.md`, `refs/Argus/docs/not-planned.md`, `refs/Argus/tools/window-probe/`, `refs/Argus/scripts/lib/verify.mjs`
+- Arke: `refs/Arke/CONTRIBUTING.md`, `refs/Arke/docs/design.md`, `refs/Arke/docs/system-changes.md`, `refs/Arke/.changeset/README.md`, `refs/Arke/.github/workflows/`

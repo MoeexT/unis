@@ -1,66 +1,66 @@
 # AGENTS.md
 
-给在本仓库工作的 AI 代理（Codex 等）的规则与经验。面向人的说明在 `README.md` 与 `docs/`；本文件只放处处适用的规则，以及"改了什么、验证什么"。
+Rules and lessons for AI agents (Codex, etc.) working in this repository. Human-facing documentation lives in `README.md` and `docs/`; this file holds only always-applicable rules and "what changed → what to validate".
 
-## 先读什么
+## Read first
 
-- 范围与取舍：`docs/scope.md`、`docs/wont-do.md`、`docs/roadmap.md`
-- 架构与边界：`docs/architecture.md`
-- 删除、备份、提权相关改动：先读 `docs/safety.md`
-- 界面改动：先读 `docs/design.md`
-- 构建、测试、环境：`docs/development.md`
-- 提交、变更记录、发布：`docs/releasing.md`、`changes/README.md`
-- 参考项目：`docs/references.md`
+- Scope and trade-offs: `docs/scope.md`, `docs/wont-do.md`, `docs/roadmap.md`
+- Architecture and boundaries: `docs/architecture.md`
+- For deletion, backup, and elevation changes: read `docs/safety.md` first
+- For interface changes: read `docs/design.md` first
+- Build, test, environment: `docs/development.md`
+- Commits, change records, releases: `docs/releasing.md`, `changes/README.md`
+- Reference projects: `docs/references.md`
 
-`refs/` 下是 Argus 与 Arke 的只读参考克隆，已在 `.gitignore` 中。unis 与它们同为 AGPL-3.0，复用代码在许可上兼容；但仍优先独立实现。若复用，必须保留原版权与许可声明并记录来源；复用 Arke 的代码还须遵守其 `NOTICE` 的署名、来源与名称条款。
+`refs/` contains read-only reference clones of Argus and Arke, ignored by `.gitignore`. unis shares AGPL-3.0 with them, so code reuse is license-compatible, but prefer independent implementation. If reusing, preserve original copyright and license notices and record provenance; reusing Arke code also requires following its `NOTICE` attribution, provenance, and name terms.
 
-## 项目
+## Project
 
-- unis 是 Windows 卸载工具：Rust + `windows` crate 直接调用 Win32，GPUI 界面，无 WebView。
-- 目标系统：Windows 10 1809+ 与 Windows 11；x64 优先，ARM64 随后。
-- 定位是个人工具、开源；功能范围只包含列表、卸载、残留扫描、备份还原与 CLI。
-- 主进程普通权限运行；只有具体操作才提权。
+- unis is a Windows uninstall utility: Rust + `windows` crate directly calling Win32, GPUI interface, no WebView.
+- Target systems: Windows 10 1809+ and Windows 11; x64 first, ARM64 later.
+- Positioning: personal tool, open source; scope covers only list, uninstall, leftover scan, backup/restore, and CLI.
+- The main process runs with regular privileges; only specific operations elevate.
 
-## 硬性约束
+## Hard constraints
 
-- **测试不碰真实系统**：单元测试与集成测试用内存假实现、`tempfile` 与沙箱根目录（`UNIS_SANDBOX_ROOT`）。需要真实注册表/文件系统的测试标 `#[ignore]`，登记在 `docs/development.md` 的实机测试清单里，只在设了 `UNIS_DISPOSABLE_MACHINE=1` 的一次性机器或 CI 上运行。
-- **删除安全**：只删白名单根目录下、经用户确认的路径；删除前先备份到隔离区；不跟随 junction/symlink；不删盘符根、Windows、System32、用户目录根。写测试覆盖边界与拒绝路径。
-- **提权边界**：不长期以管理员身份驻留，不安装常驻服务或驱动。提权只通过一次性 `runas` 助手执行白名单操作，助手校验参数，不执行任意命令。
-- **线程边界**：UI 线程不做注册表、文件、进程、网络或 MSI 调用；`render` 只绘制；OS 调用集中在 `unis-platform`；纯逻辑放 `unis-core`。
-- **数据安全**：不收集遥测；日志不写凭据、账户名、真实用户目录与文件内容；仓库、测试与截图里不出现个人本机信息，测试数据用虚构值（如 Contoso）。
-- **不越界**：不改全局 Rust 工具链、linker 或 `RUSTFLAGS`；不覆盖他人未提交改动；未经明确要求不 push、打标签或发布。
-- **代码复用合规**：见上文 `refs/` 说明；不得使用 Arke 的名称或 Logo 作为本项目名称或 Logo。
-- **构建环境**：Windows 侧用 MSVC 工具链构建、测试与运行 GUI；WSL2 只用于编辑、脚本与文档。
+- **Tests never touch the real system**: unit and integration tests use in-memory fakes, `tempfile`, and sandbox roots (`UNIS_SANDBOX_ROOT`). Tests needing real registry/filesystem access are marked `#[ignore]`, registered in the machine-test list in `docs/development.md`, and run only on disposable machines or CI with `UNIS_DISPOSABLE_MACHINE=1`.
+- **Deletion safety**: delete only user-confirmed paths under allow-listed roots; back up to quarantine before deleting; do not follow junctions/symlinks; never delete drive roots, Windows, System32, or user-profile roots. Write tests covering boundaries and rejection paths.
+- **Elevation boundary**: never stay resident as administrator; never install services or drivers. Elevation runs only through a one-shot `runas` helper executing allow-listed operations; the helper validates arguments and never runs arbitrary commands.
+- **Thread boundary**: the UI thread does no registry, filesystem, process, network, or MSI calls; `render` only draws; OS calls live in `unis-platform`; pure logic lives in `unis-core`.
+- **Data safety**: no telemetry; logs never contain credentials, account names, real user directories, or file contents; repositories, tests, and screenshots contain no personal local machine info; test data uses fictional values (such as Contoso).
+- **Stay in scope**: do not change global Rust toolchain, linker, or `RUSTFLAGS`; do not overwrite others' uncommitted changes; never push, tag, or release without explicit request.
+- **Reuse compliance**: see `refs/` above; never use Arke's name or logo for this project.
+- **Build environment**: build, test, and run the GUI on Windows with the MSVC toolchain; WSL2 is only for editing, scripts, and docs.
 
-## 验证范围与频率
+## Validation scope and frequency
 
-按改动的实际影响选择最小且充分的验证；同一批改动收敛后集中执行一次。
+Choose the minimal sufficient validation based on actual impact; run checks in one batch once the batch settles.
 
-| 改动 | 默认验证 |
+| Change | Default validation |
 | --- | --- |
-| 文档、注释、`docs/` | 核对差异、事实与链接；不跑构建 |
-| `unis-core` 逻辑 | `cargo fmt --all --check`、`cargo clippy -p unis-core --all-targets -- -D warnings`、`cargo test -p unis-core` |
-| `unis-platform` | 相关 crate 的 fmt/clippy/test + 沙箱集成测试；涉及真实系统行为的运行登记的实机测试 |
-| `unis-app` | 相关 crate 的 fmt/clippy/test；涉及任务/提权/卸载流程的沙箱测试 |
-| `unis-ui` | 相关 crate 的测试 + 对应 GPUI 步骤文件/截图；核对 100–200% 缩放与中英文 |
-| `unis-cli`、参数解析、JSON 输出 | CLI 契约测试（参数、输出 schema、退出码） |
-| 依赖、工具链、构建脚本 | `cargo fmt/clippy/test`、`cargo audit`、`cargo deny check`、`cargo shear`；更新第三方声明 |
-| CI、发布脚本 | 本地运行对应脚本；发布流程按 `docs/releasing.md` 的清单核对 |
+| Docs, comments, `docs/` | Check facts, links, and diff; no build |
+| `unis-core` logic | `cargo fmt --all --check`, `cargo clippy -p unis-core --all-targets -- -D warnings`, `cargo test -p unis-core` |
+| `unis-platform` | fmt/clippy/test for the crate + sandbox integration tests; run registered machine tests for real-system behavior |
+| `unis-app` | fmt/clippy/test for relevant crates; sandbox tests for task/elevation/uninstall flows |
+| `unis-ui` | Tests for the crate + corresponding GPUI step files/screenshots; verify 100–200% scale and Chinese/English |
+| `unis-cli`, argument parsing, JSON output | CLI contract tests (arguments, output schema, exit codes) |
+| Dependencies, toolchain, build scripts | `cargo fmt/clippy/test`, `cargo audit`, `cargo deny check`, `cargo shear`; update third-party notices |
+| CI, release scripts | Run the corresponding scripts locally; check the release flow against the `docs/releasing.md` checklist |
 
-- 完整检查（`cargo xtask check`，落地后定义）只在公共接口、数据格式、依赖或构建链大改，以及发布前运行。
-- 验证通过后，在回复里写清跑了什么、没跑什么及原因，不写入提交信息正文。
+- The full check (`cargo xtask check`, once it exists) runs only for major public-interface, data-format, dependency, or build-chain changes, and before release.
+- After validation passes, state in the reply what ran, what did not, and why; do not put validation notes in the commit body.
 
-## 提交与变更记录
+## Commits and change records
 
-- 使用带 emoji 的 Conventional Commits：`<type>(<scope>): <emoji> <描述>`。`type` 用 `feat`（✨）、`fix`（🐛）、`perf`（⚡）、`refactor`（♻️）、`docs`（📝）、`test`（✅）、`build`（🔧）、`ci`（👷）、`chore`（🧹）；初始项目基线可用 `chore: 🎉 ...`。`scope` 用 `core`、`platform`、`app`、`ui`、`cli`、`deps`，跨模块可省略。
-- 首行写用户能看懂的变化；正文写原因与影响；破坏性变更加 `!` 并写 `BREAKING CHANGE:`。
-- 一个提交只做一类事。功能、附带重构与文档分开提交。
-- 用户可见变化在 `changes/` 下加一条（格式见 `changes/README.md`）；行为变化同步更新 `docs/`；设计变化同步 `docs/design.md`。
+- Use Conventional Commits with emoji: `<type>(<scope>): <emoji> <description>`. `type` uses `feat` (✨), `fix` (🐛), `perf` (⚡), `refactor` (♻️), `docs` (📝), `test` (✅), `build` (🔧), `ci` (👷), `chore` (🧹); the initial baseline may use `chore: 🎉 ...`. `scope` uses `core`, `platform`, `app`, `ui`, `cli`, `deps`; omit for cross-module changes.
+- The first line describes a user-understandable change; the body explains why and impact; breaking changes add `!` and `BREAKING CHANGE:`.
+- One commit does one kind of thing. Features, incidental refactors, and docs are separate commits.
+- User-visible changes add an entry under `changes/` (format in `changes/README.md`); behavior changes update `docs/`; design changes update `docs/design.md`.
 
-## 约定
+## Conventions
 
-- 与用户交流使用用户语言；代码、注释、日志、测试名用英文；界面文案后续统一进 `locales/`。
-- 代码注释解释原因，不复述实现。`unsafe` 块只做一件操作并写 `// SAFETY:`。
-- 不新增 `mod.rs`；锁使用 `parking_lot`；不提交 `todo!`/`dbg!`/调试 `println!`。
-- 改动涉及行为时，同步更新用户文档与 `changes/`，不要等发布前补。
-- 新增依赖前先确认能在 Windows 10 1809+、x64 与 ARM64 上构建；优先纯 Rust 与 AGPL 兼容的宽松许可（MIT/Apache-2.0/BSD）。
+- Communicate with the user in the user's language; code, comments, logs, and test names are in English; interface copy is centralized in `locales/`.
+- Code comments explain why, not what. Each `unsafe` block does one operation and writes `// SAFETY:`.
+- No new `mod.rs`; locks use `parking_lot`; never commit `todo!`, `dbg!`, or debug `println!`.
+- Update user documentation and `changes/` together with behavior changes; do not wait until release.
+- Before adding a dependency, confirm it builds on Windows 10 1809+, x64 and ARM64; prefer pure Rust and AGPL-compatible permissive licenses (MIT/Apache-2.0/BSD).
