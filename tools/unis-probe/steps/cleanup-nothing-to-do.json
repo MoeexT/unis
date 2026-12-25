@@ -1,5 +1,5 @@
 {
-  "about": "清理前所选残留已被卸载程序移除：使用内存假后端让卸载后的残留预览仍列出条目，但清理动作返回无需清理；确认清理后不报错、不创建备份，并提示没有需要清理的项目。不执行真实卸载或清理。",
+  "about": "Selected leftovers vanish before cleanup: the preview still lists them, but the fake backend reports nothing to do. The persistent workspace outcome reports that calmly without an error or empty backup. Uses an in-memory fake backend; no real uninstall or cleanup runs.",
   "window": [900, 560],
   "fixture": "uninstall-nothing-to-do",
   "steps": [
@@ -25,6 +25,14 @@
     {
       "control": { "click": "leftover-cleanup-confirm" },
       "wait": 300,
+      "inspect": "task",
+      "label": "nothing-to-clean-outcome",
+      "expect": {
+        "active": false,
+        "outcome": "nothing_to_clean",
+        "outcomeAction": null,
+        "modal": null
+      },
       "capture": "cleanup-nothing-to-do-zh-light"
     }
   ]

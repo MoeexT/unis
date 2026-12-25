@@ -14,7 +14,6 @@ use gpui_kit::component::{
     clipboard::Clipboard,
     h_flex,
     input::{Input, InputEvent, InputState},
-    progress::Progress,
     radio::Radio,
     scroll::ScrollableElement as _,
     status_bar::StatusBar,
@@ -38,10 +37,16 @@ use unis_core::{
 };
 
 use crate::actions::{AppActions, ScanActionError, SystemActions, UninstallProgress};
-use crate::components::{app_icon, flag_badge, pane_heading, pill, state_icon};
+use crate::components::{
+    ActionTone, action_button, app_icon, disclosure_toggle, fact_line, flag_badge, notice_panel,
+    notice_presentation, pane_heading, pill, progress_meter, state_icon, state_view,
+};
 use crate::format::{format_install_date, format_size_bytes, format_size_kb};
 use crate::i18n::{Locale, Strings};
 use crate::leftover::{LeftoverPreviewView, target_label};
+use crate::task::{
+    CancelEffect, NoticeTone, ScanRetry, TaskBoard, TaskOutcome, TaskOutcomeAction, TaskStage,
+};
 use crate::theme::{self, metrics};
 
 actions!(unis_inventory, [FocusSearch, CloseModal, UninstallSelected]);
@@ -151,8 +156,11 @@ pub struct InventoryView {
     backups: BackupListState,
     backup_generation: u64,
     leftover_cache: LeftoverScanCache,
+    tasks: TaskBoard,
+    detached_review: Option<DetachedReview>,
     modal: Option<Modal>,
     modal_focus: FocusHandle,
+    task_focus: FocusHandle,
     _load_task: Option<Task<()>>,
     _icon_task: Option<Task<()>>,
     _flow_task: Option<Task<()>>,
@@ -178,14 +186,6 @@ struct SettingsError {
 enum SettingsWrite {
     Save(UiSettings),
     Reset,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NoticeTone {
-    Info,
-    Success,
-    Warning,
-    Error,
 }
 
 #[derive(Clone)]
@@ -227,6 +227,30 @@ fn leftover_target_key(target: &str) -> String {
     target.trim().to_lowercase()
 }
 
+#[derive(Clone)]
+struct DetachedReview {
+    view: Entity<LeftoverPreviewView>,
+    app_name: String,
+    reboot_required: bool,
+    rescan: LeftoverRescan,
+    cleanup: CleanupState,
+}
+
+impl LeftoverRescan {
+    fn same_target(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Global, Self::Global) => true,
+            (Self::Target(left), Self::Target(right)) => {
+                leftover_target_key(left) == leftover_target_key(right)
+            }
+            (Self::AfterUninstall { app: left, .. }, Self::AfterUninstall { app: right, .. }) => {
+                left.id == right.id
+            }
+            _ => false,
+        }
+    }
+}
+
 fn scan_for_rescan(
     actions: Arc<dyn AppActions>,
     rescan: &LeftoverRescan,
@@ -260,34 +284,11 @@ enum Modal {
         title: String,
         message: String,
     },
-    ScanProgress {
-        title: String,
-        progress: LeftoverScanProgress,
-        cancel: Arc<AtomicBool>,
-        cancelling: bool,
-    },
-    UninstallProgress {
-        app_name: String,
-        stage: UninstallProgress,
-        pid: Option<u32>,
-        cancel: Arc<AtomicBool>,
-        cancelling: bool,
-    },
-    CleanupProgress {
-        progress: CleanupProgress,
-        mode: CleanupMode,
-        cancel: Arc<AtomicBool>,
-        cancelling: bool,
-    },
     Notice {
         tone: NoticeTone,
         title: String,
         body: String,
         show_backups: bool,
-    },
-    UninstallResult {
-        app_name: String,
-        result: UninstallResult,
     },
     Leftovers {
         view: Entity<LeftoverPreviewView>,
@@ -429,6 +430,7 @@ impl InventoryView {
                 .col_resizable(true)
         });
         let modal_focus = cx.focus_handle();
+        let task_focus = cx.focus_handle();
 
         let search_subscription = cx.subscribe_in(
             &search,
@@ -505,8 +507,11 @@ impl InventoryView {
             backups: BackupListState::default(),
             backup_generation: 0,
             leftover_cache: LeftoverScanCache::default(),
+            tasks: TaskBoard::default(),
+            detached_review: None,
             modal: None,
             modal_focus,
+            task_focus,
             _load_task: None,
             _icon_task: None,
             _flow_task: None,
@@ -750,6 +755,11 @@ impl InventoryView {
         if let Some(Modal::Leftovers { view, .. }) = &self.modal {
             view.update(cx, |view, cx| view.set_locale(locale, cx));
         }
+        if let Some(detached) = &self.detached_review {
+            detached
+                .view
+                .update(cx, |view, cx| view.set_locale(locale, cx));
+        }
         if let Some(Modal::ScanInput { input, .. }) = &self.modal {
             let placeholder = locale.strings().scan_target_placeholder.clone();
             input.update(cx, |input, cx| {
@@ -978,18 +988,22 @@ impl InventoryView {
 
     fn clear_leftover_cache(&mut self) {
         self.leftover_cache = LeftoverScanCache::default();
+        self.detached_review = None;
     }
 
     fn open_scan_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tasks.active().is_some() {
+            return;
+        }
         let strings = self.locale.strings();
         let placeholder = strings.scan_target_placeholder.clone();
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         let subscription = cx.subscribe_in(
             &input,
             window,
-            |this: &mut Self, _input, event: &InputEvent, _window, cx| {
+            |this: &mut Self, _input, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.submit_scan_dialog(cx);
+                    this.submit_scan_dialog(window, cx);
                 }
             },
         );
@@ -1004,8 +1018,8 @@ impl InventoryView {
         cx.notify();
     }
 
-    fn submit_scan_dialog(&mut self, cx: &mut Context<Self>) {
-        let (input, target) = {
+    fn submit_scan_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = {
             let Some(Modal::ScanInput {
                 input,
                 error,
@@ -1014,7 +1028,6 @@ impl InventoryView {
             else {
                 return;
             };
-            let input = input.clone();
             let target = input.read(cx).value().trim().to_string();
             if target.is_empty() {
                 *error = Some(self.locale.strings().scan_empty_error.clone());
@@ -1022,32 +1035,38 @@ impl InventoryView {
                 cx.notify();
                 return;
             }
-            (input, target)
+            target
         };
         let rescan = LeftoverRescan::Target(target.clone());
         if let Some(session) = self.cached_leftover_session(&rescan) {
             self.show_leftover_preview(target, session, false, rescan, cx);
+            self.modal_focus.focus(window, cx);
             cx.notify();
             return;
         }
+        if self.tasks.active().is_some() {
+            return;
+        }
+        self.modal = None;
         let title = self.locale.strings().scan_running_title.clone();
         let actions = self.actions.clone();
         let scan_target = target.clone();
         self.spawn_scan_flow(
             title,
+            false,
             cx,
             move |cancel, progress| {
                 actions.scan_uninstalled_leftovers(&scan_target, cancel, progress)
             },
             move |view, result, cx| {
-                view.finish_manual_leftover_scan(input, target, result, cx);
+                view.finish_manual_leftover_scan(target, result, cx);
             },
         );
+        self.task_focus.focus(window, cx);
     }
 
     fn finish_manual_leftover_scan(
         &mut self,
-        input: Entity<InputState>,
         app_name: String,
         result: Result<LeftoverPreviewSession, ScanActionError>,
         cx: &mut Context<Self>,
@@ -1057,57 +1076,63 @@ impl InventoryView {
             Ok(session) => {
                 let rescan = LeftoverRescan::Target(app_name.clone());
                 self.store_leftover_session(&rescan, &session);
-                self.show_leftover_preview(app_name, session, false, rescan, cx);
+                self.surface_or_store_scan_result(app_name, session, false, rescan, cx);
             }
             Err(ScanActionError::Cancelled(phase)) => {
                 let phase = scan_phase_label(strings, phase);
-                self.modal = Some(Modal::ScanInput {
-                    input,
-                    error: None,
-                    notice: Some(Strings::fill(
-                        &strings.scan_cancelled_dialog_notice,
-                        &[("phase", &phase)],
-                    )),
-                });
+                let body =
+                    Strings::fill(&strings.scan_cancelled_dialog_notice, &[("phase", &phase)]);
+                self.tasks.show_outcome(
+                    TaskOutcome::new(
+                        NoticeTone::Info,
+                        strings.task_scan_cancelled_title.clone(),
+                        body,
+                    )
+                    .with_retry(ScanRetry::Target(app_name)),
+                );
             }
             Err(ScanActionError::Failed(error)) => {
-                self.modal = Some(Modal::Notice {
-                    tone: NoticeTone::Warning,
-                    title: strings.scan_failed_title.clone(),
-                    body: Strings::fill(&strings.scan_failed_body, &[("detail", &error)]),
-                    show_backups: false,
-                });
+                let body = Strings::fill(&strings.scan_failed_body, &[("detail", &error)]);
+                self.tasks.show_outcome(
+                    TaskOutcome::new(NoticeTone::Warning, strings.scan_failed_title.clone(), body)
+                        .with_retry(ScanRetry::Target(app_name)),
+                );
             }
         }
         cx.notify();
     }
 
-    fn submit_global_scan(&mut self, cx: &mut Context<Self>) {
-        let Some(Modal::ScanInput { input, .. }) = &self.modal else {
+    fn submit_global_scan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.modal, Some(Modal::ScanInput { .. })) {
             return;
-        };
-        let input = input.clone();
+        }
         if let Some(session) = self.leftover_cache.global.clone() {
             let scope = self.locale.strings().scan_global_scope.clone();
             self.show_leftover_preview(scope, session, false, LeftoverRescan::Global, cx);
+            self.modal_focus.focus(window, cx);
             cx.notify();
             return;
         }
+        if self.tasks.active().is_some() {
+            return;
+        }
+        self.modal = None;
         let title = self.locale.strings().scan_global_running_title.clone();
         let actions = self.actions.clone();
         self.spawn_scan_flow(
             title,
+            false,
             cx,
             move |cancel, progress| actions.scan_global_leftovers(cancel, progress),
             move |view, result, cx| {
-                view.finish_global_leftover_scan(input, result, cx);
+                view.finish_global_leftover_scan(result, cx);
             },
         );
+        self.task_focus.focus(window, cx);
     }
 
     fn finish_global_leftover_scan(
         &mut self,
-        input: Entity<InputState>,
         result: Result<LeftoverPreviewSession, ScanActionError>,
         cx: &mut Context<Self>,
     ) {
@@ -1116,26 +1141,33 @@ impl InventoryView {
             Ok(session) => {
                 self.leftover_cache.global = Some(session.clone());
                 let scope = strings.scan_global_scope.clone();
-                self.show_leftover_preview(scope, session, false, LeftoverRescan::Global, cx);
+                self.surface_or_store_scan_result(
+                    scope,
+                    session,
+                    false,
+                    LeftoverRescan::Global,
+                    cx,
+                );
             }
             Err(ScanActionError::Cancelled(phase)) => {
                 let phase = scan_phase_label(strings, phase);
-                self.modal = Some(Modal::ScanInput {
-                    input,
-                    error: None,
-                    notice: Some(Strings::fill(
-                        &strings.scan_cancelled_dialog_notice,
-                        &[("phase", &phase)],
-                    )),
-                });
+                let body =
+                    Strings::fill(&strings.scan_cancelled_dialog_notice, &[("phase", &phase)]);
+                self.tasks.show_outcome(
+                    TaskOutcome::new(
+                        NoticeTone::Info,
+                        strings.task_scan_cancelled_title.clone(),
+                        body,
+                    )
+                    .with_retry(ScanRetry::Global),
+                );
             }
             Err(ScanActionError::Failed(error)) => {
-                self.modal = Some(Modal::Notice {
-                    tone: NoticeTone::Warning,
-                    title: strings.scan_failed_title.clone(),
-                    body: Strings::fill(&strings.scan_failed_body, &[("detail", &error)]),
-                    show_backups: false,
-                });
+                let body = Strings::fill(&strings.scan_failed_body, &[("detail", &error)]);
+                self.tasks.show_outcome(
+                    TaskOutcome::new(NoticeTone::Warning, strings.scan_failed_title.clone(), body)
+                        .with_retry(ScanRetry::Global),
+                );
             }
         }
         cx.notify();
@@ -1144,6 +1176,7 @@ impl InventoryView {
     fn spawn_scan_flow<Scan, Finish>(
         &mut self,
         title: String,
+        preserve_view: bool,
         cx: &mut Context<Self>,
         scan: Scan,
         finish: Finish,
@@ -1157,13 +1190,14 @@ impl InventoryView {
         Finish: FnOnce(&mut Self, Result<LeftoverPreviewSession, ScanActionError>, &mut Context<Self>)
             + 'static,
     {
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.modal = Some(Modal::ScanProgress {
-            title,
-            progress: LeftoverScanProgress::default(),
-            cancel: cancel.clone(),
-            cancelling: false,
-        });
+        let stage = TaskStage::Scan(LeftoverScanProgress::default());
+        let start = if preserve_view {
+            self.tasks.start_preserving_view(title, stage)
+        } else {
+            self.tasks.start(title, stage)
+        };
+        let id = start.id;
+        let cancel = start.cancel.clone();
         let (sender, receiver) = async_channel::unbounded::<ScanFlowEvent>();
         let background = cx.background_executor().spawn(async move {
             let result = scan(&cancel, &mut |progress| {
@@ -1177,12 +1211,17 @@ impl InventoryView {
             while let Ok(event) = receiver.recv().await {
                 match event {
                     ScanFlowEvent::Progress(progress) => {
-                        let _ = this.update(cx, |view, cx| view.apply_scan_progress(progress, cx));
+                        let _ =
+                            this.update(cx, |view, cx| view.apply_scan_progress(id, progress, cx));
                     }
                     ScanFlowEvent::Finished(result) => {
-                        if let Some(finish) = finish.take() {
-                            let _ = this.update(cx, |view, cx| finish(view, result, cx));
-                        }
+                        let _ = this.update(cx, |view, cx| {
+                            if view.tasks.finish(id)
+                                && let Some(finish) = finish.take()
+                            {
+                                finish(view, result, cx);
+                            }
+                        });
                         break;
                     }
                 }
@@ -1191,37 +1230,28 @@ impl InventoryView {
         cx.notify();
     }
 
-    fn apply_scan_progress(&mut self, progress: LeftoverScanProgress, cx: &mut Context<Self>) {
-        let Some(Modal::ScanProgress {
-            progress: current,
-            cancelling,
-            ..
-        }) = &mut self.modal
-        else {
-            return;
-        };
-        if *cancelling {
-            return;
-        }
-        if *current != progress {
-            *current = progress;
+    fn apply_scan_progress(
+        &mut self,
+        id: u64,
+        progress: LeftoverScanProgress,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tasks.apply_progress(id, TaskStage::Scan(progress)) {
             cx.notify();
         }
     }
 
     fn cancel_active_scan(&mut self, cx: &mut Context<Self>) {
-        let Some(Modal::ScanProgress {
-            cancel, cancelling, ..
-        }) = &mut self.modal
-        else {
+        let Some(task) = self.tasks.active() else {
             return;
         };
-        if *cancelling {
+        if !matches!(task.stage(), TaskStage::Scan(_)) {
             return;
         }
-        cancel.store(true, Ordering::SeqCst);
-        *cancelling = true;
-        cx.notify();
+        let id = task.id();
+        if self.tasks.request_cancel(id) {
+            cx.notify();
+        }
     }
 
     fn show_leftover_preview(
@@ -1232,10 +1262,8 @@ impl InventoryView {
         rescan: LeftoverRescan,
         cx: &mut Context<Self>,
     ) {
-        let locale = self.locale;
-        let view = cx.new(|_| LeftoverPreviewView::from_session(session, locale).embedded());
-        let subscription = cx.observe(&view, |_, _, cx| cx.notify());
-        self._subscriptions.push(subscription);
+        self.tasks.dismiss_outcome();
+        let view = self.review_entity(session, &rescan, cx);
         self.modal = Some(Modal::Leftovers {
             view,
             app_name,
@@ -1245,12 +1273,103 @@ impl InventoryView {
         });
     }
 
+    fn review_entity(
+        &mut self,
+        session: LeftoverPreviewSession,
+        rescan: &LeftoverRescan,
+        cx: &mut Context<Self>,
+    ) -> Entity<LeftoverPreviewView> {
+        let locale = self.locale;
+        match self
+            .detached_review
+            .take_if(|review| review.rescan.same_target(rescan))
+        {
+            Some(review) => {
+                let previous = review.view.read(cx).session().clone();
+                let mut refreshed = session;
+                refreshed.preserve_selection_from(&previous);
+                review.view.update(cx, |view, cx| {
+                    view.replace_session(refreshed, cx);
+                    view.set_locale(locale, cx);
+                });
+                review.view
+            }
+            None => {
+                let view =
+                    cx.new(|_| LeftoverPreviewView::from_session(session, locale).embedded());
+                let subscription = cx.observe(&view, |_, _, cx| cx.notify());
+                self._subscriptions.push(subscription);
+                view
+            }
+        }
+    }
+
+    fn detach_review(
+        &mut self,
+        view: Entity<LeftoverPreviewView>,
+        app_name: String,
+        reboot_required: bool,
+        rescan: LeftoverRescan,
+        cleanup: CleanupState,
+    ) {
+        self.detached_review = Some(DetachedReview {
+            view,
+            app_name,
+            reboot_required,
+            rescan,
+            cleanup,
+        });
+    }
+
+    fn can_surface_review(&self) -> bool {
+        self.modal.is_none() && self.tasks.is_expanded()
+    }
+
+    fn review_is_open(&self, view: &Entity<LeftoverPreviewView>) -> bool {
+        let open = match &self.modal {
+            Some(Modal::Leftovers { view, .. }) | Some(Modal::CleanupConfirm { view, .. }) => {
+                Some(view)
+            }
+            _ => None,
+        };
+        open.is_some_and(|open| open.entity_id() == view.entity_id())
+    }
+
+    fn surface_or_store_scan_result(
+        &mut self,
+        app_name: String,
+        session: LeftoverPreviewSession,
+        reboot_required: bool,
+        rescan: LeftoverRescan,
+        cx: &mut Context<Self>,
+    ) {
+        if self.can_surface_review() {
+            self.show_leftover_preview(app_name, session, reboot_required, rescan, cx);
+            return;
+        }
+        let strings = self.locale.strings();
+        let count = session.preview().counts().total().to_string();
+        let view = self.review_entity(session, &rescan, cx);
+        self.detach_review(view, app_name, reboot_required, rescan, CleanupState::Idle);
+        self.tasks.show_outcome(
+            TaskOutcome::new(
+                NoticeTone::Success,
+                strings.scan_complete_title.clone(),
+                Strings::fill(&strings.scan_complete_body, &[("count", &count)]),
+            )
+            .with_review(),
+        );
+    }
+
     fn open_uninstall_dialog(
         &mut self,
         app: InstalledApp,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.tasks.active().is_some() {
+            return;
+        }
         let mode = if supports_silent_uninstall(&app) {
             UninstallMode::Silent
         } else {
@@ -1267,7 +1386,16 @@ impl InventoryView {
     }
 
     fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.modal = None;
+        if let Some(Modal::Leftovers {
+            view,
+            app_name,
+            reboot_required,
+            rescan,
+            cleanup,
+        }) = self.modal.take()
+        {
+            self.detach_review(view, app_name, reboot_required, rescan, cleanup);
+        }
         self.search.update(cx, |input, cx| {
             input.focus(window, cx);
         });
@@ -1276,19 +1404,36 @@ impl InventoryView {
 
     fn dismiss_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(modal) = self.modal.take() else {
+            if self.tasks.outcome().is_some() && self.tasks.dismiss_outcome() {
+                self.search.update(cx, |input, cx| {
+                    input.focus(window, cx);
+                });
+                cx.notify();
+                return;
+            }
+            if self.tasks.hide() {
+                self.search.update(cx, |input, cx| {
+                    input.focus(window, cx);
+                });
+                cx.notify();
+            }
             return;
         };
-        if matches!(
-            modal,
-            Modal::Busy { .. }
-                | Modal::ScanProgress { .. }
-                | Modal::UninstallProgress { .. }
-                | Modal::CleanupProgress { .. }
-        ) {
+        if matches!(modal, Modal::Busy { .. }) {
             self.modal = Some(modal);
             return;
         }
         self.modal = match modal {
+            Modal::Leftovers {
+                view,
+                app_name,
+                reboot_required,
+                rescan,
+                cleanup,
+            } => {
+                self.detach_review(view, app_name, reboot_required, rescan, cleanup);
+                None
+            }
             Modal::CleanupConfirm {
                 view,
                 app_name,
@@ -1318,7 +1463,10 @@ impl InventoryView {
     }
 
     fn uninstall_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.modal.is_some() || self.search.read(cx).focus_handle(cx).is_focused(window) {
+        if self.modal.is_some()
+            || self.tasks.active().is_some()
+            || self.search.read(cx).focus_handle(cx).is_focused(window)
+        {
             return;
         }
         let selected = {
@@ -1353,7 +1501,7 @@ impl InventoryView {
         cx.notify();
     }
 
-    fn confirm_uninstall(&mut self, cx: &mut Context<Self>) {
+    fn confirm_uninstall(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Modal::UninstallConfirm { app, plan, .. }) = self.modal.take() else {
             return;
         };
@@ -1371,14 +1519,16 @@ impl InventoryView {
                 return;
             }
         };
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.modal = Some(Modal::UninstallProgress {
-            app_name: app.name.clone(),
-            stage: UninstallProgress::CapturingBaseline,
-            pid: None,
-            cancel: cancel.clone(),
-            cancelling: false,
-        });
+        let title = Strings::fill(&strings.uninstall_running_title, &[("app", &app.name)]);
+        let start = self.tasks.start(
+            title,
+            TaskStage::Uninstall {
+                stage: UninstallProgress::CapturingBaseline,
+                pid: None,
+            },
+        );
+        let id = start.id;
+        let cancel = start.cancel.clone();
         let (sender, receiver) = async_channel::unbounded::<UninstallFlowEvent>();
         let actions = self.actions.clone();
         let baseline_app = app.clone();
@@ -1405,66 +1555,47 @@ impl InventoryView {
             while let Ok(event) = receiver.recv().await {
                 match event {
                     UninstallFlowEvent::Progress(progress) => {
-                        let _ =
-                            this.update(cx, |view, cx| view.apply_uninstall_progress(progress, cx));
+                        let _ = this.update(cx, |view, cx| {
+                            view.apply_uninstall_progress(id, progress, cx)
+                        });
                     }
                     UninstallFlowEvent::Finished { baseline, result } => {
                         let _ = this.update(cx, |view, cx| {
-                            view.finish_uninstall(*app, *baseline, result, cx)
+                            if view.tasks.finish(id) {
+                                view.finish_uninstall(*app, *baseline, result, cx);
+                            }
                         });
                         break;
                     }
                 }
             }
         }));
+        self.task_focus.focus(window, cx);
         cx.notify();
     }
 
-    fn apply_uninstall_progress(&mut self, progress: UninstallProgress, cx: &mut Context<Self>) {
-        let Some(Modal::UninstallProgress {
-            stage,
-            pid,
-            cancelling,
-            ..
-        }) = &mut self.modal
-        else {
-            return;
-        };
-        if let UninstallProgress::ProcessStarted { pid: process_id } = progress {
-            *pid = Some(process_id);
-            if !*cancelling {
-                *stage = UninstallProgress::State(JobState::WaitingExit);
-            }
+    fn apply_uninstall_progress(
+        &mut self,
+        id: u64,
+        progress: UninstallProgress,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tasks.apply_uninstall_progress(id, progress) {
             cx.notify();
-            return;
         }
-        if *cancelling {
-            return;
-        }
-        match progress {
-            UninstallProgress::CapturingBaseline => *stage = progress,
-            UninstallProgress::ProcessStarted { .. } => {}
-            UninstallProgress::State(state) => match state {
-                JobState::Succeeded | JobState::Failed | JobState::Cancelled => {}
-                _ => *stage = UninstallProgress::State(state),
-            },
-        }
-        cx.notify();
     }
 
     fn cancel_uninstall(&mut self, cx: &mut Context<Self>) {
-        let Some(Modal::UninstallProgress {
-            cancel, cancelling, ..
-        }) = &mut self.modal
-        else {
+        let Some(task) = self.tasks.active() else {
             return;
         };
-        if *cancelling {
+        if !matches!(task.stage(), TaskStage::Uninstall { .. }) {
             return;
         }
-        cancel.store(true, Ordering::SeqCst);
-        *cancelling = true;
-        cx.notify();
+        let id = task.id();
+        if self.tasks.request_cancel(id) {
+            cx.notify();
+        }
     }
 
     fn finish_uninstall(
@@ -1496,6 +1627,7 @@ impl InventoryView {
                 };
                 self.spawn_scan_flow(
                     title,
+                    true,
                     cx,
                     move |cancel, progress| {
                         actions.scan_leftovers(&scan_app, scan_baseline.as_ref(), cancel, progress)
@@ -1506,19 +1638,17 @@ impl InventoryView {
                 );
             }
             Ok(outcome) => {
-                self.modal = Some(Modal::UninstallResult {
-                    app_name: app.name,
-                    result: outcome,
-                });
+                let strings = self.locale.strings();
+                let (tone, title, body) = uninstall_result_copy(&app.name, &outcome, strings);
+                self.tasks.show_outcome(TaskOutcome::new(tone, title, body));
             }
             Err(error) => {
                 let strings = self.locale.strings();
-                self.modal = Some(Modal::Notice {
-                    tone: NoticeTone::Error,
-                    title: strings.uninstall_result_title_error.clone(),
-                    body: error,
-                    show_backups: false,
-                });
+                self.tasks.show_outcome(TaskOutcome::new(
+                    NoticeTone::Error,
+                    strings.uninstall_result_title_error.clone(),
+                    error,
+                ));
             }
         }
         cx.notify();
@@ -1535,53 +1665,62 @@ impl InventoryView {
         let strings = self.locale.strings();
         match scan {
             Ok(session) => {
-                self.show_leftover_preview(app_name, session, reboot_required, rescan, cx);
+                self.surface_or_store_scan_result(app_name, session, reboot_required, rescan, cx);
             }
             Err(ScanActionError::Cancelled(phase)) => {
                 let phase = scan_phase_label(strings, phase);
-                self.modal = Some(Modal::Notice {
-                    tone: NoticeTone::Info,
-                    title: strings.uninstall_scan_cancelled_title.clone(),
-                    body: Strings::fill(
-                        &strings.uninstall_scan_cancelled_body,
-                        &[("app", &app_name), ("phase", &phase)],
-                    ),
-                    show_backups: false,
-                });
+                let body = Strings::fill(
+                    &strings.uninstall_scan_cancelled_body,
+                    &[("app", &app_name), ("phase", &phase)],
+                );
+                self.tasks.show_outcome(TaskOutcome::new(
+                    NoticeTone::Info,
+                    strings.uninstall_scan_cancelled_title.clone(),
+                    body,
+                ));
             }
             Err(ScanActionError::Failed(error)) => {
-                self.modal = Some(Modal::Notice {
-                    tone: NoticeTone::Warning,
-                    title: strings.uninstall_scan_failed_title.clone(),
-                    body: Strings::fill(&strings.uninstall_scan_failed_body, &[("detail", &error)]),
-                    show_backups: false,
-                });
+                let body =
+                    Strings::fill(&strings.uninstall_scan_failed_body, &[("detail", &error)]);
+                self.tasks.show_outcome(TaskOutcome::new(
+                    NoticeTone::Warning,
+                    strings.uninstall_scan_failed_title.clone(),
+                    body,
+                ));
             }
         }
         cx.notify();
     }
 
-    fn request_leftover_rescan(&mut self, cx: &mut Context<Self>) {
+    fn request_leftover_rescan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tasks.active().is_some() {
+            return;
+        }
         let Some(Modal::Leftovers {
             view,
             app_name,
             reboot_required,
             rescan,
             ..
-        }) = &self.modal
+        }) = self.modal.take()
         else {
             return;
         };
         let previous = view.clone();
-        let app_name = app_name.clone();
-        let reboot_required = *reboot_required;
-        let rescan = rescan.clone();
+        self.detach_review(
+            view,
+            app_name.clone(),
+            reboot_required,
+            rescan.clone(),
+            CleanupState::Idle,
+        );
         let strings = self.locale.strings();
         let title = strings.leftover_refreshing_title.clone();
         let actions = self.actions.clone();
         let scan_rescan = rescan.clone();
         self.spawn_scan_flow(
             title,
+            false,
             cx,
             move |cancel, progress| scan_for_rescan(actions, &scan_rescan, cancel, progress),
             move |view_state, result, cx| {
@@ -1595,6 +1734,7 @@ impl InventoryView {
                 );
             },
         );
+        self.task_focus.focus(window, cx);
     }
 
     fn finish_leftover_rescan(
@@ -1606,66 +1746,134 @@ impl InventoryView {
         rescan: LeftoverRescan,
         cx: &mut Context<Self>,
     ) {
+        let strings = self.locale.strings();
+        let surface = self.review_is_open(&previous) || self.can_surface_review();
         match result {
             Ok(mut fresh) => {
                 self.store_leftover_session(&rescan, &fresh);
                 let previous_session = previous.read(cx).session().clone();
                 fresh.preserve_selection_from(&previous_session);
                 previous.update(cx, |view, cx| view.replace_session(fresh, cx));
-                self.modal = Some(Modal::Leftovers {
-                    view: previous,
-                    app_name,
-                    reboot_required,
-                    rescan,
-                    cleanup: CleanupState::Idle,
-                });
+                if surface {
+                    self.modal = Some(Modal::Leftovers {
+                        view: previous,
+                        app_name,
+                        reboot_required,
+                        rescan,
+                        cleanup: CleanupState::Idle,
+                    });
+                } else {
+                    self.detach_review(
+                        previous,
+                        app_name,
+                        reboot_required,
+                        rescan,
+                        CleanupState::Idle,
+                    );
+                    self.tasks.show_outcome(
+                        TaskOutcome::new(
+                            NoticeTone::Success,
+                            strings.leftover_refresh_done_title.clone(),
+                            strings.leftover_refresh_done_body.clone(),
+                        )
+                        .with_review(),
+                    );
+                }
             }
             Err(ScanActionError::Cancelled(phase)) => {
-                self.modal = Some(Modal::Leftovers {
-                    view: previous,
-                    app_name,
-                    reboot_required,
-                    rescan,
-                    cleanup: CleanupState::ScanCancelled(phase),
-                });
+                let cleanup = CleanupState::ScanCancelled(phase);
+                let phase = scan_phase_label(strings, phase);
+                let body =
+                    Strings::fill(&strings.scan_cancelled_previous_alert, &[("phase", &phase)]);
+                if surface {
+                    self.modal = Some(Modal::Leftovers {
+                        view: previous,
+                        app_name,
+                        reboot_required,
+                        rescan,
+                        cleanup,
+                    });
+                } else {
+                    self.detach_review(previous, app_name, reboot_required, rescan, cleanup);
+                    self.tasks.show_outcome(
+                        TaskOutcome::new(
+                            NoticeTone::Info,
+                            strings.task_scan_cancelled_title.clone(),
+                            body,
+                        )
+                        .with_review(),
+                    );
+                }
             }
             Err(ScanActionError::Failed(error)) => {
-                self.modal = Some(Modal::Leftovers {
-                    view: previous,
-                    app_name,
-                    reboot_required,
-                    rescan,
-                    cleanup: CleanupState::RefreshFailed(error),
-                });
+                let cleanup = CleanupState::RefreshFailed(error.clone());
+                let body = Strings::fill(
+                    &strings.leftover_refresh_failed_alert,
+                    &[("detail", &error)],
+                );
+                if surface {
+                    self.modal = Some(Modal::Leftovers {
+                        view: previous,
+                        app_name,
+                        reboot_required,
+                        rescan,
+                        cleanup,
+                    });
+                } else {
+                    self.detach_review(previous, app_name, reboot_required, rescan, cleanup);
+                    self.tasks.show_outcome(
+                        TaskOutcome::new(
+                            NoticeTone::Warning,
+                            strings.scan_failed_title.clone(),
+                            body,
+                        )
+                        .with_review(),
+                    );
+                }
             }
         }
         cx.notify();
     }
 
-    fn request_cleanup(&mut self, cx: &mut Context<Self>) {
+    fn request_cleanup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tasks.active().is_some() {
+            return;
+        }
         let Some(Modal::Leftovers {
             view,
             app_name,
             reboot_required,
             rescan,
             ..
-        }) = &self.modal
+        }) = self.modal.take()
         else {
             return;
         };
         if view.read(cx).session().summary().selected_count == 0 {
+            self.modal = Some(Modal::Leftovers {
+                view,
+                app_name,
+                reboot_required,
+                rescan,
+                cleanup: CleanupState::Idle,
+            });
             return;
         }
         let view = view.clone();
-        let app_name = app_name.clone();
-        let reboot_required = *reboot_required;
-        let rescan = rescan.clone();
+        self.detach_review(
+            view.clone(),
+            app_name.clone(),
+            reboot_required,
+            rescan.clone(),
+            CleanupState::Idle,
+        );
         let strings = self.locale.strings();
         let title = strings.leftover_rescan_title.clone();
         let actions = self.actions.clone();
         let scan_rescan = rescan.clone();
         self.spawn_scan_flow(
             title,
+            false,
             cx,
             move |cancel, progress| scan_for_rescan(actions, &scan_rescan, cancel, progress),
             move |view_state, result, cx| {
@@ -1679,6 +1887,7 @@ impl InventoryView {
                 );
             },
         );
+        self.task_focus.focus(window, cx);
     }
 
     fn finish_cleanup_rescan(
@@ -1691,6 +1900,7 @@ impl InventoryView {
         cx: &mut Context<Self>,
     ) {
         let strings = self.locale.strings();
+        let surface = self.review_is_open(&previous) || self.can_surface_review();
         match result {
             Ok(mut fresh) => {
                 self.store_leftover_session(&rescan, &fresh);
@@ -1701,47 +1911,107 @@ impl InventoryView {
                 let selected_count = fresh.summary().selected_count;
                 previous.update(cx, |view, cx| view.replace_session(fresh, cx));
                 if nothing_left {
-                    self.modal = Some(Modal::Notice {
-                        tone: NoticeTone::Info,
-                        title: strings.leftover_cleanup_nothing_title.clone(),
-                        body: strings.leftover_cleanup_nothing_body.clone(),
-                        show_backups: false,
-                    });
-                } else if selected_count == 0 {
+                    self.detached_review = None;
+                    self.tasks.show_outcome(TaskOutcome::new(
+                        NoticeTone::Info,
+                        strings.leftover_cleanup_nothing_title.clone(),
+                        strings.leftover_cleanup_nothing_body.clone(),
+                    ));
+                } else if surface {
+                    if selected_count == 0 {
+                        self.modal = Some(Modal::Leftovers {
+                            view: previous,
+                            app_name,
+                            reboot_required,
+                            rescan,
+                            cleanup: CleanupState::Idle,
+                        });
+                    } else {
+                        self.modal = Some(Modal::CleanupConfirm {
+                            view: previous,
+                            app_name,
+                            reboot_required,
+                            rescan,
+                            mode: CleanupMode::Backup,
+                        });
+                    }
+                } else {
+                    self.detach_review(
+                        previous,
+                        app_name,
+                        reboot_required,
+                        rescan,
+                        CleanupState::Idle,
+                    );
+                    if selected_count == 0 {
+                        self.tasks.show_outcome(
+                            TaskOutcome::new(
+                                NoticeTone::Success,
+                                strings.leftover_refresh_done_title.clone(),
+                                strings.leftover_refresh_done_body.clone(),
+                            )
+                            .with_review(),
+                        );
+                    } else {
+                        self.tasks.show_outcome(
+                            TaskOutcome::new(
+                                NoticeTone::Success,
+                                strings.leftover_cleanup_confirm_title.clone(),
+                                strings.leftover_refresh_done_body.clone(),
+                            )
+                            .with_continue_cleanup(),
+                        );
+                    }
+                }
+            }
+            Err(ScanActionError::Cancelled(phase)) => {
+                let cleanup = CleanupState::ScanCancelled(phase);
+                let phase = scan_phase_label(strings, phase);
+                let body =
+                    Strings::fill(&strings.scan_cancelled_previous_alert, &[("phase", &phase)]);
+                if surface {
                     self.modal = Some(Modal::Leftovers {
                         view: previous,
                         app_name,
                         reboot_required,
                         rescan,
-                        cleanup: CleanupState::Idle,
+                        cleanup,
                     });
                 } else {
-                    self.modal = Some(Modal::CleanupConfirm {
+                    self.detach_review(previous, app_name, reboot_required, rescan, cleanup);
+                    self.tasks.show_outcome(
+                        TaskOutcome::new(
+                            NoticeTone::Info,
+                            strings.task_scan_cancelled_title.clone(),
+                            body,
+                        )
+                        .with_review(),
+                    );
+                }
+            }
+            Err(ScanActionError::Failed(error)) => {
+                let cleanup = CleanupState::RescanFailed(error.clone());
+                let body =
+                    Strings::fill(&strings.leftover_rescan_failed_alert, &[("detail", &error)]);
+                if surface {
+                    self.modal = Some(Modal::Leftovers {
                         view: previous,
                         app_name,
                         reboot_required,
                         rescan,
-                        mode: CleanupMode::Backup,
+                        cleanup,
                     });
+                } else {
+                    self.detach_review(previous, app_name, reboot_required, rescan, cleanup);
+                    self.tasks.show_outcome(
+                        TaskOutcome::new(
+                            NoticeTone::Warning,
+                            strings.leftover_rescan_failed_title.clone(),
+                            body,
+                        )
+                        .with_review(),
+                    );
                 }
-            }
-            Err(ScanActionError::Cancelled(phase)) => {
-                self.modal = Some(Modal::Leftovers {
-                    view: previous,
-                    app_name,
-                    reboot_required,
-                    rescan,
-                    cleanup: CleanupState::ScanCancelled(phase),
-                });
-            }
-            Err(ScanActionError::Failed(error)) => {
-                self.modal = Some(Modal::Leftovers {
-                    view: previous,
-                    app_name,
-                    reboot_required,
-                    rescan,
-                    cleanup: CleanupState::RescanFailed(error),
-                });
             }
         }
         cx.notify();
@@ -1779,7 +2049,7 @@ impl InventoryView {
         }
     }
 
-    fn confirm_cleanup(&mut self, cx: &mut Context<Self>) {
+    fn confirm_cleanup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Modal::CleanupConfirm {
             view,
             app_name,
@@ -1803,17 +2073,27 @@ impl InventoryView {
             return;
         }
         let leftovers = view.clone();
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.modal = Some(Modal::CleanupProgress {
-            progress: CleanupProgress {
-                phase: CleanupPhase::CheckingOccupancy,
-                completed_targets: 0,
-                total_targets: session.summary().selected_count,
+        let title = if mode == CleanupMode::Permanent {
+            self.locale
+                .strings()
+                .leftover_cleaning_permanent_title
+                .clone()
+        } else {
+            self.locale.strings().leftover_cleaning_title.clone()
+        };
+        let start = self.tasks.start(
+            title,
+            TaskStage::Cleanup {
+                progress: CleanupProgress {
+                    phase: CleanupPhase::CheckingOccupancy,
+                    completed_targets: 0,
+                    total_targets: session.summary().selected_count,
+                },
+                mode,
             },
-            mode,
-            cancel: cancel.clone(),
-            cancelling: false,
-        });
+        );
+        let id = start.id;
+        let cancel = start.cancel.clone();
         let (sender, receiver) = async_channel::unbounded::<CleanupFlowEvent>();
         let actions = self.actions.clone();
         let background = cx.background_executor().spawn(async move {
@@ -1827,59 +2107,53 @@ impl InventoryView {
             while let Ok(event) = receiver.recv().await {
                 match event {
                     CleanupFlowEvent::Progress(progress) => {
-                        let _ =
-                            this.update(cx, |view, cx| view.apply_cleanup_progress(progress, cx));
+                        let _ = this
+                            .update(cx, |view, cx| view.apply_cleanup_progress(id, progress, cx));
                     }
                     CleanupFlowEvent::Finished(result) => {
                         let _ = this.update(cx, |view, cx| {
-                            view.finish_cleanup(
-                                leftovers,
-                                app_name,
-                                reboot_required,
-                                rescan,
-                                result,
-                                cx,
-                            )
+                            if view.tasks.finish(id) {
+                                view.finish_cleanup(
+                                    leftovers,
+                                    app_name,
+                                    reboot_required,
+                                    rescan,
+                                    result,
+                                    cx,
+                                );
+                            }
                         });
                         break;
                     }
                 }
             }
         }));
+        self.task_focus.focus(window, cx);
         cx.notify();
     }
 
-    fn apply_cleanup_progress(&mut self, progress: CleanupProgress, cx: &mut Context<Self>) {
-        let Some(Modal::CleanupProgress {
-            progress: current,
-            cancelling,
-            ..
-        }) = &mut self.modal
-        else {
-            return;
-        };
-        if *cancelling {
-            return;
-        }
-        if *current != progress {
-            *current = progress;
+    fn apply_cleanup_progress(
+        &mut self,
+        id: u64,
+        progress: CleanupProgress,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tasks.apply_cleanup_progress(id, progress) {
             cx.notify();
         }
     }
 
     fn cancel_active_cleanup(&mut self, cx: &mut Context<Self>) {
-        let Some(Modal::CleanupProgress {
-            cancel, cancelling, ..
-        }) = &mut self.modal
-        else {
+        let Some(task) = self.tasks.active() else {
             return;
         };
-        if *cancelling {
+        if !matches!(task.stage(), TaskStage::Cleanup { .. }) {
             return;
         }
-        cancel.store(true, Ordering::SeqCst);
-        *cancelling = true;
-        cx.notify();
+        let id = task.id();
+        if self.tasks.request_cancel(id) {
+            cx.notify();
+        }
     }
 
     fn finish_cleanup(
@@ -1892,12 +2166,13 @@ impl InventoryView {
         cx: &mut Context<Self>,
     ) {
         let strings = self.locale.strings();
-        self.clear_leftover_cache();
         match result {
             Ok(CleanupOutcome::Completed {
                 manifest,
                 skipped_targets,
             }) => {
+                self.clear_leftover_cache();
+                self.detached_review = None;
                 self.reload(cx);
                 self.refresh_backups(cx);
                 let count = manifest.entries.len().to_string();
@@ -1915,17 +2190,21 @@ impl InventoryView {
                     &strings.leftover_cleanup_done_body_skipped
                 };
                 let body = Strings::fill(template, &values);
-                self.modal = Some(Modal::Notice {
-                    tone: NoticeTone::Success,
-                    title: strings.leftover_cleanup_done_title.clone(),
-                    body,
-                    show_backups: true,
-                });
+                self.tasks.show_outcome(
+                    TaskOutcome::new(
+                        NoticeTone::Success,
+                        strings.leftover_cleanup_done_title.clone(),
+                        body,
+                    )
+                    .with_backups(),
+                );
             }
             Ok(CleanupOutcome::Deleted {
                 deleted_targets,
                 skipped_targets,
             }) => {
+                self.clear_leftover_cache();
+                self.detached_review = None;
                 self.reload(cx);
                 let count = deleted_targets.to_string();
                 let skipped = skipped_targets.to_string();
@@ -1936,44 +2215,66 @@ impl InventoryView {
                     values.push(("skipped", skipped.as_str()));
                     &strings.leftover_permanent_cleanup_done_body_skipped
                 };
-                self.modal = Some(Modal::Notice {
-                    tone: NoticeTone::Success,
-                    title: strings.leftover_permanent_cleanup_done_title.clone(),
-                    body: Strings::fill(template, &values),
-                    show_backups: false,
-                });
+                let body = Strings::fill(template, &values);
+                self.tasks.show_outcome(TaskOutcome::new(
+                    NoticeTone::Success,
+                    strings.leftover_permanent_cleanup_done_title.clone(),
+                    body,
+                ));
             }
             Ok(CleanupOutcome::NothingToDo) => {
-                self.modal = Some(Modal::Notice {
-                    tone: NoticeTone::Info,
-                    title: strings.leftover_cleanup_nothing_title.clone(),
-                    body: strings.leftover_cleanup_nothing_body.clone(),
-                    show_backups: false,
-                });
+                self.clear_leftover_cache();
+                self.detached_review = None;
+                self.tasks.show_outcome(TaskOutcome::new(
+                    NoticeTone::Info,
+                    strings.leftover_cleanup_nothing_title.clone(),
+                    strings.leftover_cleanup_nothing_body.clone(),
+                ));
             }
             Ok(CleanupOutcome::Cancelled(cancellation)) => {
-                self.modal = Some(Modal::Leftovers {
-                    view: leftovers,
-                    app_name,
-                    reboot_required,
-                    rescan,
-                    cleanup: CleanupState::Cancelled(cancellation),
-                });
+                let cleanup = CleanupState::Cancelled(cancellation);
+                self.detach_review(leftovers, app_name, reboot_required, rescan, cleanup);
+                let tone =
+                    if cancellation.mode == CleanupMode::Permanent || !cancellation.rolled_back {
+                        NoticeTone::Warning
+                    } else {
+                        NoticeTone::Info
+                    };
+                self.tasks.show_outcome(
+                    TaskOutcome::new(
+                        tone,
+                        strings.leftover_cleanup_cancelled_title.clone(),
+                        cleanup_cancelled_message(&cancellation, strings),
+                    )
+                    .with_review(),
+                );
             }
             Err(error) => {
-                self.modal = Some(Modal::Leftovers {
-                    view: leftovers,
+                let body = Strings::fill(&strings.leftover_cleanup_error, &[("detail", &error)]);
+                self.detach_review(
+                    leftovers,
                     app_name,
                     reboot_required,
                     rescan,
-                    cleanup: CleanupState::Failed(error),
-                });
+                    CleanupState::Failed(error),
+                );
+                self.tasks.show_outcome(
+                    TaskOutcome::new(
+                        NoticeTone::Error,
+                        strings.leftover_cleanup_failed_title.clone(),
+                        body,
+                    )
+                    .with_review(),
+                );
             }
         }
         cx.notify();
     }
 
     fn open_backups(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tasks.active().is_none() {
+            self.tasks.dismiss_outcome();
+        }
         self.modal = Some(Modal::Backups { error: None });
         self.modal_focus.focus(window, cx);
         self.refresh_backups(cx);
@@ -2284,6 +2585,7 @@ impl InventoryView {
                     .label(strings.scan_uninstalled.clone())
                     .tooltip(strings.scan_uninstalled_tooltip.clone())
                     .accessibility_label(strings.scan_uninstalled_tooltip.clone())
+                    .disabled(self.tasks.active().is_some())
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.open_scan_dialog(window, cx);
                     })),
@@ -2317,6 +2619,13 @@ impl InventoryView {
         let strings = self.locale.strings();
         let tokens = theme::tokens(cx);
         let modal = self.render_modal(strings, cx);
+        let review_strip =
+            (self.detached_review.is_some() && self.modal.is_none() && !self.tasks.has_bar())
+                .then(|| self.render_review_strip(strings, cx));
+        let task_bar = self
+            .tasks
+            .has_bar()
+            .then(|| self.render_task_bar(strings, cx));
         v_flex()
             .id("unis-inventory")
             .key_context("UnisInventory")
@@ -2344,6 +2653,8 @@ impl InventoryView {
                     .flex()
                     .child(self.render_content(strings, cx)),
             )
+            .when_some(review_strip, |this, strip| this.child(strip))
+            .when_some(task_bar, |this, bar| this.child(bar))
             .child(self.render_status_bar(strings, cx))
             .when_some(modal, |this, modal| this.child(modal))
     }
@@ -2414,29 +2725,13 @@ impl InventoryView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let tokens = theme::tokens(cx);
-        v_flex()
-            .flex_1()
-            .size_full()
-            .items_center()
-            .justify_center()
-            .gap(metrics::SPACE_2)
-            .child(
-                Icon::new(IconName::LoaderCircle)
-                    .with_size(metrics::ICON_XL)
-                    .text_color(tokens.text_muted),
-            )
-            .child(
-                div()
-                    .text_size(metrics::FONT_LG)
-                    .font_semibold()
-                    .child(strings.loading_title.clone()),
-            )
-            .child(
-                div()
-                    .text_size(metrics::FONT_MD)
-                    .text_color(tokens.text_muted)
-                    .child(strings.loading_body.clone()),
-            )
+        state_view(
+            IconName::LoaderCircle,
+            tokens.text_muted,
+            &tokens,
+            strings.loading_title.clone(),
+            strings.loading_body.clone(),
+        )
     }
 
     fn render_error_state(
@@ -2446,49 +2741,28 @@ impl InventoryView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let tokens = theme::tokens(cx);
-        v_flex()
-            .flex_1()
-            .size_full()
-            .items_center()
-            .justify_center()
-            .gap(metrics::SPACE_2)
-            .px(metrics::SPACE_6)
-            .child(state_icon(
-                IconName::CircleAlert,
-                tokens.danger,
-                metrics::ICON_XL,
-            ))
-            .child(
-                div()
-                    .text_size(metrics::FONT_LG)
-                    .font_semibold()
-                    .child(strings.error_title.clone()),
-            )
-            .child(
-                div()
-                    .max_w(px(440.))
-                    .text_center()
-                    .text_size(metrics::FONT_MD)
-                    .text_color(tokens.text_muted)
-                    .child(strings.error_body.clone()),
-            )
-            .child(
-                div()
-                    .max_w(px(440.))
-                    .text_center()
-                    .text_size(metrics::FONT_XS)
-                    .text_color(tokens.text_muted)
-                    .child(Strings::fill(&strings.error_detail, &[("detail", error)])),
-            )
-            .child(
-                Button::new("retry-load")
-                    .primary()
-                    .small()
-                    .label(strings.retry.clone())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.reload(cx);
-                    })),
-            )
+        state_view(
+            IconName::CircleAlert,
+            tokens.danger,
+            &tokens,
+            strings.error_title.clone(),
+            strings.error_body.clone(),
+        )
+        .child(
+            div()
+                .max_w(px(440.))
+                .text_center()
+                .text_size(metrics::FONT_XS)
+                .text_color(tokens.text_muted)
+                .child(Strings::fill(&strings.error_detail, &[("detail", error)])),
+        )
+        .child(
+            action_button("retry-load", strings.retry.clone(), ActionTone::Primary).on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.reload(cx);
+                }),
+            ),
+        )
     }
 
     fn render_error_banner(
@@ -2528,13 +2802,11 @@ impl InventoryView {
                     .child(error.to_string()),
             )
             .child(
-                Button::new("retry-banner")
-                    .ghost()
-                    .xsmall()
-                    .label(strings.retry.clone())
-                    .on_click(cx.listener(|this, _, _, cx| {
+                action_button("retry-banner", strings.retry.clone(), ActionTone::Quiet).on_click(
+                    cx.listener(|this, _, _, cx| {
                         this.reload(cx);
-                    })),
+                    }),
+                ),
             )
     }
 
@@ -2544,32 +2816,13 @@ impl InventoryView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let tokens = theme::tokens(cx);
-        v_flex()
-            .size_full()
-            .flex_1()
-            .items_center()
-            .justify_center()
-            .gap(metrics::SPACE_2)
-            .px(metrics::SPACE_6)
-            .child(state_icon(
-                IconName::Package,
-                tokens.text_muted,
-                metrics::ICON_XL,
-            ))
-            .child(
-                div()
-                    .text_size(metrics::FONT_LG)
-                    .font_semibold()
-                    .child(strings.empty_title.clone()),
-            )
-            .child(
-                div()
-                    .max_w(px(440.))
-                    .text_center()
-                    .text_size(metrics::FONT_MD)
-                    .text_color(tokens.text_muted)
-                    .child(strings.empty_body.clone()),
-            )
+        state_view(
+            IconName::Package,
+            tokens.text_muted,
+            &tokens,
+            strings.empty_title.clone(),
+            strings.empty_body.clone(),
+        )
     }
 
     fn render_no_results(
@@ -2578,40 +2831,23 @@ impl InventoryView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let tokens = theme::tokens(cx);
-        v_flex()
-            .size_full()
-            .items_center()
-            .justify_center()
-            .gap(metrics::SPACE_2)
-            .px(metrics::SPACE_6)
-            .child(state_icon(
-                IconName::Search,
-                tokens.text_muted,
-                metrics::ICON_XL,
-            ))
-            .child(
-                div()
-                    .text_size(metrics::FONT_LG)
-                    .font_semibold()
-                    .child(strings.no_results_title.clone()),
+        state_view(
+            IconName::Search,
+            tokens.text_muted,
+            &tokens,
+            strings.no_results_title.clone(),
+            strings.no_results_body.clone(),
+        )
+        .child(
+            action_button(
+                "clear-filters",
+                strings.clear_filters.clone(),
+                ActionTone::Secondary,
             )
-            .child(
-                div()
-                    .max_w(px(400.))
-                    .text_center()
-                    .text_size(metrics::FONT_MD)
-                    .text_color(tokens.text_muted)
-                    .child(strings.no_results_body.clone()),
-            )
-            .child(
-                Button::new("clear-filters")
-                    .outline()
-                    .small()
-                    .label(strings.clear_filters.clone())
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.clear_filters(window, cx);
-                    })),
-            )
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.clear_filters(window, cx);
+            })),
+        )
     }
 
     fn render_details(
@@ -2664,31 +2900,13 @@ impl InventoryView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let tokens = theme::tokens(cx);
-        v_flex()
-            .flex_1()
-            .size_full()
-            .items_center()
-            .justify_center()
-            .gap(metrics::SPACE_2)
-            .px(metrics::SPACE_5)
-            .child(state_icon(
-                IconName::Info,
-                tokens.text_muted,
-                metrics::ICON_LG,
-            ))
-            .child(
-                div()
-                    .text_size(metrics::FONT_MD)
-                    .font_semibold()
-                    .child(strings.details_empty_title.clone()),
-            )
-            .child(
-                div()
-                    .text_center()
-                    .text_size(metrics::FONT_SM)
-                    .text_color(tokens.text_muted)
-                    .child(strings.details_empty_body.clone()),
-            )
+        state_view(
+            IconName::Info,
+            tokens.text_muted,
+            &tokens,
+            strings.details_empty_title.clone(),
+            strings.details_empty_body.clone(),
+        )
     }
 
     fn render_app_details(
@@ -2901,6 +3119,7 @@ impl InventoryView {
                     .label(strings.uninstall_action.clone())
                     .tooltip(strings.uninstall_action_tooltip.clone())
                     .accessibility_label(accessibility_label)
+                    .disabled(self.tasks.active().is_some())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_uninstall_dialog(app.clone(), window, cx);
                     })),
@@ -2938,49 +3157,6 @@ impl InventoryView {
             Modal::Busy { title, message } => {
                 (px(440.), render_busy_modal(title, message, &tokens))
             }
-            Modal::ScanProgress {
-                title,
-                progress,
-                cancelling,
-                ..
-            } => (
-                px(460.),
-                self.render_scan_progress_modal(title, progress, *cancelling, strings, &tokens, cx),
-            ),
-            Modal::UninstallProgress {
-                app_name,
-                stage,
-                pid,
-                cancelling,
-                ..
-            } => (
-                px(460.),
-                self.render_uninstall_progress_modal(
-                    app_name,
-                    *stage,
-                    *pid,
-                    *cancelling,
-                    strings,
-                    &tokens,
-                    cx,
-                ),
-            ),
-            Modal::CleanupProgress {
-                progress,
-                mode,
-                cancelling,
-                ..
-            } => (
-                px(460.),
-                self.render_cleanup_progress_modal(
-                    *progress,
-                    *mode,
-                    *cancelling,
-                    strings,
-                    &tokens,
-                    cx,
-                ),
-            ),
             Modal::Notice {
                 tone,
                 title,
@@ -2989,10 +3165,6 @@ impl InventoryView {
             } => (
                 px(460.),
                 self.render_notice_modal(*tone, title, body, *show_backups, strings, &tokens, cx),
-            ),
-            Modal::UninstallResult { app_name, result } => (
-                px(480.),
-                self.render_uninstall_result(app_name, result, strings, &tokens, cx),
             ),
             Modal::Leftovers {
                 view,
@@ -3054,7 +3226,7 @@ impl InventoryView {
                 .top(TITLE_BAR_HEIGHT)
                 .left_0()
                 .right_0()
-                .bottom_0()
+                .bottom(self.workspace_footer_height())
                 .flex()
                 .items_center()
                 .justify_center()
@@ -3346,7 +3518,9 @@ impl InventoryView {
                             } else {
                                 strings.scan_global_action.clone()
                             })
-                            .on_click(cx.listener(|this, _, _, cx| this.submit_global_scan(cx))),
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.submit_global_scan(window, cx)
+                            })),
                     ),
                 ),
         );
@@ -3426,7 +3600,9 @@ impl InventoryView {
                     .small()
                     .icon(IconName::Search)
                     .label(strings.scan_start.clone())
-                    .on_click(cx.listener(|this, _, _, cx| this.submit_scan_dialog(cx))),
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.submit_scan_dialog(window, cx)),
+                    ),
             )
             .into_any_element();
         modal_frame(
@@ -3586,19 +3762,21 @@ impl InventoryView {
         let footer = h_flex()
             .gap(metrics::SPACE_2)
             .child(
-                Button::new("uninstall-cancel")
-                    .outline()
-                    .small()
-                    .label(strings.uninstall_cancel.clone())
-                    .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx))),
+                action_button(
+                    "uninstall-cancel",
+                    strings.uninstall_cancel.clone(),
+                    ActionTone::Secondary,
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx))),
             )
             .child(
-                Button::new("uninstall-confirm")
-                    .danger()
-                    .small()
-                    .label(strings.uninstall_confirm.clone())
-                    .disabled(!confirm_enabled)
-                    .on_click(cx.listener(|this, _, _, cx| this.confirm_uninstall(cx))),
+                action_button(
+                    "uninstall-confirm",
+                    strings.uninstall_confirm.clone(),
+                    ActionTone::Danger,
+                )
+                .disabled(!confirm_enabled)
+                .on_click(cx.listener(|this, _, window, cx| this.confirm_uninstall(window, cx))),
             )
             .into_any_element();
         modal_frame(
@@ -3609,121 +3787,6 @@ impl InventoryView {
             true,
             strings.close.clone(),
             scroll_body(body.into_any_element(), tokens),
-            footer,
-            cx,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn render_uninstall_progress_modal(
-        &self,
-        app_name: &str,
-        stage: UninstallProgress,
-        pid: Option<u32>,
-        cancelling: bool,
-        strings: &'static Strings,
-        tokens: &theme::Tokens,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let title = Strings::fill(&strings.uninstall_running_title, &[("app", app_name)]);
-        let footer = Button::new("uninstall-progress-cancel")
-            .outline()
-            .small()
-            .label(if cancelling {
-                strings.uninstall_cancelling.clone()
-            } else {
-                strings.uninstall_cancel_wait.clone()
-            })
-            .disabled(cancelling)
-            .on_click(cx.listener(|this, _, _, cx| this.cancel_uninstall(cx)))
-            .into_any_element();
-        modal_frame(
-            title,
-            IconName::LoaderCircle,
-            tokens.accent,
-            tokens,
-            false,
-            strings.close.clone(),
-            render_uninstall_progress_body(stage, pid, cancelling, strings, tokens),
-            footer,
-            cx,
-        )
-    }
-
-    fn render_cleanup_progress_modal(
-        &self,
-        progress: CleanupProgress,
-        mode: CleanupMode,
-        cancelling: bool,
-        strings: &'static Strings,
-        tokens: &theme::Tokens,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let permanent = mode == CleanupMode::Permanent;
-        let footer = Button::new("cleanup-progress-cancel")
-            .outline()
-            .small()
-            .label(if cancelling {
-                if permanent {
-                    strings.leftover_cleaning_cancelling_permanent.clone()
-                } else {
-                    strings.leftover_cleaning_cancelling.clone()
-                }
-            } else {
-                strings.leftover_cancel_cleaning.clone()
-            })
-            .disabled(cancelling)
-            .on_click(cx.listener(|this, _, _, cx| this.cancel_active_cleanup(cx)))
-            .into_any_element();
-        modal_frame(
-            if permanent {
-                strings.leftover_cleaning_permanent_title.clone()
-            } else {
-                strings.leftover_cleaning_title.clone()
-            },
-            IconName::LoaderCircle,
-            if permanent {
-                tokens.danger
-            } else {
-                tokens.accent
-            },
-            tokens,
-            false,
-            strings.close.clone(),
-            render_cleanup_progress_body(progress, mode, cancelling, strings, tokens),
-            footer,
-            cx,
-        )
-    }
-
-    fn render_scan_progress_modal(
-        &self,
-        title: &str,
-        progress: &LeftoverScanProgress,
-        cancelling: bool,
-        strings: &'static Strings,
-        tokens: &theme::Tokens,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let footer = Button::new("scan-progress-cancel")
-            .outline()
-            .small()
-            .label(if cancelling {
-                strings.scan_cancelling.clone()
-            } else {
-                strings.scan_cancel.clone()
-            })
-            .disabled(cancelling)
-            .on_click(cx.listener(|this, _, _, cx| this.cancel_active_scan(cx)))
-            .into_any_element();
-        modal_frame(
-            title.to_string(),
-            IconName::LoaderCircle,
-            tokens.accent,
-            tokens,
-            false,
-            strings.close.clone(),
-            render_scan_progress_body(progress, cancelling, strings, tokens),
             footer,
             cx,
         )
@@ -3740,122 +3803,28 @@ impl InventoryView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (icon, color) = notice_presentation(tone, tokens);
-        let content = div()
-            .text_size(metrics::FONT_MD)
-            .text_color(tokens.text)
-            .child(body.to_string())
-            .into_any_element();
+        let content =
+            notice_panel(tone, title.to_string(), body.to_string(), tokens).into_any_element();
         let footer = h_flex()
             .gap(metrics::SPACE_2)
             .when(show_backups, |this| {
                 this.child(
-                    Button::new("notice-view-backups")
-                        .outline()
-                        .small()
-                        .icon(IconName::ArchiveRestore)
-                        .label(strings.view_backups.clone())
-                        .on_click(cx.listener(|this, _, window, cx| this.open_backups(window, cx))),
+                    action_button(
+                        "notice-view-backups",
+                        strings.view_backups.clone(),
+                        ActionTone::Secondary,
+                    )
+                    .icon(IconName::ArchiveRestore)
+                    .on_click(cx.listener(|this, _, window, cx| this.open_backups(window, cx))),
                 )
             })
             .child(
-                Button::new("modal-ok")
-                    .primary()
-                    .small()
-                    .label(strings.close.clone())
+                action_button("modal-ok", strings.close.clone(), ActionTone::Primary)
                     .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx))),
             )
             .into_any_element();
         modal_frame(
             title.to_string(),
-            icon,
-            color,
-            tokens,
-            true,
-            strings.close.clone(),
-            scroll_body(content, tokens),
-            footer,
-            cx,
-        )
-    }
-
-    fn render_uninstall_result(
-        &self,
-        app_name: &str,
-        result: &UninstallResult,
-        strings: &'static Strings,
-        tokens: &theme::Tokens,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let (tone, title, body) = match result.outcome {
-            ExitOutcome::Success => (
-                NoticeTone::Success,
-                strings.uninstall_result_title_success.clone(),
-                Strings::fill(&strings.uninstall_result_body_success, &[("app", app_name)]),
-            ),
-            ExitOutcome::SuccessRebootRequired => (
-                NoticeTone::Warning,
-                strings.uninstall_result_title_reboot.clone(),
-                Strings::fill(
-                    &strings.uninstall_result_body_reboot,
-                    &[
-                        ("app", app_name),
-                        ("code", &result.exit_code.unwrap_or(3010).to_string()),
-                    ],
-                ),
-            ),
-            ExitOutcome::UserCancelled => (
-                NoticeTone::Info,
-                strings.uninstall_result_title_cancelled.clone(),
-                Strings::fill(
-                    &strings.uninstall_result_body_cancelled,
-                    &[("app", app_name)],
-                ),
-            ),
-            ExitOutcome::WaitCancelled => (
-                NoticeTone::Warning,
-                strings.uninstall_result_title_wait_cancelled.clone(),
-                Strings::fill(
-                    &strings.uninstall_result_body_wait_cancelled,
-                    &[("app", app_name)],
-                ),
-            ),
-            ExitOutcome::TimedOut => (
-                NoticeTone::Warning,
-                strings.uninstall_result_title_timeout.clone(),
-                Strings::fill(&strings.uninstall_result_body_timeout, &[("app", app_name)]),
-            ),
-            ExitOutcome::Failed => {
-                let body = match result.exit_code {
-                    Some(code) => Strings::fill(
-                        &strings.uninstall_result_body_failed,
-                        &[("app", app_name), ("code", &code.to_string())],
-                    ),
-                    None => Strings::fill(
-                        &strings.uninstall_result_body_failed_unknown,
-                        &[("app", app_name)],
-                    ),
-                };
-                (
-                    NoticeTone::Error,
-                    strings.uninstall_result_title_failed.clone(),
-                    body,
-                )
-            }
-        };
-        let (icon, color) = notice_presentation(tone, tokens);
-        let content = div()
-            .text_size(metrics::FONT_MD)
-            .text_color(tokens.text)
-            .child(body)
-            .into_any_element();
-        let footer = Button::new("modal-ok")
-            .primary()
-            .small()
-            .label(strings.close.clone())
-            .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx)))
-            .into_any_element();
-        modal_frame(
-            title,
             icon,
             color,
             tokens,
@@ -4113,28 +4082,33 @@ impl InventoryView {
         let footer = h_flex()
             .gap(metrics::SPACE_2)
             .child(
-                Button::new("leftover-done")
-                    .outline()
-                    .small()
-                    .label(strings.leftover_cleanup_done.clone())
-                    .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx))),
+                action_button(
+                    "leftover-done",
+                    strings.leftover_cleanup_done.clone(),
+                    ActionTone::Secondary,
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx))),
             )
             .child(
-                Button::new("leftover-rescan")
-                    .outline()
-                    .small()
-                    .icon(IconName::RefreshCw)
-                    .label(strings.leftover_refresh_action.clone())
-                    .tooltip(strings.leftover_refresh_tooltip.clone())
-                    .on_click(cx.listener(|this, _, _, cx| this.request_leftover_rescan(cx))),
+                action_button(
+                    "leftover-rescan",
+                    strings.leftover_refresh_action.clone(),
+                    ActionTone::Secondary,
+                )
+                .icon(IconName::RefreshCw)
+                .tooltip(strings.leftover_refresh_tooltip.clone())
+                .on_click(
+                    cx.listener(|this, _, window, cx| this.request_leftover_rescan(window, cx)),
+                ),
             )
             .child(
-                Button::new("clean-leftovers")
-                    .warning()
-                    .small()
-                    .label(strings.leftover_cleanup_action.clone())
-                    .disabled(summary.selected_count == 0)
-                    .on_click(cx.listener(|this, _, _, cx| this.request_cleanup(cx))),
+                action_button(
+                    "clean-leftovers",
+                    strings.leftover_cleanup_action.clone(),
+                    ActionTone::Warning,
+                )
+                .disabled(summary.selected_count == 0)
+                .on_click(cx.listener(|this, _, window, cx| this.request_cleanup(window, cx))),
             )
             .into_any_element();
         let body = v_flex()
@@ -4349,23 +4323,28 @@ impl InventoryView {
         let footer = h_flex()
             .gap(metrics::SPACE_2)
             .child(
-                Button::new("leftover-cleanup-back")
-                    .outline()
-                    .small()
-                    .label(strings.leftover_cleanup_back.clone())
-                    .on_click(cx.listener(|this, _, _, cx| this.cancel_cleanup(cx))),
+                action_button(
+                    "leftover-cleanup-back",
+                    strings.leftover_cleanup_back.clone(),
+                    ActionTone::Secondary,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.cancel_cleanup(cx))),
             )
             .child(
-                Button::new("leftover-cleanup-confirm")
-                    .when(permanent, |this| this.danger())
-                    .when(!permanent, |this| this.warning())
-                    .small()
-                    .label(if permanent {
+                action_button(
+                    "leftover-cleanup-confirm",
+                    if permanent {
                         strings.leftover_cleanup_permanent_action.clone()
                     } else {
                         strings.leftover_cleanup_confirm_action.clone()
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| this.confirm_cleanup(cx))),
+                    },
+                    if permanent {
+                        ActionTone::Danger
+                    } else {
+                        ActionTone::Warning
+                    },
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.confirm_cleanup(window, cx))),
             )
             .into_any_element();
         modal_frame(
@@ -4967,6 +4946,615 @@ impl InventoryView {
         )
     }
 
+    fn workspace_footer_height(&self) -> Pixels {
+        let review =
+            if self.detached_review.is_some() && self.modal.is_none() && !self.tasks.has_bar() {
+                metrics::REVIEW_STRIP_HEIGHT
+            } else {
+                px(0.)
+            };
+        let task = if self.tasks.outcome().is_some() || self.tasks.dock_visible() {
+            metrics::TASK_DOCK_HEIGHT
+        } else if self.tasks.strip_visible() {
+            metrics::TASK_STRIP_HEIGHT
+        } else {
+            px(0.)
+        };
+        review + task
+    }
+
+    fn hide_task_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tasks.hide() {
+            self.search.update(cx, |input, cx| {
+                input.focus(window, cx);
+            });
+            cx.notify();
+        }
+    }
+
+    fn show_task_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tasks.show() {
+            self.task_focus.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn toggle_task_details(&mut self, cx: &mut Context<Self>) {
+        if self.tasks.toggle_details() {
+            cx.notify();
+        }
+    }
+
+    fn dismiss_task_outcome(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tasks.dismiss_outcome() {
+            self.search.update(cx, |input, cx| {
+                input.focus(window, cx);
+            });
+            cx.notify();
+        }
+    }
+
+    fn cancel_active_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.tasks.active().map(|task| task.stage().cancel_effect()) {
+            Some(CancelEffect::Scan) => self.cancel_active_scan(cx),
+            Some(CancelEffect::UninstallWait) => self.cancel_uninstall(cx),
+            Some(CancelEffect::CleanupBackup | CancelEffect::CleanupPermanent) => {
+                self.cancel_active_cleanup(cx);
+            }
+            None => {}
+        }
+        self.task_focus.focus(window, cx);
+    }
+
+    fn discard_review(&mut self, cx: &mut Context<Self>) {
+        if self.tasks.active().is_some() {
+            return;
+        }
+        if self.detached_review.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn resume_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tasks.active().is_some() {
+            return;
+        }
+        let Some(review) = self.detached_review.take() else {
+            return;
+        };
+        self.modal = Some(Modal::Leftovers {
+            view: review.view,
+            app_name: review.app_name,
+            reboot_required: review.reboot_required,
+            rescan: review.rescan,
+            cleanup: review.cleanup,
+        });
+        self.modal_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn continue_cleanup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tasks.active().is_some() {
+            return;
+        }
+        let Some(review) = self.detached_review.take() else {
+            return;
+        };
+        if review.view.read(cx).session().summary().selected_count == 0 {
+            self.modal = Some(Modal::Leftovers {
+                view: review.view,
+                app_name: review.app_name,
+                reboot_required: review.reboot_required,
+                rescan: review.rescan,
+                cleanup: review.cleanup,
+            });
+        } else {
+            self.modal = Some(Modal::CleanupConfirm {
+                view: review.view,
+                app_name: review.app_name,
+                reboot_required: review.reboot_required,
+                rescan: review.rescan,
+                mode: CleanupMode::Backup,
+            });
+        }
+        self.modal_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn retry_scan(&mut self, retry: ScanRetry, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tasks.active().is_some() {
+            return;
+        }
+        self.tasks.dismiss_outcome();
+        match retry {
+            ScanRetry::Global => {
+                let title = self.locale.strings().scan_global_running_title.clone();
+                let actions = self.actions.clone();
+                self.spawn_scan_flow(
+                    title,
+                    false,
+                    cx,
+                    move |cancel, progress| actions.scan_global_leftovers(cancel, progress),
+                    move |view, result, cx| view.finish_global_leftover_scan(result, cx),
+                );
+            }
+            ScanRetry::Target(target) => {
+                let title = self.locale.strings().scan_running_title.clone();
+                let actions = self.actions.clone();
+                let scan_target = target.clone();
+                self.spawn_scan_flow(
+                    title,
+                    false,
+                    cx,
+                    move |cancel, progress| {
+                        actions.scan_uninstalled_leftovers(&scan_target, cancel, progress)
+                    },
+                    move |view, result, cx| {
+                        view.finish_manual_leftover_scan(target, result, cx);
+                    },
+                );
+            }
+        }
+        self.task_focus.focus(window, cx);
+    }
+
+    fn render_review_strip(&self, strings: &'static Strings, cx: &mut Context<Self>) -> AnyElement {
+        let tokens = theme::tokens(cx);
+        let Some(review) = &self.detached_review else {
+            return div().into_any_element();
+        };
+        let title = Strings::fill(&strings.review_resume_title, &[("app", &review.app_name)]);
+        h_flex()
+            .id("review-strip")
+            .test_support()
+            .h(metrics::REVIEW_STRIP_HEIGHT)
+            .flex_shrink_0()
+            .w_full()
+            .items_center()
+            .gap(metrics::SPACE_2)
+            .px(metrics::SPACE_4)
+            .border_t_1()
+            .border_color(tokens.border)
+            .bg(tokens.surface)
+            .child(
+                Icon::new(IconName::Sparkles)
+                    .with_size(metrics::ICON_SM)
+                    .text_color(tokens.accent),
+            )
+            .child(
+                div()
+                    .id("review-strip-title")
+                    .test_support()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(metrics::FONT_SM)
+                    .child(title),
+            )
+            .child(
+                action_button(
+                    "review-resume",
+                    strings.review_resume_action.clone(),
+                    ActionTone::Primary,
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.resume_review(window, cx))),
+            )
+            .child(
+                action_button(
+                    "review-discard",
+                    strings.review_discard.clone(),
+                    ActionTone::Quiet,
+                )
+                .disabled(self.tasks.active().is_some())
+                .on_click(cx.listener(|this, _, _, cx| this.discard_review(cx))),
+            )
+            .into_any_element()
+    }
+
+    fn render_task_bar(&self, strings: &'static Strings, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(outcome) = self.tasks.outcome() {
+            return self.render_task_outcome(outcome, strings, cx);
+        }
+        if self.tasks.dock_visible() {
+            return self.render_task_dock(strings, cx);
+        }
+        self.render_task_strip(strings, cx)
+    }
+
+    fn render_task_dock(&self, strings: &'static Strings, cx: &mut Context<Self>) -> AnyElement {
+        let tokens = theme::tokens(cx);
+        let Some(task) = self.tasks.active() else {
+            return div().into_any_element();
+        };
+        let cancelling = task.is_cancelling();
+        let cancel_label = task_cancel_label(task.stage(), cancelling, strings);
+        let cancel_id = task_cancel_button_id(task.stage());
+        let effect = cancel_effect_copy(task.cancel_effect(), strings);
+        let details_open = self.tasks.details_open();
+        let details = self.render_task_details(task.stage(), strings, &tokens);
+        let stage_body = self.render_task_stage(task.stage(), cancelling, strings, &tokens);
+        let accent = if task.cancel_effect() == CancelEffect::CleanupPermanent {
+            tokens.danger
+        } else {
+            tokens.accent
+        };
+        v_flex()
+            .id("task-dock")
+            .track_focus(&self.task_focus)
+            .test_support()
+            .h(metrics::TASK_DOCK_HEIGHT)
+            .flex_shrink_0()
+            .w_full()
+            .overflow_hidden()
+            .border_t_1()
+            .border_color(tokens.border)
+            .bg(tokens.surface)
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(metrics::SPACE_2)
+                    .px(metrics::SPACE_4)
+                    .pt(metrics::SPACE_3)
+                    .child(
+                        Icon::new(IconName::LoaderCircle)
+                            .with_size(metrics::ICON_MD)
+                            .text_color(accent),
+                    )
+                    .child(
+                        div()
+                            .id("task-title")
+                            .test_support()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(metrics::FONT_MD)
+                            .font_semibold()
+                            .child(task.title().to_string()),
+                    )
+                    .child(disclosure_toggle(
+                        "task-details-toggle",
+                        if details_open {
+                            strings.task_details_hide.clone()
+                        } else {
+                            strings.task_details_show.clone()
+                        },
+                        details_open,
+                        cx.listener(|this, _, _, cx| this.toggle_task_details(cx)),
+                    ))
+                    .child(
+                        Button::new("task-hide")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::ChevronDown)
+                            .label(strings.task_hide.clone())
+                            .tooltip(strings.task_hide_tooltip.clone())
+                            .accessibility_label(strings.task_hide.clone())
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.hide_task_view(window, cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new(cancel_id)
+                            .outline()
+                            .small()
+                            .label(cancel_label)
+                            .disabled(cancelling)
+                            .tooltip(effect.clone())
+                            .accessibility_label(task_cancel_label(
+                                task.stage(),
+                                cancelling,
+                                strings,
+                            ))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.cancel_active_task(window, cx)
+                            })),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .id("task-dock-body")
+                    .test_support()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scrollbar()
+                    .px(metrics::SPACE_4)
+                    .pt(metrics::SPACE_2)
+                    .pb(metrics::SPACE_3)
+                    .gap(metrics::SPACE_2)
+                    .child(stage_body)
+                    .child(
+                        div()
+                            .id("task-cancel-effect")
+                            .test_support()
+                            .text_size(metrics::FONT_XS)
+                            .text_color(tokens.text_muted)
+                            .child(effect),
+                    )
+                    .when(details_open, |this| this.child(details)),
+            )
+            .into_any_element()
+    }
+
+    fn render_task_strip(&self, strings: &'static Strings, cx: &mut Context<Self>) -> AnyElement {
+        let tokens = theme::tokens(cx);
+        let Some(task) = self.tasks.active() else {
+            return div().into_any_element();
+        };
+        let summary = task_strip_summary(task.stage(), task.is_cancelling(), strings);
+        h_flex()
+            .id("task-strip")
+            .test_support()
+            .h(metrics::TASK_STRIP_HEIGHT)
+            .flex_shrink_0()
+            .w_full()
+            .items_center()
+            .gap(metrics::SPACE_2)
+            .px(metrics::SPACE_4)
+            .border_t_1()
+            .border_color(tokens.border)
+            .bg(tokens.surface)
+            .child(
+                Icon::new(IconName::LoaderCircle)
+                    .with_size(metrics::ICON_SM)
+                    .text_color(tokens.accent),
+            )
+            .child(
+                div()
+                    .id("task-strip-title")
+                    .test_support()
+                    .flex_shrink_0()
+                    .max_w(relative(0.5))
+                    .truncate()
+                    .text_size(metrics::FONT_SM)
+                    .font_semibold()
+                    .child(task.title().to_string()),
+            )
+            .child(
+                div()
+                    .id("task-strip-summary")
+                    .test_support()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(metrics::FONT_XS)
+                    .text_color(tokens.text_muted)
+                    .child(summary),
+            )
+            .child(
+                action_button(
+                    "task-strip-view",
+                    strings.task_view.clone(),
+                    ActionTone::Primary,
+                )
+                .icon(IconName::ChevronUp)
+                .on_click(cx.listener(|this, _, window, cx| this.show_task_view(window, cx))),
+            )
+            .into_any_element()
+    }
+
+    fn render_task_stage(
+        &self,
+        stage: &TaskStage,
+        cancelling: bool,
+        strings: &'static Strings,
+        tokens: &theme::Tokens,
+    ) -> AnyElement {
+        match stage {
+            TaskStage::Scan(progress) => {
+                render_scan_progress_body(progress, cancelling, strings, tokens)
+            }
+            TaskStage::Uninstall { stage, .. } => {
+                render_uninstall_progress_body(*stage, cancelling, strings, tokens)
+            }
+            TaskStage::Cleanup { progress, mode } => {
+                render_cleanup_progress_body(*progress, *mode, cancelling, strings, tokens)
+            }
+        }
+    }
+
+    fn render_task_details(
+        &self,
+        stage: &TaskStage,
+        strings: &'static Strings,
+        tokens: &theme::Tokens,
+    ) -> AnyElement {
+        let mut details = v_flex()
+            .id("task-details")
+            .test_support()
+            .w_full()
+            .gap(metrics::SPACE_1);
+        match stage {
+            TaskStage::Scan(progress) => {
+                if progress.phase_count > 0 {
+                    let current = (progress.phase_index + 1).min(progress.phase_count);
+                    details = details.child(fact_line(
+                        "task-detail-phase",
+                        Strings::fill(
+                            &strings.task_detail_phase,
+                            &[
+                                ("index", &current.to_string()),
+                                ("total", &progress.phase_count.to_string()),
+                            ],
+                        ),
+                        tokens,
+                    ));
+                }
+                if let Some(location) = progress
+                    .current_location
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|location| !location.is_empty())
+                {
+                    details = details.child(
+                        div()
+                            .id("scan-progress-location")
+                            .test_support()
+                            .min_w_0()
+                            .w_full()
+                            .truncate()
+                            .text_size(metrics::FONT_XS)
+                            .text_color(tokens.text_muted)
+                            .child(Strings::fill(
+                                &strings.scan_progress_location,
+                                &[("location", location)],
+                            )),
+                    );
+                }
+            }
+            TaskStage::Uninstall { pid, .. } => {
+                if let Some(pid) = pid {
+                    details = details.child(fact_line(
+                        "uninstall-progress-pid",
+                        Strings::fill(
+                            &strings.uninstall_progress_pid,
+                            &[("pid", &pid.to_string())],
+                        ),
+                        tokens,
+                    ));
+                }
+            }
+            TaskStage::Cleanup { mode, .. } => {
+                details = details.child(fact_line(
+                    "task-detail-mode",
+                    Strings::fill(
+                        &strings.task_detail_mode,
+                        &[("mode", &cleanup_mode_label(*mode, strings))],
+                    ),
+                    tokens,
+                ));
+            }
+        }
+        details.into_any_element()
+    }
+
+    fn render_task_outcome(
+        &self,
+        outcome: &TaskOutcome,
+        strings: &'static Strings,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let tokens = theme::tokens(cx);
+        let (icon, color) = notice_presentation(outcome.tone, &tokens);
+        let has_primary = outcome.action.is_some();
+        let mut actions = h_flex().flex_wrap().items_center().gap(metrics::SPACE_2);
+        if let Some(action) = &outcome.action {
+            actions = match action {
+                TaskOutcomeAction::RetryScan(retry) => {
+                    let retry = retry.clone();
+                    actions.child(
+                        action_button(
+                            "task-outcome-retry",
+                            strings.retry.clone(),
+                            ActionTone::Primary,
+                        )
+                        .icon(IconName::RefreshCw)
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| this.retry_scan(retry.clone(), window, cx),
+                        )),
+                    )
+                }
+                TaskOutcomeAction::ReviewLeftovers => actions.child(
+                    action_button(
+                        "task-outcome-review",
+                        strings.task_outcome_review.clone(),
+                        ActionTone::Primary,
+                    )
+                    .icon(IconName::Sparkles)
+                    .on_click(cx.listener(|this, _, window, cx| this.resume_review(window, cx))),
+                ),
+                TaskOutcomeAction::ContinueCleanup => actions.child(
+                    action_button(
+                        "task-outcome-continue",
+                        strings.task_outcome_continue_cleanup.clone(),
+                        ActionTone::Primary,
+                    )
+                    .icon(IconName::TriangleAlert)
+                    .on_click(cx.listener(|this, _, window, cx| this.continue_cleanup(window, cx))),
+                ),
+                TaskOutcomeAction::ViewBackups => actions.child(
+                    action_button(
+                        "task-outcome-backups",
+                        strings.view_backups.clone(),
+                        ActionTone::Primary,
+                    )
+                    .icon(IconName::ArchiveRestore)
+                    .on_click(cx.listener(|this, _, window, cx| this.open_backups(window, cx))),
+                ),
+            };
+        }
+        actions = actions.child(
+            action_button(
+                "task-outcome-dismiss",
+                strings.task_outcome_dismiss.clone(),
+                if has_primary {
+                    ActionTone::Secondary
+                } else {
+                    ActionTone::Primary
+                },
+            )
+            .on_click(cx.listener(|this, _, window, cx| this.dismiss_task_outcome(window, cx))),
+        );
+        v_flex()
+            .id("task-outcome")
+            .track_focus(&self.task_focus)
+            .test_support()
+            .h(metrics::TASK_DOCK_HEIGHT)
+            .flex_shrink_0()
+            .w_full()
+            .overflow_hidden()
+            .border_t_1()
+            .border_color(tokens.border)
+            .bg(tokens.surface)
+            .child(
+                v_flex()
+                    .id("task-outcome-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scrollbar()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_start()
+                            .gap(metrics::SPACE_3)
+                            .px(metrics::SPACE_4)
+                            .py(metrics::SPACE_3)
+                            .child(
+                                Icon::new(icon)
+                                    .with_size(metrics::ICON_MD)
+                                    .flex_shrink_0()
+                                    .text_color(color),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(metrics::SPACE_1)
+                                    .child(
+                                        div()
+                                            .id("task-outcome-title")
+                                            .test_support()
+                                            .text_size(metrics::FONT_LG)
+                                            .font_semibold()
+                                            .child(outcome.title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("task-outcome-body")
+                                            .test_support()
+                                            .text_size(metrics::FONT_SM)
+                                            .text_color(tokens.text_muted)
+                                            .child(outcome.body.clone()),
+                                    )
+                                    .child(actions),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn render_status_bar(
         &self,
         strings: &'static Strings,
@@ -5130,15 +5718,6 @@ fn fit_column_widths(preferred: ColumnWidths, available: f32) -> ColumnWidths {
     ColumnWidths::from_array(result)
 }
 
-fn notice_presentation(tone: NoticeTone, tokens: &theme::Tokens) -> (IconName, Hsla) {
-    match tone {
-        NoticeTone::Info => (IconName::Info, tokens.accent),
-        NoticeTone::Success => (IconName::CircleCheck, tokens.success),
-        NoticeTone::Warning => (IconName::TriangleAlert, tokens.warning),
-        NoticeTone::Error => (IconName::OctagonAlert, tokens.danger),
-    }
-}
-
 fn render_busy_modal(title: &str, message: &str, tokens: &theme::Tokens) -> AnyElement {
     v_flex()
         .w_full()
@@ -5181,7 +5760,6 @@ fn render_busy_modal(title: &str, message: &str, tokens: &theme::Tokens) -> AnyE
 
 fn render_uninstall_progress_body(
     stage: UninstallProgress,
-    pid: Option<u32>,
     cancelling: bool,
     strings: &'static Strings,
     tokens: &theme::Tokens,
@@ -5207,12 +5785,6 @@ fn render_uninstall_progress_body(
             },
         }
     };
-    let pid_line = pid.map(|pid| {
-        Strings::fill(
-            &strings.uninstall_progress_pid,
-            &[("pid", &pid.to_string())],
-        )
-    });
     v_flex()
         .id("uninstall-progress")
         .test_support()
@@ -5233,16 +5805,6 @@ fn render_uninstall_progress_body(
                 .text_color(tokens.text_muted)
                 .child(strings.uninstall_running_body.clone()),
         )
-        .when_some(pid_line, |this, line| {
-            this.child(
-                div()
-                    .id("uninstall-progress-pid")
-                    .test_support()
-                    .text_size(metrics::FONT_SM)
-                    .text_color(tokens.text_muted)
-                    .child(line),
-            )
-        })
         .into_any_element()
 }
 
@@ -5371,12 +5933,6 @@ fn render_scan_progress_body(
     } else {
         None
     };
-    let location_line = progress
-        .current_location
-        .as_deref()
-        .map(str::trim)
-        .filter(|location| !location.is_empty())
-        .map(|location| Strings::fill(&strings.scan_progress_location, &[("location", location)]));
     v_flex()
         .id("scan-progress")
         .test_support()
@@ -5391,14 +5947,12 @@ fn render_scan_progress_body(
                 .text_color(tokens.text)
                 .child(phase_label.clone()),
         )
-        .child(
-            Progress::new("scan-progress-bar")
-                .small()
-                .w_full()
-                .color(tokens.accent)
-                .value(scan_progress_percent(progress))
-                .accessibility_label(phase_label),
-        )
+        .child(progress_meter(
+            "scan-progress-bar",
+            scan_progress_percent(progress),
+            tokens.accent,
+            phase_label,
+        ))
         .child(
             div()
                 .text_size(metrics::FONT_SM)
@@ -5427,53 +5981,27 @@ fn render_scan_progress_body(
                 .w_full()
                 .gap(metrics::SPACE_1)
                 .when_some(unit_line, |this, line| {
-                    this.child(
-                        div()
-                            .id("scan-progress-units")
-                            .test_support()
-                            .text_size(metrics::FONT_SM)
-                            .text_color(tokens.text_muted)
-                            .child(line),
-                    )
+                    this.child(fact_line("scan-progress-units", line, tokens))
                 })
                 .when(progress.entries_examined > 0, |this| {
-                    this.child(
-                        div()
-                            .id("scan-progress-entries")
-                            .test_support()
-                            .text_size(metrics::FONT_SM)
-                            .text_color(tokens.text_muted)
-                            .child(Strings::fill(
-                                &strings.scan_progress_entries,
-                                &[("count", &progress.entries_examined.to_string())],
-                            )),
-                    )
+                    this.child(fact_line(
+                        "scan-progress-entries",
+                        Strings::fill(
+                            &strings.scan_progress_entries,
+                            &[("count", &progress.entries_examined.to_string())],
+                        ),
+                        tokens,
+                    ))
                 })
                 .when(progress.candidates_found > 0, |this| {
-                    this.child(
-                        div()
-                            .id("scan-progress-candidates")
-                            .test_support()
-                            .text_size(metrics::FONT_SM)
-                            .text_color(tokens.text_muted)
-                            .child(Strings::fill(
-                                &strings.scan_progress_candidates,
-                                &[("count", &progress.candidates_found.to_string())],
-                            )),
-                    )
-                })
-                .when_some(location_line, |this, line| {
-                    this.child(
-                        div()
-                            .id("scan-progress-location")
-                            .test_support()
-                            .min_w_0()
-                            .w_full()
-                            .truncate()
-                            .text_size(metrics::FONT_XS)
-                            .text_color(tokens.text_muted)
-                            .child(line),
-                    )
+                    this.child(fact_line(
+                        "scan-progress-candidates",
+                        Strings::fill(
+                            &strings.scan_progress_candidates,
+                            &[("count", &progress.candidates_found.to_string())],
+                        ),
+                        tokens,
+                    ))
                 }),
         )
         .into_any_element()
@@ -5511,6 +6039,202 @@ fn cleanup_cancelled_message(cancellation: &CleanupCancellation, strings: &Strin
             ("total", &cancellation.total_targets.to_string()),
         ],
     )
+}
+
+fn uninstall_result_copy(
+    app_name: &str,
+    result: &UninstallResult,
+    strings: &Strings,
+) -> (NoticeTone, String, String) {
+    match result.outcome {
+        ExitOutcome::Success => (
+            NoticeTone::Success,
+            strings.uninstall_result_title_success.clone(),
+            Strings::fill(&strings.uninstall_result_body_success, &[("app", app_name)]),
+        ),
+        ExitOutcome::SuccessRebootRequired => (
+            NoticeTone::Warning,
+            strings.uninstall_result_title_reboot.clone(),
+            Strings::fill(
+                &strings.uninstall_result_body_reboot,
+                &[
+                    ("app", app_name),
+                    ("code", &result.exit_code.unwrap_or(3010).to_string()),
+                ],
+            ),
+        ),
+        ExitOutcome::UserCancelled => (
+            NoticeTone::Info,
+            strings.uninstall_result_title_cancelled.clone(),
+            Strings::fill(
+                &strings.uninstall_result_body_cancelled,
+                &[("app", app_name)],
+            ),
+        ),
+        ExitOutcome::WaitCancelled => (
+            NoticeTone::Warning,
+            strings.uninstall_result_title_wait_cancelled.clone(),
+            Strings::fill(
+                &strings.uninstall_result_body_wait_cancelled,
+                &[("app", app_name)],
+            ),
+        ),
+        ExitOutcome::TimedOut => (
+            NoticeTone::Warning,
+            strings.uninstall_result_title_timeout.clone(),
+            Strings::fill(&strings.uninstall_result_body_timeout, &[("app", app_name)]),
+        ),
+        ExitOutcome::Failed => {
+            let body = match result.exit_code {
+                Some(code) => Strings::fill(
+                    &strings.uninstall_result_body_failed,
+                    &[("app", app_name), ("code", &code.to_string())],
+                ),
+                None => Strings::fill(
+                    &strings.uninstall_result_body_failed_unknown,
+                    &[("app", app_name)],
+                ),
+            };
+            (
+                NoticeTone::Error,
+                strings.uninstall_result_title_failed.clone(),
+                body,
+            )
+        }
+    }
+}
+
+/// The consequence of cancelling, stated next to the cancel action and in its tooltip.
+fn cancel_effect_copy(effect: CancelEffect, strings: &Strings) -> String {
+    match effect {
+        CancelEffect::Scan => strings.scan_progress_body.clone(),
+        CancelEffect::UninstallWait => strings.task_cancel_effect_uninstall.clone(),
+        CancelEffect::CleanupBackup => strings.task_cancel_effect_cleanup_backup.clone(),
+        CancelEffect::CleanupPermanent => strings.task_cancel_effect_cleanup_permanent.clone(),
+    }
+}
+
+fn task_cancel_label(stage: &TaskStage, cancelling: bool, strings: &Strings) -> String {
+    match stage {
+        TaskStage::Scan(_) => {
+            if cancelling {
+                strings.scan_cancelling.clone()
+            } else {
+                strings.scan_cancel.clone()
+            }
+        }
+        TaskStage::Uninstall { .. } => {
+            if cancelling {
+                strings.uninstall_cancelling.clone()
+            } else {
+                strings.uninstall_cancel_wait.clone()
+            }
+        }
+        TaskStage::Cleanup {
+            mode: CleanupMode::Permanent,
+            ..
+        } => {
+            if cancelling {
+                strings.leftover_cleaning_cancelling_permanent.clone()
+            } else {
+                strings.leftover_cancel_cleaning.clone()
+            }
+        }
+        TaskStage::Cleanup { .. } => {
+            if cancelling {
+                strings.leftover_cleaning_cancelling.clone()
+            } else {
+                strings.leftover_cancel_cleaning.clone()
+            }
+        }
+    }
+}
+
+fn task_cancel_button_id(stage: &TaskStage) -> &'static str {
+    match stage {
+        TaskStage::Scan(_) => "scan-progress-cancel",
+        TaskStage::Uninstall { .. } => "uninstall-progress-cancel",
+        TaskStage::Cleanup { .. } => "cleanup-progress-cancel",
+    }
+}
+
+fn cleanup_mode_label(mode: CleanupMode, strings: &Strings) -> String {
+    match mode {
+        CleanupMode::Backup => strings.task_mode_backup.clone(),
+        CleanupMode::Permanent => strings.task_mode_permanent.clone(),
+    }
+}
+
+fn uninstall_stage_label(stage: UninstallProgress, strings: &Strings) -> String {
+    match stage {
+        UninstallProgress::CapturingBaseline => strings.uninstall_stage_capturing_snapshot.clone(),
+        UninstallProgress::ProcessStarted { .. } => strings.uninstall_stage_waiting_exit.clone(),
+        UninstallProgress::State(state) => match state {
+            JobState::Queued | JobState::Preparing => strings.uninstall_stage_preparing.clone(),
+            JobState::Elevating => strings.uninstall_stage_elevating.clone(),
+            JobState::Running => strings.uninstall_stage_running.clone(),
+            JobState::WaitingExit
+            | JobState::Succeeded
+            | JobState::Failed
+            | JobState::Cancelled => strings.uninstall_stage_waiting_exit.clone(),
+        },
+    }
+}
+
+fn cleanup_stage_label(phase: CleanupPhase, strings: &Strings) -> String {
+    match phase {
+        CleanupPhase::CheckingOccupancy => strings.leftover_cleaning_stage_occupancy.clone(),
+        CleanupPhase::Capturing => strings.leftover_cleaning_stage_capturing.clone(),
+        CleanupPhase::Finalizing => strings.leftover_cleaning_stage_finalizing.clone(),
+        CleanupPhase::Deleting => strings.leftover_cleaning_stage_deleting.clone(),
+    }
+}
+
+fn task_strip_summary(stage: &TaskStage, cancelling: bool, strings: &Strings) -> String {
+    if cancelling {
+        return task_cancel_label(stage, true, strings);
+    }
+    match stage {
+        TaskStage::Scan(progress) => {
+            let phase = scan_phase_label(strings, progress.phase);
+            if progress.total_units > 0 {
+                let completed = progress.completed_units.min(progress.total_units);
+                format!("{phase} · {completed}/{}", progress.total_units)
+            } else {
+                phase
+            }
+        }
+        TaskStage::Uninstall { stage, pid } => {
+            let label = uninstall_stage_label(*stage, strings);
+            match pid {
+                Some(pid) => format!("{label} · PID {pid}"),
+                None => label,
+            }
+        }
+        TaskStage::Cleanup { progress, mode } => {
+            let label = cleanup_stage_label(progress.phase, strings);
+            let count =
+                progress.phase != CleanupPhase::CheckingOccupancy && progress.total_targets > 0;
+            if count {
+                let completed = progress.completed_targets.min(progress.total_targets);
+                let detail = if *mode == CleanupMode::Permanent {
+                    strings.leftover_cleaning_progress_deleted.clone()
+                } else {
+                    strings.leftover_cleaning_progress_count.clone()
+                };
+                let detail = Strings::fill(
+                    &detail,
+                    &[
+                        ("completed", &completed.to_string()),
+                        ("total", &progress.total_targets.to_string()),
+                    ],
+                );
+                format!("{label} · {detail}")
+            } else {
+                label
+            }
+        }
+    }
 }
 
 fn scroll_body(content: AnyElement, _tokens: &theme::Tokens) -> AnyElement {
@@ -6287,7 +7011,7 @@ mod headless_tests {
 
     use gpui_kit::component::{ActiveTheme as _, table::TableDelegate as _};
     use gpui_kit::test::TestWindowExt as _;
-    use gpui_kit::{Focusable as _, ScrollDelta, TestAppContext, point, px, size};
+    use gpui_kit::{Focusable as _, Pixels, ScrollDelta, TestAppContext, point, px, size};
     use parking_lot::Mutex;
     use unis_app::{
         AppIcon, CleanupCancellation, CleanupMode, CleanupOutcome, CleanupPhase, CleanupProgress,
@@ -6304,11 +7028,12 @@ mod headless_tests {
     };
 
     use crate::actions::{AppActions, ScanActionError, UninstallProgress};
+    use crate::theme::metrics;
 
     use super::{
-        CleanupState, IconSource, InventorySource, InventoryView, LeftoverRescan, Locale, Modal,
-        NoopIconSource, NoticeTone, SettingsBackend, bind_keys, cleanup_cancelled_message,
-        texture_from_icon,
+        CancelEffect, CleanupState, IconSource, InventorySource, InventoryView, LeftoverRescan,
+        Locale, Modal, NoopIconSource, NoticeTone, ScanRetry, SettingsBackend, TaskOutcome,
+        TaskOutcomeAction, TaskStage, bind_keys, cleanup_cancelled_message, texture_from_icon,
     };
 
     struct FakeSource {
@@ -8147,7 +8872,7 @@ mod headless_tests {
     }
 
     #[gpui_kit::test]
-    fn manual_leftover_scan_failure_shows_notice(cx: &mut TestAppContext) {
+    fn manual_leftover_scan_failure_stays_in_the_workspace_with_retry(cx: &mut TestAppContext) {
         let actions = Arc::new(FakeActions::new());
         actions.set_scan_result(Err("Contoso registry access failed".to_string()));
         let (view, cx) =
@@ -8162,15 +8887,23 @@ mod headless_tests {
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         cx.update(|window, cx| window.render_frame(cx));
-        view.read_with(cx, |view, _| match &view.modal {
-            Some(Modal::Notice {
-                tone, title, body, ..
-            }) => {
-                assert_eq!(*tone, NoticeTone::Warning);
-                assert_eq!(title, "Couldn't scan for leftovers");
-                assert!(body.contains("Contoso registry access failed"), "{body}");
-            }
-            _ => panic!("expected scan failure notice"),
+        view.read_with(cx, |view, _| {
+            assert!(view.modal.is_none(), "a failed scan stays in the workspace");
+            let outcome = view.tasks.outcome().expect("scan failure outcome");
+            assert_eq!(outcome.tone, NoticeTone::Warning);
+            assert_eq!(outcome.title, "Couldn't scan for leftovers");
+            assert!(outcome.body.contains("Contoso registry access failed"));
+            assert_eq!(
+                outcome.action,
+                Some(TaskOutcomeAction::RetryScan(ScanRetry::Target(
+                    "Contoso".to_string()
+                )))
+            );
+        });
+        cx.update(|window, _| {
+            assert!(window.try_find("task-outcome").is_some());
+            assert!(window.try_find("task-outcome-retry").is_some());
+            assert!(window.try_find("task-outcome-dismiss").is_some());
         });
     }
 
@@ -8206,7 +8939,9 @@ mod headless_tests {
     }
 
     #[gpui_kit::test]
-    fn cancelled_global_scan_returns_to_dialog_without_caching_results(cx: &mut TestAppContext) {
+    fn cancelled_global_scan_reports_its_phase_and_offers_retry_without_caching(
+        cx: &mut TestAppContext,
+    ) {
         let actions = Arc::new(FakeActions::new());
         actions.set_scan_action_result(Err(ScanActionError::Cancelled(
             LeftoverScanPhase::ScanningFiles,
@@ -8224,47 +8959,52 @@ mod headless_tests {
             window.click("scan-global", cx);
             window.render_frame(cx);
         });
-        view.read_with(cx, |view, _| {
-            assert!(matches!(view.modal, Some(Modal::ScanProgress { .. })));
-        });
-        cx.update(|window, _| {
-            assert!(window.try_find("scan-progress").is_some());
-            assert!(window.try_find("scan-progress-bar").is_some());
-            assert!(window.try_find("scan-progress-cancel").is_some());
-        });
         cx.run_until_parked();
         cx.update(|window, cx| window.render_frame(cx));
-        view.read_with(cx, |view, _| match &view.modal {
-            Some(Modal::ScanInput { error, notice, .. }) => {
-                assert!(error.is_none());
-                let notice = notice.as_deref().expect("cancel notice");
-                assert!(notice.contains("Checking files and shortcuts"), "{notice}");
-                assert!(notice.contains("No results were saved"), "{notice}");
-            }
-            _ => panic!("expected scan dialog after cancelled global scan"),
+        view.read_with(cx, |view, _| {
+            assert!(
+                view.modal.is_none(),
+                "a cancelled scan is reported in the workspace, not another dialog"
+            );
+            assert!(view.leftover_cache.global.is_none());
+            let outcome = view.tasks.outcome().expect("cancel outcome");
+            assert_eq!(outcome.tone, NoticeTone::Info);
+            assert_eq!(outcome.title, "Scan cancelled");
+            assert!(
+                outcome.body.contains("Checking files and shortcuts"),
+                "{}",
+                outcome.body
+            );
+            assert!(
+                outcome.body.contains("No results were saved"),
+                "{}",
+                outcome.body
+            );
+            assert_eq!(
+                outcome.action,
+                Some(TaskOutcomeAction::RetryScan(ScanRetry::Global))
+            );
         });
         cx.update(|window, _| {
-            assert!(window.try_find("scan-dialog-notice").is_some());
-            assert_eq!(window.find("scan-global").label(), Some("Scan this PC"));
+            assert!(window.try_find("task-outcome").is_some());
+            assert!(window.try_find("task-outcome-retry").is_some());
         });
         assert_eq!(scan_global_calls(&actions), 1);
         assert!(!actions.calls().iter().any(|call| call == "clean"));
-        cx.simulate_keystrokes("enter");
-        cx.update(|window, cx| window.render_frame(cx));
-        view.read_with(cx, |view, _| match &view.modal {
-            Some(Modal::ScanInput { error, .. }) => {
-                assert!(
-                    error.is_some(),
-                    "Enter in the focused empty input validates"
-                );
-            }
-            _ => panic!("expected scan dialog after cancelled global scan"),
+        cx.update(|window, cx| {
+            window.click("task-outcome-retry", cx);
+            window.render_frame(cx);
         });
-        assert_eq!(scan_global_calls(&actions), 1);
+        cx.run_until_parked();
+        assert_eq!(
+            scan_global_calls(&actions),
+            2,
+            "retrying from the outcome starts the same scan again"
+        );
     }
 
     #[gpui_kit::test]
-    fn cancelled_exact_name_scan_keeps_input_and_shows_notice(cx: &mut TestAppContext) {
+    fn cancelled_exact_name_scan_keeps_the_target_for_retry(cx: &mut TestAppContext) {
         let actions = Arc::new(FakeActions::new());
         actions.set_scan_action_result(Err(ScanActionError::Cancelled(
             LeftoverScanPhase::SearchingRegistry,
@@ -8280,23 +9020,33 @@ mod headless_tests {
         open_scan_from_toolbar(cx);
         cx.simulate_input("Contoso");
         cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
         cx.update(|window, cx| window.render_frame(cx));
-        view.read_with(cx, |view, cx| match &view.modal {
-            Some(Modal::ScanInput {
-                input,
-                error,
-                notice,
-            }) => {
-                assert!(error.is_none());
-                assert_eq!(input.read(cx).value(), "Contoso");
-                let notice = notice.as_deref().expect("cancel notice");
-                assert!(notice.contains("Looking for registry matches"), "{notice}");
-                assert!(notice.contains("No results were saved"), "{notice}");
-            }
-            _ => panic!("expected scan dialog after cancelled exact-name scan"),
+        view.read_with(cx, |view, _| {
+            assert!(view.modal.is_none());
+            assert!(view.leftover_cache.targets.is_empty());
+            let outcome = view.tasks.outcome().expect("cancel outcome");
+            assert_eq!(outcome.tone, NoticeTone::Info);
+            assert_eq!(outcome.title, "Scan cancelled");
+            assert!(
+                outcome.body.contains("Looking for registry matches"),
+                "{}",
+                outcome.body
+            );
+            assert!(
+                outcome.body.contains("No results were saved"),
+                "{}",
+                outcome.body
+            );
+            assert_eq!(
+                outcome.action,
+                Some(TaskOutcomeAction::RetryScan(ScanRetry::Target(
+                    "Contoso".to_string()
+                )))
+            );
         });
         cx.update(|window, _| {
-            assert!(window.try_find("scan-dialog-notice").is_some());
+            assert!(window.try_find("task-outcome-retry").is_some());
         });
         assert_eq!(
             scan_target_calls(&actions),
@@ -8304,8 +9054,11 @@ mod headless_tests {
         );
         assert!(!actions.calls().iter().any(|call| call == "clean"));
 
-        // The input keeps focus after the cancelled scan, so Enter retries directly.
-        cx.simulate_keystrokes("enter");
+        cx.update(|window, cx| {
+            window.click("task-outcome-retry", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
         cx.update(|window, cx| window.render_frame(cx));
         assert_eq!(
             scan_target_calls(&actions),
@@ -8317,32 +9070,33 @@ mod headless_tests {
     }
 
     #[gpui_kit::test]
-    fn scan_progress_modal_tracks_phase_and_cancels_without_closing(cx: &mut TestAppContext) {
-        let actions = Arc::new(FakeActions::new());
-        let (view, cx) =
-            open_view_with_actions(cx, FakeSource::ok(fixture_apps()), actions, Locale::En);
+    fn task_dock_tracks_scan_phase_and_cancels_without_losing_the_task(cx: &mut TestAppContext) {
+        let (view, cx) = open_view(cx, FakeSource::ok(fixture_apps()), Locale::En);
         cx.run_until_parked();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let cancel_for_modal = cancel.clone();
-        cx.update(|window, cx| {
+        let start = cx.update(|_, cx| {
             view.update(cx, |view, cx| {
-                view.modal = Some(Modal::ScanProgress {
-                    title: "Scanning this PC for leftovers…".to_string(),
-                    progress: LeftoverScanProgress::default(),
-                    cancel: cancel_for_modal,
-                    cancelling: false,
-                });
+                let start = view.tasks.start(
+                    "Scanning this PC for leftovers…".to_string(),
+                    TaskStage::Scan(LeftoverScanProgress::default()),
+                );
                 cx.notify();
-            });
-            window.render_frame(cx);
+                start
+            })
         });
+        let id = start.id;
+        cx.update(|window, cx| window.render_frame(cx));
         cx.update(|window, _| {
+            assert!(window.try_find("task-dock").is_some());
             assert!(window.try_find("scan-progress").is_some());
             assert!(window.try_find("scan-progress-stage").is_some());
             assert!(window.try_find("scan-progress-bar").is_some());
             assert!(window.try_find("scan-progress-cancel").is_some());
             assert!(window.try_find("scan-progress-units").is_none());
-            assert!(window.try_find("scan-progress-location").is_none());
+            assert!(
+                window.try_find("scan-progress-location").is_none(),
+                "the checked path stays folded into details"
+            );
+            assert!(window.try_find("task-details").is_none());
         });
         let progress = LeftoverScanProgress {
             phase: LeftoverScanPhase::ScanningFiles,
@@ -8356,98 +9110,116 @@ mod headless_tests {
         };
         cx.update(|_, cx| {
             view.update(cx, |view, cx| {
-                view.apply_scan_progress(progress.clone(), cx);
+                view.apply_scan_progress(id, progress.clone(), cx);
             });
         });
-        view.read_with(cx, |view, _| match &view.modal {
-            Some(Modal::ScanProgress {
-                progress: current,
-                cancelling,
-                ..
-            }) => {
-                assert!(!*cancelling);
-                assert_eq!(current, &progress);
-            }
-            _ => panic!("expected scan progress modal"),
+        view.read_with(cx, |view, _| {
+            let task = view.tasks.active().expect("scan task");
+            assert!(!task.is_cancelling());
+            assert_eq!(task.stage(), &TaskStage::Scan(progress.clone()));
         });
         cx.update(|window, cx| window.render_frame(cx));
         cx.update(|window, _| {
             assert!(window.try_find("scan-progress-units").is_some());
             assert!(window.try_find("scan-progress-entries").is_some());
             assert!(window.try_find("scan-progress-candidates").is_some());
+            assert!(window.try_find("scan-progress-location").is_none());
+        });
+
+        cx.update(|window, cx| {
+            window.click("task-details-toggle", cx);
+            window.render_frame(cx);
+        });
+        cx.update(|window, _| {
+            assert!(window.try_find("task-details").is_some());
+            assert!(window.try_find("task-detail-phase").is_some());
             assert!(window.try_find("scan-progress-location").is_some());
         });
+
         cx.update(|window, cx| {
             window.click("scan-progress-cancel", cx);
             window.render_frame(cx);
         });
-        assert!(cancel.load(Ordering::SeqCst));
+        assert!(start.cancel.load(Ordering::SeqCst));
         cx.update(|window, _| {
             assert!(window.try_find("scan-progress-cancelling").is_some());
             assert_eq!(
                 window.find("scan-progress-cancel").label(),
                 Some("Cancelling…")
             );
+            assert_eq!(window.find("scan-progress-cancel").disabled(), Some(true));
         });
-        view.read_with(cx, |view, _| match &view.modal {
-            Some(Modal::ScanProgress {
-                progress: current,
-                cancelling,
-                ..
-            }) => {
-                assert!(*cancelling);
-                assert_eq!(current, &progress);
-            }
-            _ => panic!("expected cancelling scan progress modal"),
+        view.read_with(cx, |view, _| {
+            assert!(view.tasks.active().expect("task").is_cancelling());
         });
 
         cx.update(|_, cx| {
             view.update(cx, |view, cx| {
-                view.apply_scan_progress(LeftoverScanProgress::default(), cx);
+                view.apply_scan_progress(id, LeftoverScanProgress::default(), cx);
             });
         });
-        view.read_with(cx, |view, _| match &view.modal {
-            Some(Modal::ScanProgress {
-                progress: current,
-                cancelling,
-                ..
-            }) => {
-                assert!(*cancelling);
-                assert_eq!(current, &progress);
-            }
-            _ => panic!("expected cancelling scan progress modal"),
+        view.read_with(cx, |view, _| {
+            let task = view.tasks.active().expect("task");
+            assert!(task.is_cancelling());
+            assert_eq!(task.stage(), &TaskStage::Scan(progress.clone()));
         });
+
+        // Escape hides the task view; the task keeps running and stays reachable.
         cx.simulate_keystrokes("escape");
         cx.update(|window, cx| window.render_frame(cx));
         view.read_with(cx, |view, _| {
-            assert!(matches!(view.modal, Some(Modal::ScanProgress { .. })));
+            assert!(view.tasks.active().is_some());
+            assert!(view.tasks.strip_visible());
+            assert!(view.tasks.outcome().is_none());
+            assert!(start.cancel.load(Ordering::SeqCst));
+        });
+        cx.update(|window, _| {
+            assert!(window.try_find("task-strip").is_some());
+            assert!(window.try_find("task-dock").is_none());
+            assert!(window.find("task-strip-summary").bounds().size.width > px(0.));
+        });
+
+        cx.update(|window, cx| {
+            window.click("task-strip-view", cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, _| {
+            assert!(view.tasks.dock_visible());
+            assert_eq!(
+                view.tasks.active().map(|task| task.stage()),
+                Some(&TaskStage::Scan(progress))
+            );
+        });
+        cx.update(|window, _| {
+            assert!(window.try_find("scan-progress-stage").is_some());
+            assert!(window.try_find("scan-progress-cancelling").is_some());
         });
     }
 
     #[gpui_kit::test]
-    fn scan_progress_modal_fits_at_supported_scales(cx: &mut TestAppContext) {
+    fn task_dock_fits_at_supported_scales_and_both_languages(cx: &mut TestAppContext) {
         let (view, cx) = open_view(cx, FakeSource::ok(fixture_apps()), Locale::En);
         cx.run_until_parked();
+        let progress = LeftoverScanProgress {
+            phase: LeftoverScanPhase::ScanningFiles,
+            phase_index: 2,
+            phase_count: 5,
+            completed_units: 1,
+            total_units: 4,
+            entries_examined: 21_000,
+            candidates_found: 340,
+            current_location: Some(
+                r"C:\Users\Contoso\AppData\Local\Programs\OldApp\resources\locales\en-US\messages.json"
+                    .to_string(),
+            ),
+        };
         cx.update(|_, cx| {
             view.update(cx, |view, cx| {
-                view.modal = Some(Modal::ScanProgress {
-                    title: "Scanning this PC for leftovers…".to_string(),
-                    progress: LeftoverScanProgress {
-                        phase: LeftoverScanPhase::ScanningFiles,
-                        phase_index: 2,
-                        phase_count: 5,
-                        completed_units: 1,
-                        total_units: 4,
-                        entries_examined: 21_000,
-                        candidates_found: 340,
-                        current_location: Some(
-                            r"C:\Users\Contoso\AppData\Local\Programs\OldApp\resources\locales\en-US\messages.json"
-                                .to_string(),
-                        ),
-                    },
-                    cancel: Arc::new(AtomicBool::new(false)),
-                    cancelling: false,
-                });
+                view.tasks.start(
+                    "Scanning this PC for leftovers…".to_string(),
+                    TaskStage::Scan(progress.clone()),
+                );
+                view.tasks.toggle_details();
                 cx.notify();
             });
         });
@@ -8457,30 +9229,58 @@ mod headless_tests {
             cx.simulate_window_resize(handle, size(px(900.), px(560.)));
             cx.update(|window, cx| {
                 window.render_frame(cx);
-                let card = window.find("modal-card").bounds();
+                let dock = window.find("task-dock").bounds();
                 let cancel = window.find("scan-progress-cancel").bounds();
                 let bar = window.find("scan-progress-bar").bounds();
-                assert!(card.origin.x >= px(0.) && card.origin.y >= px(0.));
+                let toggle = window.find("task-details-toggle").bounds();
+                assert!(dock.origin.x >= px(0.) && dock.origin.y >= px(0.));
                 assert!(
-                    card.origin.x + card.size.width <= px(901.),
-                    "scan progress modal overflows horizontally at {scale}"
+                    dock.origin.x + dock.size.width <= px(901.),
+                    "task dock overflows horizontally at {scale}"
                 );
                 assert!(
-                    card.origin.y + card.size.height <= px(561.),
-                    "scan progress modal overflows vertically at {scale}"
+                    dock.origin.y + dock.size.height <= px(561.),
+                    "task dock overflows vertically at {scale}"
                 );
                 assert!(
                     cancel.size.width > px(0.),
-                    "scan cancel button visible at {scale}"
+                    "task cancel button visible at {scale}"
                 );
                 assert!(cancel.origin.x + cancel.size.width <= px(901.));
                 assert!(cancel.origin.y + cancel.size.height <= px(561.));
+                assert!(bar.size.width > px(0.), "progress bar visible at {scale}");
                 assert!(
-                    bar.size.width > px(0.),
-                    "scan progress bar visible at {scale}"
+                    toggle.size.width > px(0.),
+                    "details disclosure visible at {scale}"
                 );
             });
         }
+
+        // The dock localizes and follows theme changes while the task keeps its context.
+        cx.update(|window, cx| {
+            window.click("language-toggle", cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, _| assert_eq!(view.locale, Locale::ZhCn));
+        cx.update(|window, _| {
+            assert_eq!(
+                window.find("scan-progress-cancel").label(),
+                Some("取消扫描")
+            );
+            assert_eq!(window.find("task-hide").label(), Some("隐藏"));
+            assert!(window.try_find("task-dock").is_some());
+        });
+        cx.update(|window, cx| {
+            window.click("theme-toggle", cx);
+            window.render_frame(cx);
+        });
+        cx.update(|_, cx| assert!(cx.theme().is_dark()));
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.tasks.active().map(|task| task.stage()),
+                Some(&TaskStage::Scan(progress))
+            );
+        });
     }
 
     #[gpui_kit::test]
@@ -8508,7 +9308,10 @@ mod headless_tests {
             window.render_frame(cx);
         });
         view.read_with(cx, |view, _| {
-            assert!(matches!(view.modal, Some(Modal::ScanProgress { .. })));
+            assert!(matches!(
+                view.tasks.active().map(|task| task.stage()),
+                Some(TaskStage::Scan(_))
+            ));
         });
         cx.run_until_parked();
         cx.update(|window, cx| window.render_frame(cx));
@@ -8561,7 +9364,15 @@ mod headless_tests {
             window.render_frame(cx);
         });
         view.read_with(cx, |view, _| {
-            assert!(matches!(view.modal, Some(Modal::ScanProgress { .. })));
+            assert!(matches!(
+                view.tasks.active().map(|task| task.stage()),
+                Some(TaskStage::Scan(_))
+            ));
+            assert!(
+                view.modal.is_none(),
+                "progress runs in the workspace instead of covering the preview"
+            );
+            assert!(view.detached_review.is_some());
         });
         cx.run_until_parked();
         cx.update(|window, cx| window.render_frame(cx));
@@ -8693,20 +9504,18 @@ mod headless_tests {
         cx.update(|window, cx| window.render_frame(cx));
         begin_uninstall(cx);
         run_uninstall(cx);
-        view.read_with(cx, |view, _| match &view.modal {
-            Some(Modal::Notice {
-                tone,
-                title,
-                body,
-                show_backups,
-            }) => {
-                assert_eq!(*tone, NoticeTone::Info);
-                assert_eq!(title, "Leftover scan cancelled");
-                assert!(body.contains("Contoso Editor"), "{body}");
-                assert!(body.contains("Looking for registry matches"), "{body}");
-                assert!(!*show_backups);
-            }
-            _ => panic!("expected post-uninstall scan cancellation notice"),
+        view.read_with(cx, |view, _| {
+            assert!(view.modal.is_none());
+            let outcome = view.tasks.outcome().expect("post-uninstall scan outcome");
+            assert_eq!(outcome.tone, NoticeTone::Info);
+            assert_eq!(outcome.title, "Leftover scan cancelled");
+            assert!(outcome.body.contains("Contoso Editor"), "{}", outcome.body);
+            assert!(
+                outcome.body.contains("Looking for registry matches"),
+                "{}",
+                outcome.body
+            );
+            assert!(outcome.action.is_none());
         });
         assert!(!actions.calls().iter().any(|call| call == "clean"));
     }
@@ -8768,9 +9577,10 @@ mod headless_tests {
             window.click("leftover-clear-selection", cx);
             window.render_frame(cx);
         });
-        view.read_with(cx, |view, cx| match &view.modal {
+        let review_id = view.read_with(cx, |view, cx| match &view.modal {
             Some(Modal::Leftovers { view: preview, .. }) => {
                 assert_eq!(preview.read(cx).session().summary().selected_count, 0);
+                preview.entity_id()
             }
             _ => panic!("expected manual leftover preview"),
         });
@@ -8790,10 +9600,11 @@ mod headless_tests {
                 ..
             }) => {
                 assert_eq!(app_name, "contoso");
+                assert_eq!(preview.entity_id(), review_id);
                 assert_eq!(
                     preview.read(cx).session().summary().selected_count,
-                    2,
-                    "cached results reopen with their default selection"
+                    0,
+                    "cached results reopen the same review with the user's selection"
                 );
             }
             _ => panic!("expected cached manual leftover preview"),
@@ -8818,7 +9629,11 @@ mod headless_tests {
             Some(Modal::Leftovers { view: preview, .. }) => {
                 let session = preview.read(cx).session();
                 assert_eq!(session.preview().counts().total(), 1);
-                assert_eq!(session.summary().selected_count, 1);
+                assert_eq!(
+                    session.summary().selected_count,
+                    0,
+                    "an explicit rescan keeps both selected and cleared choices"
+                );
             }
             _ => panic!("expected rescanned manual leftover preview"),
         });
@@ -8868,10 +9683,14 @@ mod headless_tests {
         cx.run_until_parked();
         cx.update(|window, cx| window.render_frame(cx));
         view.read_with(cx, |view, _| {
-            assert!(matches!(view.modal, Some(Modal::Notice { .. })));
+            assert!(view.modal.is_none());
+            let outcome = view.tasks.outcome().expect("cleanup success outcome");
+            assert_eq!(outcome.tone, NoticeTone::Success);
+            assert_eq!(outcome.title, "Leftovers cleaned");
+            assert_eq!(outcome.action, Some(TaskOutcomeAction::ViewBackups));
         });
         cx.update(|window, cx| {
-            window.click("modal-ok", cx);
+            window.click("task-outcome-dismiss", cx);
             window.render_frame(cx);
         });
 
@@ -8963,15 +9782,20 @@ mod headless_tests {
         });
         cx.run_until_parked();
         cx.update(|window, cx| window.render_frame(cx));
-        view.read_with(cx, |view, _| match &view.modal {
-            Some(Modal::Notice {
-                tone, title, body, ..
-            }) => {
-                assert_eq!(*tone, NoticeTone::Warning);
-                assert_eq!(title, "Couldn't scan for leftovers");
-                assert!(body.contains("Contoso discovery failed"), "{body}");
-            }
-            _ => panic!("expected global scan failure notice"),
+        view.read_with(cx, |view, _| {
+            assert!(view.modal.is_none());
+            let outcome = view.tasks.outcome().expect("global scan failure outcome");
+            assert_eq!(outcome.tone, NoticeTone::Warning);
+            assert_eq!(outcome.title, "Couldn't scan for leftovers");
+            assert!(
+                outcome.body.contains("Contoso discovery failed"),
+                "{}",
+                outcome.body
+            );
+            assert_eq!(
+                outcome.action,
+                Some(TaskOutcomeAction::RetryScan(ScanRetry::Global))
+            );
         });
     }
 
@@ -9118,17 +9942,17 @@ mod headless_tests {
         );
         view.read_with(cx, |view, cx| match &view.modal {
             Some(Modal::Leftovers { view: preview, .. }) => {
-                assert_eq!(preview.read(cx).session().summary().selected_count, 0);
+                assert_eq!(
+                    preview.read(cx).session().summary().selected_count,
+                    1,
+                    "the cached review keeps the user's selection"
+                );
                 assert_eq!(
                     preview.read(cx).session().preview().counts().needs_review,
                     2
                 );
             }
             _ => panic!("expected cached global leftover preview"),
-        });
-        cx.update(|window, cx| {
-            window.click("leftover-item-0", cx);
-            window.render_frame(cx);
         });
 
         let kept = PathBuf::from(r"C:\Program Files\OldApp");
@@ -9274,12 +10098,12 @@ mod headless_tests {
         });
         cx.run_until_parked();
         cx.update(|window, cx| window.render_frame(cx));
-        view.read_with(cx, |view, _| match &view.modal {
-            Some(Modal::Notice { tone, title, .. }) => {
-                assert_eq!(*tone, NoticeTone::Success);
-                assert_eq!(title, "Leftovers cleaned");
-            }
-            _ => panic!("expected cleanup success notice"),
+        view.read_with(cx, |view, _| {
+            assert!(view.modal.is_none());
+            let outcome = view.tasks.outcome().expect("cleanup success outcome");
+            assert_eq!(outcome.tone, NoticeTone::Success);
+            assert_eq!(outcome.title, "Leftovers cleaned");
+            assert_eq!(outcome.action, Some(TaskOutcomeAction::ViewBackups));
         });
         assert_eq!(
             actions
@@ -9326,23 +10150,27 @@ mod headless_tests {
         });
         cx.run_until_parked();
         cx.update(|window, cx| window.render_frame(cx));
-        view.read_with(cx, |view, _| match &view.modal {
-            Some(Modal::Notice {
-                tone,
-                title,
-                body,
-                show_backups,
-            }) => {
-                assert_eq!(*tone, NoticeTone::Success);
-                assert_eq!(title, "Leftovers permanently deleted");
-                assert!(body.contains("No backup was created"), "{body}");
-                assert!(
-                    body.contains("1 selected item(s) no longer existed"),
-                    "{body}"
-                );
-                assert!(!*show_backups);
-            }
-            _ => panic!("expected permanent cleanup success notice"),
+        view.read_with(cx, |view, _| {
+            assert!(view.modal.is_none());
+            let outcome = view
+                .tasks
+                .outcome()
+                .expect("permanent cleanup success outcome");
+            assert_eq!(outcome.tone, NoticeTone::Success);
+            assert_eq!(outcome.title, "Leftovers permanently deleted");
+            assert!(
+                outcome.body.contains("No backup was created"),
+                "{}",
+                outcome.body
+            );
+            assert!(
+                outcome
+                    .body
+                    .contains("1 selected item(s) no longer existed"),
+                "{}",
+                outcome.body
+            );
+            assert!(outcome.action.is_none());
         });
         assert!(actions.calls().iter().any(|call| call == "clean_permanent"));
         assert!(!actions.calls().iter().any(|call| call == "clean"));
@@ -9364,6 +10192,17 @@ mod headless_tests {
         });
         cx.run_until_parked();
         cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, _| {
+            assert!(view.modal.is_none());
+            let outcome = view.tasks.outcome().expect("cleanup failure outcome");
+            assert_eq!(outcome.tone, NoticeTone::Error);
+            assert_eq!(outcome.title, "Couldn't clean leftovers");
+            assert_eq!(outcome.action, Some(TaskOutcomeAction::ReviewLeftovers));
+        });
+        cx.update(|window, cx| {
+            window.click("task-outcome-review", cx);
+            window.render_frame(cx);
+        });
         view.read_with(cx, |view, cx| match &view.modal {
             Some(Modal::Leftovers {
                 cleanup: CleanupState::Failed(error),
@@ -9400,20 +10239,18 @@ mod headless_tests {
         });
         cx.run_until_parked();
         cx.update(|window, cx| window.render_frame(cx));
-        view.read_with(cx, |view, _| match &view.modal {
-            Some(Modal::Notice {
-                tone,
-                title,
-                body,
-                show_backups,
-            }) => {
-                assert_eq!(*tone, NoticeTone::Info);
-                assert_eq!(title, "No leftovers to clean");
-                assert!(body.contains("already removed"), "{body}");
-                assert!(body.contains("no backup was created"), "{body}");
-                assert!(!*show_backups);
-            }
-            _ => panic!("expected nothing-to-clean notice"),
+        view.read_with(cx, |view, _| {
+            assert!(view.modal.is_none());
+            let outcome = view.tasks.outcome().expect("nothing-to-clean outcome");
+            assert_eq!(outcome.tone, NoticeTone::Info);
+            assert_eq!(outcome.title, "No leftovers to clean");
+            assert!(outcome.body.contains("already removed"), "{}", outcome.body);
+            assert!(
+                outcome.body.contains("no backup was created"),
+                "{}",
+                outcome.body
+            );
+            assert!(outcome.action.is_none());
         });
         assert_eq!(
             actions
@@ -9494,12 +10331,28 @@ mod headless_tests {
         cx.run_until_parked();
         cx.update(|window, cx| window.render_frame(cx));
         assert_eq!(actions.cleaned_targets(), vec![expected]);
-        view.read_with(cx, |view, _| match &view.modal {
-            Some(Modal::Notice { tone, title, .. }) => {
-                assert_eq!(*tone, NoticeTone::Success);
-                assert_eq!(title, "Leftovers cleaned");
-            }
-            _ => panic!("expected cleanup success notice"),
+        view.read_with(cx, |view, _| {
+            assert!(view.modal.is_none());
+            let outcome = view.tasks.outcome().expect("cleanup success outcome");
+            assert_eq!(outcome.tone, NoticeTone::Success);
+            assert_eq!(outcome.title, "Leftovers cleaned");
+            assert_eq!(outcome.action, Some(TaskOutcomeAction::ViewBackups));
+            assert!(
+                view.detached_review.is_none(),
+                "cleaned items must not remain recoverable as a stale preview"
+            );
+        });
+        cx.update(|window, _| {
+            assert!(window.try_find("review-strip").is_none());
+            assert!(window.try_find("task-outcome-backups").is_some());
+        });
+        cx.update(|window, cx| {
+            window.click("task-outcome-backups", cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, _| {
+            assert!(matches!(view.modal, Some(Modal::Backups { .. })));
+            assert!(view.tasks.outcome().is_none());
         });
     }
 
@@ -9522,23 +10375,20 @@ mod headless_tests {
             window.render_frame(cx);
         });
         view.read_with(cx, |view, _| {
-            assert!(matches!(view.modal, Some(Modal::ScanProgress { .. })));
+            assert!(matches!(
+                view.tasks.active().map(|task| task.stage()),
+                Some(TaskStage::Scan(_))
+            ));
         });
         cx.run_until_parked();
         cx.update(|window, cx| window.render_frame(cx));
-        view.read_with(cx, |view, _| match &view.modal {
-            Some(Modal::Notice {
-                tone,
-                title,
-                body,
-                show_backups,
-            }) => {
-                assert_eq!(*tone, NoticeTone::Info);
-                assert_eq!(title, "No leftovers to clean");
-                assert!(body.contains("already removed"), "{body}");
-                assert!(!*show_backups);
-            }
-            _ => panic!("expected no-leftovers notice"),
+        view.read_with(cx, |view, _| {
+            assert!(view.modal.is_none());
+            let outcome = view.tasks.outcome().expect("no-leftovers outcome");
+            assert_eq!(outcome.tone, NoticeTone::Info);
+            assert_eq!(outcome.title, "No leftovers to clean");
+            assert!(outcome.body.contains("already removed"), "{}", outcome.body);
+            assert!(outcome.action.is_none());
         });
         let calls = actions.calls();
         assert_eq!(
@@ -9662,16 +10512,21 @@ mod headless_tests {
         });
         cx.run_until_parked();
         cx.update(|window, cx| window.render_frame(cx));
-        view.read_with(cx, |view, _| match &view.modal {
-            Some(Modal::Notice { tone, body, .. }) => {
-                assert_eq!(*tone, NoticeTone::Success);
-                assert!(
-                    body.contains("1 selected item(s) no longer existed"),
-                    "{body}"
-                );
-                assert!(body.contains("backup 1700000000-contoso"), "{body}");
-            }
-            _ => panic!("expected cleanup success notice"),
+        view.read_with(cx, |view, _| {
+            let outcome = view.tasks.outcome().expect("cleanup success outcome");
+            assert_eq!(outcome.tone, NoticeTone::Success);
+            assert!(
+                outcome
+                    .body
+                    .contains("1 selected item(s) no longer existed"),
+                "{}",
+                outcome.body
+            );
+            assert!(
+                outcome.body.contains("backup 1700000000-contoso"),
+                "{}",
+                outcome.body
+            );
         });
     }
 
@@ -9750,30 +10605,32 @@ mod headless_tests {
     }
 
     #[gpui_kit::test]
-    fn cleanup_progress_modal_tracks_stage_and_cancels_without_closing(cx: &mut TestAppContext) {
+    fn cleanup_task_dock_tracks_stage_and_survives_hiding(cx: &mut TestAppContext) {
         let actions = Arc::new(FakeActions::new());
         let (view, cx) =
             open_view_with_actions(cx, FakeSource::ok(fixture_apps()), actions, Locale::En);
         cx.run_until_parked();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let cancel_for_modal = cancel.clone();
-        cx.update(|window, cx| {
+        let start = cx.update(|_, cx| {
             view.update(cx, |view, cx| {
-                view.modal = Some(Modal::CleanupProgress {
-                    progress: CleanupProgress {
-                        phase: CleanupPhase::CheckingOccupancy,
-                        completed_targets: 0,
-                        total_targets: 2,
+                let start = view.tasks.start(
+                    "Backing up and cleaning leftovers…".to_string(),
+                    TaskStage::Cleanup {
+                        progress: CleanupProgress {
+                            phase: CleanupPhase::CheckingOccupancy,
+                            completed_targets: 0,
+                            total_targets: 2,
+                        },
+                        mode: CleanupMode::Backup,
                     },
-                    mode: CleanupMode::Backup,
-                    cancel: cancel_for_modal,
-                    cancelling: false,
-                });
+                );
                 cx.notify();
-            });
-            window.render_frame(cx);
+                start
+            })
         });
+        let id = start.id;
+        cx.update(|window, cx| window.render_frame(cx));
         cx.update(|window, _| {
+            assert!(window.try_find("task-dock").is_some());
             assert!(window.try_find("cleanup-progress").is_some());
             assert!(window.try_find("cleanup-progress-stage").is_some());
             assert!(window.try_find("cleanup-progress-cancel").is_some());
@@ -9783,6 +10640,7 @@ mod headless_tests {
         cx.update(|_, cx| {
             view.update(cx, |view, cx| {
                 view.apply_cleanup_progress(
+                    id,
                     CleanupProgress {
                         phase: CleanupPhase::Capturing,
                         completed_targets: 1,
@@ -9800,24 +10658,27 @@ mod headless_tests {
             window.click("cleanup-progress-cancel", cx);
             window.render_frame(cx);
         });
-        assert!(cancel.load(Ordering::SeqCst));
-        view.read_with(cx, |view, _| match &view.modal {
-            Some(Modal::CleanupProgress {
-                cancelling,
-                progress,
-                ..
-            }) => {
-                assert!(*cancelling);
-                assert_eq!(progress.phase, CleanupPhase::Capturing);
-                assert_eq!(progress.completed_targets, 1);
-                assert_eq!(progress.total_targets, 2);
-            }
-            _ => panic!("expected cancelling cleanup progress modal"),
+        assert!(start.cancel.load(Ordering::SeqCst));
+        view.read_with(cx, |view, _| {
+            let task = view.tasks.active().expect("cleanup task");
+            assert!(task.is_cancelling());
+            assert_eq!(
+                task.stage(),
+                &TaskStage::Cleanup {
+                    progress: CleanupProgress {
+                        phase: CleanupPhase::Capturing,
+                        completed_targets: 1,
+                        total_targets: 2,
+                    },
+                    mode: CleanupMode::Backup,
+                }
+            );
         });
 
         cx.update(|_, cx| {
             view.update(cx, |view, cx| {
                 view.apply_cleanup_progress(
+                    id,
                     CleanupProgress {
                         phase: CleanupPhase::Finalizing,
                         completed_targets: 2,
@@ -9827,21 +10688,30 @@ mod headless_tests {
                 );
             });
         });
-        view.read_with(cx, |view, _| match &view.modal {
-            Some(Modal::CleanupProgress {
-                cancelling,
-                progress,
-                ..
-            }) => {
-                assert!(*cancelling);
-                assert_eq!(progress.phase, CleanupPhase::Capturing);
-            }
-            _ => panic!("expected cancelling cleanup progress modal"),
+        view.read_with(cx, |view, _| {
+            let task = view.tasks.active().expect("cleanup task");
+            assert!(task.is_cancelling());
+            assert!(matches!(
+                task.stage(),
+                TaskStage::Cleanup {
+                    progress: CleanupProgress {
+                        phase: CleanupPhase::Capturing,
+                        ..
+                    },
+                    ..
+                }
+            ));
         });
         cx.simulate_keystrokes("escape");
         cx.update(|window, cx| window.render_frame(cx));
         view.read_with(cx, |view, _| {
-            assert!(matches!(view.modal, Some(Modal::CleanupProgress { .. })));
+            assert!(view.tasks.strip_visible());
+            assert!(view.tasks.active().is_some());
+            assert!(view.modal.is_none());
+        });
+        cx.update(|window, _| {
+            assert!(window.try_find("task-strip").is_some());
+            assert!(window.try_find("task-dock").is_none());
         });
     }
 
@@ -9859,47 +10729,45 @@ mod headless_tests {
             window.click("leftover-cleanup-confirm", cx);
             window.render_frame(cx);
         });
-        view.read_with(cx, |view, _| match &view.modal {
-            Some(Modal::CleanupProgress {
-                progress,
-                cancelling,
-                ..
-            }) => {
-                assert_eq!(progress.phase, CleanupPhase::CheckingOccupancy);
-                assert_eq!(progress.total_targets, 2);
-                assert!(!*cancelling);
-            }
-            _ => panic!("expected cleanup progress modal"),
+        view.read_with(cx, |view, _| {
+            assert!(view.modal.is_none());
+            let task = view.tasks.active().expect("cleanup task");
+            assert!(matches!(
+                task.stage(),
+                TaskStage::Cleanup {
+                    progress: CleanupProgress {
+                        phase: CleanupPhase::CheckingOccupancy,
+                        total_targets: 2,
+                        ..
+                    },
+                    mode: CleanupMode::Backup,
+                }
+            ));
+            assert!(!task.is_cancelling());
         });
         cx.update(|window, cx| {
             window.click("cleanup-progress-cancel", cx);
             window.render_frame(cx);
         });
         view.read_with(cx, |view, _| {
-            assert!(matches!(
-                view.modal,
-                Some(Modal::CleanupProgress {
-                    cancelling: true,
-                    ..
-                })
-            ));
+            assert!(view.tasks.active().expect("cleanup task").is_cancelling());
         });
 
         // The backup was already published when the cancel request arrived, so the
         // completed outcome must be reported as success rather than rolled back.
         cx.run_until_parked();
         cx.update(|window, cx| window.render_frame(cx));
-        view.read_with(cx, |view, _| match &view.modal {
-            Some(Modal::Notice { tone, title, .. }) => {
-                assert_eq!(*tone, NoticeTone::Success);
-                assert_eq!(title, "Leftovers cleaned");
-            }
-            _ => panic!("expected cleanup success notice"),
+        view.read_with(cx, |view, _| {
+            assert!(view.modal.is_none());
+            let outcome = view.tasks.outcome().expect("cleanup success outcome");
+            assert_eq!(outcome.tone, NoticeTone::Success);
+            assert_eq!(outcome.title, "Leftovers cleaned");
+            assert_eq!(outcome.action, Some(TaskOutcomeAction::ViewBackups));
         });
     }
 
     #[gpui_kit::test]
-    fn cancelled_cleanup_returns_to_preview_with_rollback_notice(cx: &mut TestAppContext) {
+    fn cancelled_cleanup_reports_rollback_and_keeps_review_reachable(cx: &mut TestAppContext) {
         let actions = Arc::new(FakeActions::new());
         actions.set_clean_outcome(Ok(CleanupOutcome::Cancelled(CleanupCancellation {
             phase: CleanupPhase::Capturing,
@@ -9924,19 +10792,36 @@ mod headless_tests {
         });
         cx.run_until_parked();
         cx.update(|window, cx| window.render_frame(cx));
-        view.read_with(cx, |view, cx| match &view.modal {
-            Some(Modal::Leftovers {
-                cleanup: CleanupState::Cancelled(cancellation),
-                view: preview,
-                ..
-            }) => {
-                assert_eq!(cancellation.phase, CleanupPhase::Capturing);
-                assert_eq!(cancellation.completed_targets, 1);
-                assert_eq!(cancellation.total_targets, 2);
-                assert!(cancellation.rolled_back);
-                assert_eq!(preview.read(cx).session().summary().selected_count, 2);
+        view.read_with(cx, |view, cx| {
+            assert!(view.modal.is_none());
+            let outcome = view.tasks.outcome().expect("cleanup cancellation outcome");
+            assert_eq!(outcome.title, "Cleanup cancelled");
+            assert_eq!(outcome.action, Some(TaskOutcomeAction::ReviewLeftovers));
+            let review = view.detached_review.as_ref().expect("detached review");
+            match &review.cleanup {
+                CleanupState::Cancelled(cancellation) => {
+                    assert_eq!(cancellation.phase, CleanupPhase::Capturing);
+                    assert_eq!(cancellation.completed_targets, 1);
+                    assert_eq!(cancellation.total_targets, 2);
+                    assert!(cancellation.rolled_back);
+                }
+                _ => panic!("expected cleanup cancellation state"),
             }
-            _ => panic!("expected leftover preview with cancellation notice"),
+            assert_eq!(review.view.read(cx).session().summary().selected_count, 2);
+        });
+        cx.update(|window, cx| {
+            assert!(window.try_find("task-outcome-review").is_some());
+            window.click("task-outcome-review", cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, _| {
+            assert!(matches!(
+                view.modal,
+                Some(Modal::Leftovers {
+                    cleanup: CleanupState::Cancelled(_),
+                    ..
+                })
+            ));
         });
         cx.update(|window, _| {
             assert!(window.try_find("leftover-cleanup-cancelled").is_some());
@@ -9979,12 +10864,23 @@ mod headless_tests {
         });
         cx.run_until_parked();
         cx.update(|window, cx| window.render_frame(cx));
-        view.read_with(cx, |view, _| match &view.modal {
-            Some(Modal::Leftovers {
-                cleanup: CleanupState::Cancelled(cancellation),
-                ..
-            }) => assert!(!cancellation.rolled_back),
-            _ => panic!("expected leftover preview with incomplete rollback notice"),
+        view.read_with(cx, |view, _| {
+            let outcome = view.tasks.outcome().expect("cleanup cancellation outcome");
+            assert_eq!(outcome.tone, NoticeTone::Warning);
+            assert!(outcome.body.contains("staging"), "{}", outcome.body);
+            assert_eq!(outcome.action, Some(TaskOutcomeAction::ReviewLeftovers));
+            let review = view.detached_review.as_ref().expect("detached review");
+            assert!(matches!(
+                review.cleanup,
+                CleanupState::Cancelled(CleanupCancellation {
+                    rolled_back: false,
+                    ..
+                })
+            ));
+        });
+        cx.update(|window, cx| {
+            window.click("task-outcome-review", cx);
+            window.render_frame(cx);
         });
         cx.update(|window, _| {
             assert!(window.try_find("leftover-cleanup-cancelled").is_some());
@@ -10015,56 +10911,69 @@ mod headless_tests {
     }
 
     #[gpui_kit::test]
-    fn uninstall_progress_modal_tracks_stage_and_process_id(cx: &mut TestAppContext) {
+    fn uninstall_task_dock_tracks_stage_and_process_id(cx: &mut TestAppContext) {
         let actions = Arc::new(FakeActions::new());
         let (view, cx) =
             open_view_with_actions(cx, FakeSource::ok(fixture_apps()), actions, Locale::En);
         cx.run_until_parked();
-        cx.update(|window, cx| window.render_frame(cx));
-        cx.update(|_, cx| {
+        let start = cx.update(|_, cx| {
             view.update(cx, |view, cx| {
-                view.modal = Some(Modal::UninstallProgress {
-                    app_name: "Contoso Editor".to_string(),
-                    stage: UninstallProgress::State(unis_core::JobState::Elevating),
-                    pid: None,
-                    cancel: Arc::new(AtomicBool::new(false)),
-                    cancelling: false,
-                });
+                let start = view.tasks.start(
+                    "Uninstalling Contoso Editor…".to_string(),
+                    TaskStage::Uninstall {
+                        stage: UninstallProgress::State(unis_core::JobState::Elevating),
+                        pid: None,
+                    },
+                );
                 cx.notify();
-            });
+                start
+            })
         });
         cx.update(|window, cx| window.render_frame(cx));
         cx.update(|window, _| {
+            assert!(window.try_find("task-dock").is_some());
             assert!(window.try_find("uninstall-progress").is_some());
             assert!(window.try_find("uninstall-progress-stage").is_some());
             assert!(window.try_find("uninstall-progress-pid").is_none());
         });
         cx.update(|_, cx| {
             view.update(cx, |view, cx| {
-                view.apply_uninstall_progress(UninstallProgress::ProcessStarted { pid: 4242 }, cx);
+                view.apply_uninstall_progress(
+                    start.id,
+                    UninstallProgress::ProcessStarted { pid: 4242 },
+                    cx,
+                );
             });
         });
-        view.read_with(cx, |view, _| match &view.modal {
-            Some(Modal::UninstallProgress { stage, pid, .. }) => {
-                assert_eq!(*pid, Some(4242));
-                assert_eq!(
-                    *stage,
-                    UninstallProgress::State(unis_core::JobState::WaitingExit)
-                );
-            }
-            _ => panic!("expected uninstall progress modal"),
+        view.read_with(cx, |view, _| {
+            let task = view.tasks.active().expect("uninstall task");
+            assert_eq!(
+                task.stage(),
+                &TaskStage::Uninstall {
+                    stage: UninstallProgress::State(unis_core::JobState::WaitingExit),
+                    pid: Some(4242),
+                }
+            );
         });
-        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|window, cx| {
+            window.click("task-details-toggle", cx);
+            window.render_frame(cx);
+        });
         cx.update(|window, _| {
             assert!(window.try_find("uninstall-progress-pid").is_some());
         });
     }
 
-    fn assert_dialog_keeps_title_bar_clear(window: &mut gpui_kit::Window, label: &str) {
+    fn assert_dialog_keeps_title_bar_clear(
+        window: &mut gpui_kit::Window,
+        label: &str,
+        footer_height: Pixels,
+    ) {
         let title_bar = window.find("title-bar").bounds();
         let backdrop = window.find("modal-backdrop").bounds();
         let card = window.find("modal-card").bounds();
         let title_bottom = title_bar.origin.y + title_bar.size.height;
+        let backdrop_bottom = px(560.) - footer_height;
         assert!(
             title_bar.size.height > px(0.),
             "title bar is not laid out at {label}"
@@ -10078,8 +10987,9 @@ mod headless_tests {
             "modal backdrop must span the window width below the title bar at {label}"
         );
         assert!(
-            backdrop.origin.y + backdrop.size.height >= px(559.5),
-            "modal backdrop must reach the window bottom at {label}"
+            backdrop.origin.y + backdrop.size.height >= backdrop_bottom - px(0.5)
+                && backdrop.origin.y + backdrop.size.height <= backdrop_bottom + px(0.5),
+            "modal backdrop must stop at the workspace footer at {label}: {backdrop:?}, footer {footer_height:?}"
         );
         assert!(
             card.origin.y + px(0.5) >= title_bottom,
@@ -10112,19 +11022,23 @@ mod headless_tests {
         begin_uninstall(cx);
         cx.update(|window, cx| {
             window.render_frame(cx);
-            assert_dialog_keeps_title_bar_clear(window, "uninstall confirmation at 100%");
+            assert_dialog_keeps_title_bar_clear(window, "uninstall confirmation at 100%", px(0.));
         });
-        cx.update(|_, cx| {
+        cx.update(|window, cx| {
+            window.click("uninstall-cancel", cx);
             view.update(cx, |view, cx| {
-                view.modal = Some(Modal::UninstallProgress {
-                    app_name: "Contoso Editor".to_string(),
-                    stage: UninstallProgress::State(unis_core::JobState::Elevating),
-                    pid: None,
-                    cancel: Arc::new(AtomicBool::new(false)),
-                    cancelling: false,
-                });
+                view.tasks.start(
+                    "Uninstalling Contoso Editor…".to_string(),
+                    TaskStage::Uninstall {
+                        stage: UninstallProgress::State(unis_core::JobState::Elevating),
+                        pid: None,
+                    },
+                );
                 cx.notify();
             });
+            window.render_frame(cx);
+            window.click("open-settings", cx);
+            window.render_frame(cx);
         });
         for scale in [1.0_f32, 1.25, 1.5, 2.0] {
             cx.simulate_window_scale_factor_change(handle, scale);
@@ -10133,16 +11047,14 @@ mod headless_tests {
                 window.render_frame(cx);
                 assert_dialog_keeps_title_bar_clear(
                     window,
-                    &format!("uninstall progress at {scale}x"),
+                    &format!("settings above a running task at {scale}x"),
+                    metrics::TASK_DOCK_HEIGHT,
                 );
             });
         }
-        cx.update(|window, cx| {
-            window.click("open-settings", cx);
-            window.render_frame(cx);
-        });
         view.read_with(cx, |view, _| {
-            assert!(matches!(view.modal, Some(Modal::UninstallProgress { .. })));
+            assert!(matches!(view.modal, Some(Modal::Settings)));
+            assert!(view.tasks.active().is_some());
         });
     }
 
@@ -10160,51 +11072,76 @@ mod headless_tests {
         cx.update(|window, cx| window.render_frame(cx));
         begin_uninstall(cx);
         run_uninstall(cx);
-        view.read_with(cx, |view, _| match &view.modal {
-            Some(Modal::UninstallResult { result, .. }) => {
-                assert_eq!(result.outcome, ExitOutcome::UserCancelled);
-                assert_eq!(result.exit_code, Some(1602));
-            }
-            _ => panic!("expected uninstall result"),
+        view.read_with(cx, |view, _| {
+            assert!(view.modal.is_none());
+            let outcome = view.tasks.outcome().expect("uninstall outcome");
+            assert_eq!(outcome.tone, NoticeTone::Info);
+            assert_eq!(outcome.title, "Uninstall cancelled");
+            assert!(outcome.body.contains("Contoso Editor"), "{}", outcome.body);
         });
         assert!(!actions.calls().iter().any(|call| call.starts_with("scan:")));
     }
 
     #[gpui_kit::test]
-    fn uninstall_progress_cancel_button_stops_waiting_without_closing(cx: &mut TestAppContext) {
+    fn uninstall_wait_cancel_reaches_the_task_strip_without_losing_the_task(
+        cx: &mut TestAppContext,
+    ) {
         let actions = Arc::new(FakeActions::new());
         let (view, cx) =
             open_view_with_actions(cx, FakeSource::ok(fixture_apps()), actions, Locale::En);
-        let cancel = Arc::new(AtomicBool::new(false));
-        let cancel_for_modal = cancel.clone();
         cx.run_until_parked();
-        cx.update(|window, cx| {
+        let start = cx.update(|_, cx| {
             view.update(cx, |view, cx| {
-                view.modal = Some(Modal::UninstallProgress {
-                    app_name: "Contoso Editor".to_string(),
-                    stage: UninstallProgress::State(unis_core::JobState::WaitingExit),
-                    pid: Some(4242),
-                    cancel: cancel_for_modal,
-                    cancelling: false,
-                });
+                let start = view.tasks.start(
+                    "Uninstalling Contoso Editor…".to_string(),
+                    TaskStage::Uninstall {
+                        stage: UninstallProgress::State(unis_core::JobState::WaitingExit),
+                        pid: Some(4242),
+                    },
+                );
                 cx.notify();
-            });
-            window.render_frame(cx);
+                start
+            })
         });
         cx.update(|window, cx| {
+            window.render_frame(cx);
             assert!(window.try_find("uninstall-progress-cancel").is_some());
             window.click("uninstall-progress-cancel", cx);
             window.render_frame(cx);
         });
-        assert!(cancel.load(Ordering::SeqCst));
-        view.read_with(cx, |view, _| match &view.modal {
-            Some(Modal::UninstallProgress { cancelling, .. }) => assert!(*cancelling),
-            _ => panic!("expected uninstall progress modal to stay open"),
+        assert!(start.cancel.load(Ordering::SeqCst));
+        view.read_with(cx, |view, _| {
+            assert!(view.modal.is_none());
+            let task = view.tasks.active().expect("uninstall task");
+            assert!(task.is_cancelling());
+            assert_eq!(task.cancel_effect(), CancelEffect::UninstallWait);
         });
         cx.simulate_keystrokes("escape");
         cx.update(|window, cx| window.render_frame(cx));
         view.read_with(cx, |view, _| {
-            assert!(matches!(view.modal, Some(Modal::UninstallProgress { .. })));
+            assert!(view.tasks.strip_visible());
+            assert!(view.tasks.active().is_some());
+            assert_eq!(
+                view.tasks.active().map(|task| task.stage()),
+                Some(&TaskStage::Uninstall {
+                    stage: UninstallProgress::State(unis_core::JobState::WaitingExit),
+                    pid: Some(4242),
+                })
+            );
+        });
+        cx.update(|window, cx| {
+            window.click("task-strip-view", cx);
+            window.render_frame(cx);
+        });
+        cx.update(|window, _| {
+            assert_eq!(
+                window.find("uninstall-progress-cancel").label(),
+                Some("Cancelling…")
+            );
+            assert_eq!(
+                window.find("uninstall-progress-cancel").disabled(),
+                Some(true)
+            );
         });
     }
 
@@ -10224,12 +11161,20 @@ mod headless_tests {
         cx.update(|window, cx| window.render_frame(cx));
         begin_uninstall(cx);
         run_uninstall(cx);
-        view.read_with(cx, |view, _| match &view.modal {
-            Some(Modal::UninstallResult { result, .. }) => {
-                assert_eq!(result.outcome, ExitOutcome::WaitCancelled);
-                assert!(result.process_left_running);
-            }
-            _ => panic!("expected stopped-waiting result"),
+        view.read_with(cx, |view, _| {
+            let outcome = view.tasks.outcome().expect("stopped waiting outcome");
+            assert_eq!(outcome.tone, NoticeTone::Warning);
+            assert_eq!(outcome.title, "Stopped waiting for uninstall");
+            assert!(
+                outcome.body.contains("may still be running"),
+                "{}",
+                outcome.body
+            );
+            assert!(
+                outcome.body.contains("did not force-terminate it"),
+                "{}",
+                outcome.body
+            );
         });
         assert!(!actions.calls().iter().any(|call| call.starts_with("scan:")));
     }
@@ -10819,6 +11764,457 @@ mod headless_tests {
             let view = view.read(cx);
             assert!(view.modal.is_none());
             assert!(view.search.read(cx).focus_handle(cx).is_focused(window));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn closed_review_stays_available_with_selection_and_scroll(cx: &mut TestAppContext) {
+        let actions = Arc::new(FakeActions::new());
+        let report = LeftoverReport {
+            app_id: unis_core::GLOBAL_SCAN_APP_ID.to_string(),
+            app_name: unis_core::GLOBAL_SCAN_APP_NAME.to_string(),
+            items: (0..30)
+                .map(|index| ClassifiedLeftover {
+                    candidate: LeftoverCandidate {
+                        target: LeftoverTarget::FileSystem(PathBuf::from(format!(
+                            r"C:\Program Files\Contoso Archive {index}"
+                        ))),
+                        source: LeftoverSource::InstallLocation,
+                        ownership: OwnershipEvidence::NameMatch,
+                        path_facts: Some(PathFacts::default()),
+                    },
+                    classification: LeftoverClass::NeedsReview,
+                    reason: LeftoverReason::NameMatchRequiresReview,
+                    observed_size_bytes: Some(1024),
+                })
+                .collect(),
+            diff: None,
+        };
+        actions.set_scan_result(Ok(LeftoverPreviewSession::from_report(&report)));
+        let (view, cx) =
+            open_view_with_actions(cx, FakeSource::ok(fixture_apps()), actions, Locale::En);
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        let handle = cx.windows()[0];
+        cx.simulate_window_resize(handle, size(px(900.), px(560.)));
+
+        open_scan_from_toolbar(cx);
+        cx.update(|window, cx| {
+            window.click("scan-global", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|window, cx| {
+            window.click("leftover-item-0", cx);
+            window.render_frame(cx);
+            window.scroll(
+                "leftover-preview",
+                ScrollDelta::Pixels(point(px(0.), px(-800.))),
+                cx,
+            );
+            window.render_frame(cx);
+        });
+        let scrolled =
+            cx.update(|window, _| window.find("leftover-row-0").bounds().origin.y < px(250.));
+        assert!(
+            scrolled,
+            "the review should be scrolled before it is hidden"
+        );
+        let review_id = view.read_with(cx, |view, cx| match &view.modal {
+            Some(Modal::Leftovers { view: preview, .. }) => {
+                assert_eq!(preview.read(cx).session().summary().selected_count, 1);
+                preview.entity_id()
+            }
+            _ => panic!("expected the global review"),
+        });
+
+        close_leftover_preview(cx);
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, cx| {
+            assert!(view.modal.is_none());
+            assert!(!view.tasks.has_bar());
+            let review = view.detached_review.as_ref().expect("detached review");
+            assert_eq!(review.view.entity_id(), review_id);
+            assert_eq!(review.view.read(cx).session().summary().selected_count, 1);
+        });
+        cx.update(|window, _| {
+            assert!(window.try_find("review-strip").is_some());
+            assert!(window.try_find("task-strip").is_none());
+        });
+
+        cx.update(|window, cx| {
+            window.click("review-resume", cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, cx| match &view.modal {
+            Some(Modal::Leftovers { view: preview, .. }) => {
+                assert_eq!(preview.entity_id(), review_id);
+                assert_eq!(preview.read(cx).session().summary().selected_count, 1);
+            }
+            _ => panic!("expected the same review to resume"),
+        });
+        cx.update(|window, _| {
+            assert!(
+                window.find("leftover-row-0").bounds().origin.y < px(250.),
+                "resuming a review keeps its scroll position"
+            );
+        });
+
+        cx.simulate_keystrokes("escape");
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, _| {
+            assert!(view.modal.is_none());
+            assert!(view.detached_review.is_some());
+        });
+        cx.update(|window, cx| {
+            assert!(window.try_find("review-strip").is_some());
+            window.click("review-discard", cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, _| assert!(view.detached_review.is_none()));
+        cx.update(|window, _| assert!(window.try_find("review-strip").is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn hiding_and_restoring_a_task_preserves_focus_and_disclosure(cx: &mut TestAppContext) {
+        let (view, cx) = open_view(cx, FakeSource::ok(fixture_apps()), Locale::En);
+        cx.run_until_parked();
+        let start = cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                let start = view.tasks.start(
+                    "Scanning this PC for leftovers…".to_string(),
+                    TaskStage::Scan(LeftoverScanProgress::default()),
+                );
+                view.tasks.toggle_details();
+                cx.notify();
+                start
+            })
+        });
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| view.task_focus.focus(window, cx));
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, _| {
+            assert!(view.tasks.details_open());
+            assert!(view.tasks.dock_visible());
+        });
+
+        cx.update(|window, cx| {
+            window.click("task-hide", cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, _| {
+            assert!(view.tasks.strip_visible());
+            assert!(view.tasks.details_open());
+        });
+        cx.update(|window, cx| {
+            assert!(
+                view.read(cx)
+                    .search
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
+            assert!(window.try_find("task-strip").is_some());
+        });
+
+        cx.update(|window, cx| {
+            window.click("task-strip-view", cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, _| {
+            assert!(view.tasks.dock_visible());
+            assert!(view.tasks.details_open());
+        });
+        cx.update(|window, cx| {
+            assert!(view.read(cx).task_focus.is_focused(window));
+            assert!(window.try_find("task-details").is_some());
+        });
+
+        cx.simulate_keystrokes("escape");
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, _| assert!(view.tasks.strip_visible()));
+        cx.update(|window, cx| {
+            assert!(
+                view.read(cx)
+                    .search
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
+        });
+
+        cx.update(|window, cx| {
+            window.click("task-strip-view", cx);
+            window.render_frame(cx);
+        });
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                assert!(
+                    view.tasks.finish_with_outcome(
+                        start.id,
+                        TaskOutcome::new(
+                            NoticeTone::Info,
+                            "Scan complete",
+                            "Contoso results are ready"
+                        )
+                        .with_backups(),
+                    )
+                );
+                cx.notify();
+            });
+        });
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.simulate_keystrokes("escape");
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, _| {
+            assert!(view.tasks.outcome().is_none());
+            assert!(!view.tasks.has_bar());
+        });
+        cx.update(|window, cx| {
+            assert!(
+                view.read(cx)
+                    .search
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn hidden_cleanup_rescan_returns_a_continue_decision_without_reopening_a_modal(
+        cx: &mut TestAppContext,
+    ) {
+        let actions = Arc::new(FakeActions::new());
+        let (view, cx) = open_view_with_actions(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            actions.clone(),
+            Locale::En,
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        begin_uninstall(cx);
+        run_uninstall(cx);
+        view.read_with(cx, |view, _| {
+            assert!(matches!(view.modal, Some(Modal::Leftovers { .. })));
+        });
+
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                let Some(Modal::Leftovers {
+                    view: review,
+                    app_name,
+                    reboot_required,
+                    rescan,
+                    ..
+                }) = view.modal.take()
+                else {
+                    panic!("expected the leftover review");
+                };
+                view.detach_review(
+                    review.clone(),
+                    app_name.clone(),
+                    reboot_required,
+                    rescan.clone(),
+                    CleanupState::Idle,
+                );
+                let start = view.tasks.start(
+                    "Refreshing leftovers…".to_string(),
+                    TaskStage::Scan(LeftoverScanProgress::default()),
+                );
+                assert!(view.tasks.hide(), "the user left the task view");
+                assert!(view.tasks.finish(start.id));
+                view.finish_cleanup_rescan(
+                    Ok(leftover_session()),
+                    review,
+                    app_name,
+                    reboot_required,
+                    rescan,
+                    cx,
+                );
+            });
+        });
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, _| {
+            assert!(
+                view.modal.is_none(),
+                "a hidden task must not reopen a modal"
+            );
+            let outcome = view.tasks.outcome().expect("cleanup decision outcome");
+            assert_eq!(outcome.action, Some(TaskOutcomeAction::ContinueCleanup));
+            assert!(view.detached_review.is_some());
+        });
+        cx.update(|window, cx| {
+            assert!(window.try_find("task-outcome-continue").is_some());
+            window.click("task-outcome-continue", cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, _| {
+            assert!(matches!(view.modal, Some(Modal::CleanupConfirm { .. })));
+        });
+        assert!(
+            !actions
+                .calls()
+                .iter()
+                .any(|call| call == "clean" || call == "clean_permanent")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn task_outcome_fits_long_copy_at_supported_scales_themes_and_languages(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = open_view(cx, FakeSource::ok(fixture_apps()), Locale::En);
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        let handle = cx.windows()[0];
+        let mut current_locale = Locale::En;
+
+        for dark in [false, true] {
+            if dark {
+                cx.update(|window, cx| {
+                    window.click("theme-toggle", cx);
+                    window.render_frame(cx);
+                });
+                cx.update(|_, cx| assert!(cx.theme().is_dark()));
+            }
+            for locale in [Locale::En, Locale::ZhCn] {
+                if current_locale != locale {
+                    cx.update(|window, cx| {
+                        window.click("language-toggle", cx);
+                        window.render_frame(cx);
+                    });
+                    current_locale = locale;
+                }
+                let strings = locale.strings();
+                let body = match locale {
+                    Locale::En => {
+                        "unis checked Contoso Archive, Fabrikam Viewer, Northwind Notes, \
+                         Tailspin Tools, and Woodgrove Photos. "
+                            .repeat(8)
+                    }
+                    Locale::ZhCn => {
+                        "unis 检查了 Contoso 归档、Fabrikam 阅读器、Northwind 笔记和 Tailspin 工具中的待确认项目。"
+                            .repeat(8)
+                    }
+                };
+                cx.update(|window, cx| {
+                    view.update(cx, |view, cx| {
+                        view.tasks.show_outcome(
+                            TaskOutcome::new(
+                                NoticeTone::Warning,
+                                format!(
+                                    "{} · Contoso Archive",
+                                    strings.leftover_cleanup_confirm_title
+                                ),
+                                body.clone(),
+                            )
+                            .with_backups(),
+                        );
+                        view.task_focus.focus(window, cx);
+                        cx.notify();
+                    });
+                    window.render_frame(cx);
+                });
+                for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+                    cx.simulate_window_scale_factor_change(handle, scale);
+                    cx.simulate_window_resize(handle, size(px(900.), px(560.)));
+                    cx.update(|window, cx| {
+                        window.render_frame(cx);
+                        window.scroll(
+                            "task-outcome",
+                            ScrollDelta::Pixels(point(px(0.), px(-2_000.))),
+                            cx,
+                        );
+                        window.render_frame(cx);
+                        let outcome = window.find("task-outcome").bounds();
+                        let action = window.find("task-outcome-backups").bounds();
+                        let dismiss = window.find("task-outcome-dismiss").bounds();
+                        assert!(outcome.origin.x >= px(0.) && outcome.origin.y >= px(0.));
+                        assert!(outcome.origin.x + outcome.size.width <= px(901.));
+                        assert!(outcome.origin.y + outcome.size.height <= px(561.));
+                        assert!(
+                            action.size.width > px(0.),
+                            "primary action visible at {scale}% in {locale:?}, dark={dark}"
+                        );
+                        assert!(action.origin.y >= outcome.origin.y - px(1.));
+                        assert!(
+                            action.origin.y + action.size.height
+                                <= outcome.origin.y + outcome.size.height + px(1.),
+                            "the outcome scroll reaches its primary action"
+                        );
+                        assert!(dismiss.size.width > px(0.));
+                        assert_eq!(
+                            window.find("task-outcome-backups").label(),
+                            Some(strings.view_backups.as_str())
+                        );
+                    });
+                }
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn review_strip_fits_long_names_at_supported_scales_themes_and_languages(
+        cx: &mut TestAppContext,
+    ) {
+        let actions = Arc::new(FakeActions::new());
+        let (view, cx) =
+            open_view_with_actions(cx, FakeSource::ok(fixture_apps()), actions, Locale::En);
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        let handle = cx.windows()[0];
+        open_scan_from_toolbar(cx);
+        submit_manual_scan(
+            cx,
+            "Contoso Workspace Companion for Enterprise Teams and Shared Projects",
+        );
+        view.read_with(cx, |view, _| {
+            assert!(matches!(view.modal, Some(Modal::Leftovers { .. })));
+        });
+        close_leftover_preview(cx);
+        cx.update(|window, cx| window.render_frame(cx));
+
+        for (index, locale) in [Locale::En, Locale::ZhCn].into_iter().enumerate() {
+            if index > 0 {
+                cx.update(|window, cx| {
+                    window.click("language-toggle", cx);
+                    window.render_frame(cx);
+                });
+            }
+            let strings = locale.strings();
+            for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+                cx.simulate_window_scale_factor_change(handle, scale);
+                cx.simulate_window_resize(handle, size(px(900.), px(560.)));
+                cx.update(|window, cx| {
+                    window.render_frame(cx);
+                    let strip = window.find("review-strip").bounds();
+                    let resume = window.find("review-resume").bounds();
+                    let discard = window.find("review-discard").bounds();
+                    assert!(strip.origin.x >= px(0.) && strip.origin.y >= px(0.));
+                    assert!(strip.origin.x + strip.size.width <= px(901.));
+                    assert!(strip.origin.y + strip.size.height <= px(561.));
+                    assert!(resume.size.width > px(0.));
+                    assert!(discard.size.width > px(0.));
+                    assert!(resume.origin.x + resume.size.width <= px(901.));
+                    assert!(discard.origin.x + discard.size.width <= px(901.));
+                    assert_eq!(
+                        window.find("review-resume").label(),
+                        Some(strings.review_resume_action.as_str())
+                    );
+                });
+            }
+        }
+        cx.update(|window, cx| {
+            window.click("theme-toggle", cx);
+            window.render_frame(cx);
+        });
+        cx.update(|_, cx| assert!(cx.theme().is_dark()));
+        view.read_with(cx, |view, _| {
+            assert!(view.detached_review.is_some());
+            assert!(view.modal.is_none());
         });
     }
 }

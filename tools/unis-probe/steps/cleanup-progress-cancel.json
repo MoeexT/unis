@@ -1,5 +1,5 @@
 {
-  "about": "清理残留进度可取消：使用内存假后端让清理停在移入隔离区阶段，点击“取消清理”后按钮禁用并显示取消中，无法通过 Esc 关闭；随后回到残留预览并说明已移动项目已还原、未生成备份，不显示成功通知。不执行真实卸载或清理。",
+  "about": "Cleanup progress stays cancellable in the task workspace: hide and restore the running task, request cancellation, verify the accurate rollback explanation, and reopen the retained review from the outcome. Uses an in-memory fake backend; no real uninstall or cleanup runs.",
   "window": [900, 560],
   "fixture": "uninstall-cleanup-cancel",
   "steps": [
@@ -27,16 +27,42 @@
       "capture": "cleanup-progress-zh-light"
     },
     {
+      "control": { "click": "task-hide" },
+      "wait": 100,
+      "inspect": "task",
+      "label": "cleanup-hidden",
+      "expect": { "active": true, "parked": true, "cancelling": false },
+      "capture": "cleanup-strip-zh-light"
+    },
+    {
+      "control": { "click": "task-strip-view" },
+      "wait": 100,
+      "capture": "cleanup-progress-restored-zh-light"
+    },
+    {
       "control": { "click": "cleanup-progress-cancel" },
       "wait": 100,
       "capture": "cleanup-cancelling-zh-light"
     },
     {
       "wait": 300,
+      "inspect": "task",
+      "label": "cleanup-cancelled-outcome",
+      "expect": {
+        "active": false,
+        "outcomeAction": "review_leftovers",
+        "modal": null,
+        "reviewAvailable": true
+      },
+      "capture": "cleanup-cancelled-outcome-zh-light"
+    },
+    {
+      "control": { "click": "task-outcome-review" },
+      "wait": 100,
       "inspect": "leftover",
-      "label": "cleanup-cancelled",
+      "label": "cleanup-cancelled-review",
       "expect": { "selectedCount": 2, "locale": "zh-CN", "dark": false },
-      "capture": "cleanup-cancelled-zh-light"
+      "capture": "cleanup-cancelled-review-zh-light"
     }
   ]
 }

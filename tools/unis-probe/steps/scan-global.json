@@ -1,5 +1,5 @@
 {
-  "about": "Global leftover scan: open Scan leftovers, verify Scan this PC is the primary action above the secondary exact-name section, click it, and verify the review-only preview of orphan folders found by the in-memory fake backend. Every item needs review, none is selected by default, and the preview explains where the results came from. Close and reopen the scan dialog to verify the cached result opens through View last results without another backend scan, then use Rescan to refresh the preview. The dialog also documents that typed names are matched exactly. Progress and cancellation are covered by headless UI tests. Uses an in-memory fake backend; no real scan or cleanup runs.",
+  "about": "Global leftover scan is the primary scan action. Verify the review-only preview of orphan folders found by the in-memory fake backend, park it in the review strip and resume the same review, then discard it and reopen the cached result through View last results without another backend scan. Rescan refreshes the preview. The exact-name section stays secondary and documents exact, case-insensitive matching. Progress and cancellation use the persistent task workspace and are covered by headless UI tests. Uses an in-memory fake backend; no real scan or cleanup runs.",
   "window": [900, 560],
   "fixture": "global-scan",
   "steps": [
@@ -33,6 +33,35 @@
     },
     {
       "control": { "click": "leftover-done" },
+      "wait": 100,
+      "inspect": "review",
+      "label": "parked-review",
+      "expect": {
+        "available": true,
+        "selectedCount": 0,
+        "modal": null
+      },
+      "capture": "global-review-strip-zh-light"
+    },
+    {
+      "control": { "click": "review-resume" },
+      "wait": 100,
+      "capture": "leftover-global-resumed-zh-light"
+    },
+    {
+      "inspect": "review",
+      "label": "resumed-review",
+      "expect": {
+        "available": false,
+        "selectedCount": 0
+      }
+    },
+    {
+      "control": { "click": "leftover-done" },
+      "wait": 100
+    },
+    {
+      "control": { "click": "review-discard" },
       "wait": 100
     },
     {

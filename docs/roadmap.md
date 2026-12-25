@@ -26,6 +26,8 @@ Only work with an agreed direction is listed. Rejected requests are in [wont-do.
 
 - [x] Leftover rules and before/after uninstall snapshots
 - [x] Scan leftover files, shortcuts, and registry keys of already-uninstalled apps
+- [x] Global leftover discovery: find likely leftovers in common install and app-data locations when the app is no longer known by name, show the evidence, and keep name-only matches in "needs review"
+- [x] Global scan progress and cancellation: show the current phase and checked locations or discovered candidates, use a determinate bar only where a total is known, keep the main window usable, and cancel read-only work without replacing previous results or enabling cleanup from a partial scan
 - [x] Leftover preview and classification
 - [x] Explicit cleanup without a backup (permanent deletion)
 - [x] Occupancy detection (Restart Manager)
@@ -39,9 +41,36 @@ Only work with an agreed direction is listed. Rejected requests are in [wont-do.
 - [x] Silent install/uninstall/upgrade smoke
 - [x] Performance baseline and budgets
 
+## M4 unis interaction foundation
+
+- [x] Define the unis interaction model: a persistent main workspace for browsing and running tasks, dialogs only for decisions that need immediate attention, one primary action per context, progressive disclosure, stable focus and selection, and a visible way back to unfinished work
+- [x] Build the reusable set of controls and states for buttons, inputs, selections, notices, progress, confirmations, disclosure, and empty, loading, error, and permission-denied views; their keyboard, focus, destructive, disabled, and recovery behavior must be consistent
+- [x] Prove the model on the existing find app -> uninstall -> progress/result -> leftover preview -> backup/restore flow, removing redundant modal steps without weakening confirmation or safety, and use it as the pattern for later work
+- [x] Establish fictional-data visual baselines for light and dark themes, Chinese and English, 100–200% scale, and every key state; use them to review hierarchy, spacing, copy, focus, motion, and state transitions rather than relying only on functional tests
+
+## M5 Trustworthy uninstall experience (planned)
+
+- [ ] Evidence-based cleanup decisions: group candidates by inferred app, explain the ownership evidence and possible impact, and lead with recommended, needs-decision, and untouched groups instead of raw rule categories
+- [ ] Guided complete uninstall: start from one action, show what the vendor uninstaller and unis will each do, continue from a successful uninstall to a confirmed cleanup preview, and keep the app identity without asking for its name again
+- [ ] Uninstall receipt: verify the app's registration and installation state after the vendor uninstaller exits and report confirmed removal, reboot pending, still present or unknown, what unis quarantined, and which changes unis cannot undo
+- [ ] Operation history and recovery: keep a local timeline of uninstall, cleanup, and restore outcomes, recheck reboot-pending operations on the next launch, and restore a cleanup or selected items from it
+- [ ] Ownership lookup: accept a file, folder, or selected window, show the likely installed app and its evidence, and open that app's uninstall flow or review it as an orphan candidate
+
+## M6 Modern app coverage (planned)
+
+- [ ] AppX/MSIX inventory: list current-user packages alongside desktop apps, filter system and framework packages, and open Windows Settings for management
+- [ ] AppX/MSIX removal design: verify package identity, supported removal behavior, and the boundary between in-app removal and the Windows Settings handoff before committing to in-app uninstall
+
+## Cross-cutting quality gates
+
+These apply to every feature above and are part of its definition of done:
+
+- **Do not trap the user in progress**: scans, backups, waits, and cleanup keep the main window usable where Windows and vendor uninstallers allow it. Progress remains available without requiring one modal dialog to stay open, dismissing it never silently cancels or hides unfinished work, and cancellation copy states what has already happened and what can still change.
+- **Progressive disclosure**: the default view explains the decision and outcome. Commands, rules, paths, and raw errors stay available under optional details instead of creating separate basic and advanced modes or adding a setting for every preference.
+- **Accessibility and interaction quality**: a feature is complete only with keyboard and screen-reader paths, 100–200% scaling, reduced motion, focus restoration, stable selection and scroll position during updates, and Chinese/English copy.
+
 ## Evaluate later
 
-- AppX/MSIX applications
 - ARM64 build and tests
 - In-app updates and signing
 - Install Tracker

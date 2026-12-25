@@ -26,6 +26,13 @@
     {
       "control": { "click": "clean-leftovers" },
       "wait": 100,
+      "inspect": "task",
+      "label": "cleanup-refresh-task",
+      "expect": {
+        "active": true,
+        "parked": false,
+        "modal": null
+      },
       "capture": "leftover-rescan-zh-light"
     },
     {

@@ -1,38 +1,57 @@
 # unis-probe scenarios
 
-`steps/*.json` describes executable interface scenarios. The outer structure matches Argus's `window-probe`: `about`, `window`, `steps`; each step may contain `control`, `wait`, `inspect`, `label`, `expect`, `capture`. The probe binary is not built yet; scenarios currently serve both as headless GPUI test specifications and as a manual visual checklist, and must be kept in sync when changing the interface.
+`steps/*.json` describes executable interface scenarios. The outer structure matches Argus's `window-probe`: `about`, `window`, `steps`; each step may contain `control`, `wait`, `inspect`, `label`, `expect`, and `capture`.
+
+The probe binary is not built yet. Headless GPUI tests are the current executable validation path for interaction state, keyboard focus, layout, themes, languages, and scales. These JSON files remain the shared specification and manual visual checklist, including deterministic `capture` names for future screenshot baselines. Do not claim that a capture was generated until the probe can render the fictional fixtures and save the image.
 
 ## Current fields
 
 - `window`: logical window size `[width, height]`.
-- `fixture`: `inventory` uses fictional in-memory applications (Contoso, Fabrikam, one system component, one update); `inventory-icons` uses the same list with a valid icon for Contoso and a missing icon for Fabrikam to verify the initial fallback; `leftover-preview` uses a fictional leftover report (safe-to-clean install folder of 2 MB and an uninstall registry key, needs-review app-data folder of 4 KB, protected reparse point of 1 KB); `uninstall-flow` uses the same list with an in-memory fake action backend where Contoso uninstalls successfully, returns that leftover report, and cleanup returns a fictional backup; `uninstall-nothing-to-do` also returns the leftover report but fake cleanup reports that selected targets no longer exist, verifying the nothing-to-clean message and that no backup is created; `uninstall-rescan` starts from the same list and leftover report, but the refresh scan triggered by clicking clean drops the install-folder item while keeping the user's selected review item, verifying that confirmation reflects only the remaining targets; `uninstall-cancel` stops the fake uninstall while waiting for the uninstaller exit, verifying cancel-wait and the `wait_cancelled` result; `uninstall-cleanup-cancel` stops fake cleanup while moving items into quarantine, verifying cleanup progress, cancelling state, and the restored cancellation result; `backups` provides two fictional quarantine backups (one conflicting Contoso backup and one Fabrikam backup) plus fake restore/delete results; `settings` uses the `inventory` list with an in-memory fake settings backend to verify the settings dialog, live application, saving, and resetting; `global-scan` uses the `inventory` list with an in-memory fake action backend whose global scan returns two needs-review orphan items with nothing selected, verifying the Scan this PC action shown first above the secondary exact-name section, the review-only preview, the global notice, cached reopen without a new backend scan, and explicit Rescan updating the preview, while headless tests cover the progress and cancellation dialogs. None of the fixtures read the real registry, run real uninstallers, or scan or modify the real system, so real machine data never enters scenarios or screenshots.
+- `fixture`: all fixtures use fictional in-memory data and never read the real registry or scan, uninstall, restore, or delete real system data.
+  - `inventory` uses Contoso, Fabrikam, one system component, and one update.
+  - `inventory-icons` adds one valid icon and one missing icon.
+  - `leftover-preview` uses a safe install folder and uninstall key, a needs-review app-data folder, and a protected reparse point.
+  - `uninstall-flow` runs a fake successful uninstall for Contoso, returns the leftover report, and returns a fictional backup after cleanup.
+  - `uninstall-nothing-to-do` makes selected targets disappear before cleanup and returns a nothing-to-do outcome without a backup.
+  - `uninstall-rescan` drops a vanished install folder during the pre-cleanup refresh while retaining the user's selected review item.
+  - `uninstall-cancel` keeps the fake uninstaller waiting until unis cancels the wait and returns `wait_cancelled`.
+  - `uninstall-cleanup-cancel` cancels fake cleanup while items are being moved into quarantine and returns rollback details.
+  - `backups` provides one conflicting Contoso backup, one Fabrikam backup, and fake restore/delete results.
+  - `settings` uses an in-memory settings backend.
+  - `global-scan` returns two needs-review orphan items, none selected, from a fake global scan.
 - `control`:
   - `query`: replace the search box contents.
   - `showSystemAndUpdates`: toggle "Show system components and updates".
-  - `click`: click a control marked with `test_support()`, such as `clear-filters`, `language-toggle`, `theme-toggle`, `open-settings`.
-  - `locale`: switch the scenario locale (`zh-CN` or `en`) for component scenarios without a title-bar language button.
+  - `click`: click a control marked with `test_support()`, such as `clear-filters`, `uninstall-confirm`, `task-hide`, `task-strip-view`, `task-outcome-review`, `review-resume`, `leftover-done`, or `open-settings`.
+  - `locale`: switch between `zh-CN` and `en` for scenarios without a title-bar language button.
   - `theme`: `light` or `dark`.
-  - `keys`: send keys in order, such as `enter`, `ctrl-f`.
-  - `windowScale`: change the window scale factor, such as `1.25`.
+  - `keys`: send keys in order, such as `enter`, `escape`, or `ctrl-f`.
+  - `windowScale`: change the scale factor, such as `1.25`.
 - `inspect`:
   - `inventory`: visible row count, total, hidden count, visible ids, selection, locale, theme, focus, loaded icon ids, and fallback ids.
-  - `layout`: search box, list, and details pane bounds, whether they overlap, and whether the sum of visible widths of the five list columns fits the list width (`columnsFit`).
-  - `leftover`: app name, counts for the three groups, selected counts (total/safe/review), estimated bytes, whether protected items are selectable or selected, locale, and theme.
+  - `layout`: search, list, and details bounds, overlap, and whether all five visible list columns fit above their minimum widths.
+  - `leftover`: focused leftover app name, counts for safe-to-clean/needs-review/protected, selected counts, estimated bytes, selectability, locale, and theme.
+  - `review`: whether a parked review strip is available, its app name, selection count, cleanup state, and whether a dialog is covering it.
+  - `task`: whether a task is active, its stage (`scan`, `uninstall`, or `cleanup`), parked-strip state, disclosure state, cancelling state, cancel effect, outcome kind, primary outcome action, and covering dialog.
   - `uninstall`: uninstall result kind, waiting PID, cancelling state, whether a leftover scan started, locale, and theme.
-- `expect`: values checked against `inspect` output; `capture` captures only the unis window and uses fictional data.
+- `expect`: values checked against `inspect` output.
+- `capture`: names a deterministic unis-window-only screenshot in fictional data. It never captures the desktop or real machine inventory.
 
-## Existing scenarios
+## Scenario contracts
 
-- `inventory-browse.json`: load, search, empty result, clear filters, show system components and updates, keyboard focus.
-- `inventory-icons.json`: background icon loading, missing-icon fallback, Chinese/English, light/dark themes.
-- `inventory-locale-theme.json`: Chinese/English and light/dark switching at 900×560.
-- `inventory-scales.json`: minimum layout at 100/125/150/200% scale where all five columns fit the list width and stay at or above their minimum widths.
-- `leftover-preview.json`: leftover preview groups, default selection, checking review items, disabled protected items, clear and reset selection, Chinese/English, light/dark themes.
-- `uninstall-cleanup.json`: fake backend verifying uninstall mode switching, uninstall confirmation, background execution into the leftover preview, cleanup re-confirmation, navigating to the backup list after completion, and Chinese/English/theme switching.
-- `uninstall-progress-cancel.json`: click "Cancel waiting" while waiting for the uninstaller exit, verifying cancelling state, that Esc cannot close the dialog, the result explanation, and that no leftover scan starts.
-- `cleanup-progress-cancel.json`: verify cleanup stage and completed counts, cancelling state after clicking "Cancel cleanup", that Esc cannot close the dialog, and the restored cancellation explanation without a success notice.
-- `cleanup-rescan.json`: clicking clean refreshes the leftover scan, drops an item that vanished after the preview, keeps the user's choice for a surviving review item, and shows confirmation listing only the remaining items.
-- `scan-global.json`: click Scan leftovers and Scan this PC (the primary action above the secondary exact-name section), verifying the localized global preview with only needs-review items, nothing selected by default, and the notice explaining where the results came from; close and reopen the scan dialog to use the cached result without rescanning, then click Rescan and verify the refreshed preview. Scan progress bars and cancel buttons are verified by headless UI tests.
-- `cleanup-nothing-to-do.json`: selected leftovers disappear just before backend cleanup; confirming cleanup shows the "No leftovers to clean" notice without error or backup creation.
-- `backups-restore.json`: verify the backup status entry, backup list, restore conflicts and explicit overwrite, permanent backup deletion confirmation, and Chinese/English/dark theme.
-- `settings.json`: open the settings dialog, switch language, theme, and system-component visibility, reset defaults, close with Done and Esc back to search, and verify 100/125/150/200% scales.
+- `inventory-browse.json`: load, search, empty result, clear filters, system components/updates, and keyboard focus.
+- `inventory-icons.json`: background icon loading, missing-icon fallback, Chinese/English, light/dark.
+- `inventory-locale-theme.json`: Chinese/English and light/dark at 900×560.
+- `inventory-scales.json`: 100/125/150/200% scale with five columns fitting their minimum layout.
+- `leftover-preview.json`: classification groups, selection rules, protected items, reset/clear, both languages, light/dark.
+- `interaction-foundation.json`: task dock, hide into strip, restore, hide before completion, workspace outcome, review from the outcome, park in the review strip, and resume the same review with its selection.
+- `uninstall-cleanup.json`: mode choice, uninstall confirmation, leftover preview, explicit cleanup confirmation, workspace outcome with **View backups**, and the backup list in both languages and themes.
+- `uninstall-progress-cancel.json`: hide and restore a waiting uninstall, request cancel-wait, verify the disabled cancelling state, accurate keep-running explanation, and that no scan starts.
+- `cleanup-progress-cancel.json`: hide and restore cleanup, request cancellation, verify accurate rollback outcome, then open **Review leftovers** and see the retained selection and cancellation state.
+- `cleanup-rescan.json`: clean starts a visible refresh task in the workspace, drops a vanished item, preserves surviving selections, and then shows confirmation for remaining targets.
+- `scan-global.json`: **Scan this PC** above the secondary exact-name section, review-only global results, park/resume/discard in the review strip, cached **View last results**, and explicit **Rescan**.
+- `cleanup-nothing-to-do.json`: selected targets vanish before cleanup; a calm workspace outcome reports no work and no backup.
+- `backups-restore.json`: backup status, list, restore conflicts and explicit overwrite, permanent backup deletion confirmation, and language/theme coverage.
+- `settings.json`: language, theme, system visibility, column reset/reset all, Done/Esc focus return, and all supported scales.
+
+None of the fixtures read the real registry, run real uninstallers, or modify real files, registry keys, or backups. Real machine data, user directories, and desktop screenshots must never be committed.

@@ -1,5 +1,5 @@
 {
-  "about": "隔离区备份管理：查看列表与状态栏摘要、检查还原冲突、显式确认覆盖后还原、确认永久删除备份以及空态/错误重试。使用内存假备份仓库，不读写真实隔离区。",
+  "about": "Quarantine backup management: verify the status-bar summary, list, restore conflict and explicit overwrite confirmation, permanent backup deletion confirmation, and empty/error recovery states. Uses an in-memory fake backup store; no real quarantine data is read or changed.",
   "window": [900, 560],
   "fixture": "backups",
   "steps": [

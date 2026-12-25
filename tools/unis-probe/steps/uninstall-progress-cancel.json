@@ -1,5 +1,5 @@
 {
-  "about": "卸载等待可取消：使用内存假后端让卸载停在等待退出阶段，点击取消等待后按钮禁用并显示结果，不触发残留扫描。不执行真实卸载。",
+  "about": "Uninstall wait stays in the persistent workspace: hide the running task into the strip, restore it with details intact, request cancellation, and verify that only waiting stops, the uninstaller is not terminated, and no leftover scan starts. Uses an in-memory fake backend; no real uninstall runs.",
   "window": [900, 560],
   "fixture": "uninstall-cancel",
   "steps": [
@@ -19,8 +19,31 @@
       "capture": "uninstall-progress-zh-light"
     },
     {
+      "control": { "click": "task-hide" },
+      "wait": 100,
+      "inspect": "task",
+      "label": "task-hidden",
+      "expect": { "active": true, "parked": true, "cancelling": false },
+      "capture": "uninstall-strip-zh-light"
+    },
+    {
+      "control": { "click": "task-strip-view" },
+      "wait": 100,
+      "inspect": "task",
+      "label": "task-restored",
+      "expect": { "active": true, "parked": false, "modal": null },
+      "capture": "uninstall-progress-restored-zh-light"
+    },
+    {
       "control": { "click": "uninstall-progress-cancel" },
       "wait": 100,
+      "inspect": "task",
+      "label": "uninstall-cancelling",
+      "expect": {
+        "active": true,
+        "cancelling": true,
+        "cancelEffect": "uninstall_wait"
+      },
       "capture": "uninstall-cancelling-zh-light"
     },
     {

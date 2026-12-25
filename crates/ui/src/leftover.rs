@@ -3,7 +3,7 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable as _,
+    ActiveTheme as _, Disableable as _, Icon, InteractiveElementExt as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex,
@@ -28,6 +28,7 @@ pub struct LeftoverPreviewView {
     session: LeftoverPreviewSession,
     locale: Locale,
     embedded: bool,
+    scroll_handle: ScrollHandle,
 }
 
 impl LeftoverPreviewView {
@@ -40,6 +41,7 @@ impl LeftoverPreviewView {
             session,
             locale,
             embedded: false,
+            scroll_handle: ScrollHandle::default(),
         }
     }
 
@@ -402,14 +404,33 @@ impl LeftoverPreviewView {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .overflow_y_scrollbar()
-                    .gap(metrics::SPACE_3)
-                    .child(header)
-                    .when(!empty, |this| this.child(selection_bar))
-                    .when(empty, |this| {
-                        this.child(self.render_empty(strings, &tokens))
-                    })
-                    .children(groups),
+                    .child(
+                        div()
+                            .id("leftover-preview-scroll-area")
+                            .relative()
+                            .size_full()
+                            .flex()
+                            .flex_col()
+                            .track_scroll(&self.scroll_handle)
+                            .overflow_y_scroll()
+                            .lock_scroll_axis()
+                            .child(
+                                v_flex()
+                                    .id("leftover-preview-scroll-content")
+                                    .flex_none()
+                                    .h_auto()
+                                    .min_h_full()
+                                    .w_full()
+                                    .gap(metrics::SPACE_3)
+                                    .child(header)
+                                    .when(!empty, |this| this.child(selection_bar))
+                                    .when(empty, |this| {
+                                        this.child(self.render_empty(strings, &tokens))
+                                    })
+                                    .children(groups),
+                            )
+                            .vertical_scrollbar(&self.scroll_handle),
+                    ),
             )
     }
 }

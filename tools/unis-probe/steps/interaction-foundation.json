@@ -1,0 +1,88 @@
+{
+  "about": "Task workspace foundation: run a fake uninstall in the persistent task dock, hide it into the strip, restore it, hide it before completion, and continue from the workspace outcome. Review the leftovers, park the preview in the review strip, and resume the same review with its selection intact. Uses only fictional in-memory data and fake operations.",
+  "window": [900, 560],
+  "fixture": "uninstall-flow",
+  "steps": [
+    {
+      "wait": 300,
+      "inspect": "inventory",
+      "label": "ready",
+      "expect": { "selectedId": "contoso", "locale": "zh-CN" }
+    },
+    {
+      "control": { "click": "uninstall-app" },
+      "wait": 50
+    },
+    {
+      "control": { "click": "uninstall-confirm" },
+      "wait": 20,
+      "inspect": "task",
+      "label": "task-running",
+      "expect": {
+        "active": true,
+        "parked": false,
+        "detailsOpen": false,
+        "modal": null
+      },
+      "capture": "task-dock-uninstall-zh-light"
+    },
+    {
+      "control": { "click": "task-hide" },
+      "wait": 20,
+      "inspect": "task",
+      "label": "task-hidden",
+      "expect": { "active": true, "parked": true, "modal": null },
+      "capture": "task-strip-uninstall-zh-light"
+    },
+    {
+      "control": { "click": "task-strip-view" },
+      "wait": 20,
+      "inspect": "task",
+      "label": "task-restored",
+      "expect": { "active": true, "parked": false },
+      "capture": "task-dock-restored-zh-light"
+    },
+    {
+      "control": { "click": "task-hide" },
+      "wait": 20
+    },
+    {
+      "wait": 300,
+      "inspect": "task",
+      "label": "scan-result-outcome",
+      "expect": {
+        "active": false,
+        "outcome": "scan_complete",
+        "outcomeAction": "review_leftovers",
+        "modal": null,
+        "reviewAvailable": true
+      },
+      "capture": "task-outcome-review-zh-light"
+    },
+    {
+      "control": { "click": "task-outcome-review" },
+      "wait": 100,
+      "capture": "leftover-preview-from-outcome-zh-light"
+    },
+    {
+      "control": { "click": "leftover-done" },
+      "wait": 100,
+      "inspect": "review",
+      "label": "review-parked",
+      "expect": { "available": true, "selectedCount": 2, "modal": null },
+      "capture": "review-strip-leftovers-zh-light"
+    },
+    {
+      "control": { "click": "review-resume" },
+      "wait": 100,
+      "inspect": "leftover",
+      "label": "review-resumed",
+      "expect": {
+        "appName": "Contoso Editor",
+        "selectedCount": 2,
+        "locale": "zh-CN"
+      },
+      "capture": "leftover-preview-resumed-zh-light"
+    }
+  ]
+}

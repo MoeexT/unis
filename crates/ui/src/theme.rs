@@ -95,6 +95,9 @@ pub mod metrics {
     pub const TABLE_HEADER_HEIGHT: Pixels = px(34.);
     pub const DETAILS_WIDTH: Pixels = px(312.);
     pub const STATUS_BAR_HEIGHT: Pixels = px(28.);
+    pub const TASK_DOCK_HEIGHT: Pixels = px(176.);
+    pub const TASK_STRIP_HEIGHT: Pixels = px(44.);
+    pub const REVIEW_STRIP_HEIGHT: Pixels = px(44.);
     pub const SEARCH_WIDTH: Pixels = px(340.);
     pub const SEARCH_MIN_WIDTH: Pixels = px(180.);
 

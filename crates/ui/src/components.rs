@@ -1,13 +1,171 @@
-//! Small presentation pieces shared across views.
+//! Shared presentation pieces and controls used across views.
 
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::StyledExt as _;
-use gpui_kit::component::{Icon, Sizable as _};
+use gpui_kit::component::{
+    Icon, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    progress::Progress,
+    v_flex,
+};
 use gpui_kit::*;
 
+use crate::task::NoticeTone;
 use crate::theme::{self, metrics};
+
+/// Primary, secondary, quiet, warning, and destructive button hierarchy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionTone {
+    Primary,
+    Secondary,
+    Quiet,
+    Warning,
+    Danger,
+}
+
+/// A standard small action button; views use this instead of picking variants ad hoc.
+pub fn action_button(id: &'static str, label: impl Into<SharedString>, tone: ActionTone) -> Button {
+    let button = Button::new(id).small().label(label.into());
+    match tone {
+        ActionTone::Primary => button.primary(),
+        ActionTone::Secondary => button.outline(),
+        ActionTone::Quiet => button.ghost(),
+        ActionTone::Warning => button.warning(),
+        ActionTone::Danger => button.danger(),
+    }
+}
+
+/// Icon used for a notice or outcome tone, together with its semantic color.
+pub fn notice_presentation(tone: NoticeTone, tokens: &theme::Tokens) -> (IconName, Hsla) {
+    match tone {
+        NoticeTone::Info => (IconName::Info, tokens.accent),
+        NoticeTone::Success => (IconName::CircleCheck, tokens.success),
+        NoticeTone::Warning => (IconName::TriangleAlert, tokens.warning),
+        NoticeTone::Error => (IconName::OctagonAlert, tokens.danger),
+    }
+}
+
+/// Tone-aware title and body used for inline notices and task outcomes.
+pub fn notice_panel(
+    tone: NoticeTone,
+    title: impl Into<SharedString>,
+    body: impl Into<SharedString>,
+    tokens: &theme::Tokens,
+) -> impl IntoElement {
+    let (icon, color) = notice_presentation(tone, tokens);
+    h_flex()
+        .items_start()
+        .gap(metrics::SPACE_3)
+        .w_full()
+        .min_w_0()
+        .child(
+            Icon::new(icon)
+                .with_size(metrics::ICON_MD)
+                .flex_shrink_0()
+                .text_color(color),
+        )
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(metrics::SPACE_1)
+                .child(
+                    div()
+                        .text_size(metrics::FONT_LG)
+                        .font_semibold()
+                        .child(title.into()),
+                )
+                .child(
+                    div()
+                        .text_size(metrics::FONT_SM)
+                        .text_color(tokens.text_muted)
+                        .child(body.into()),
+                ),
+        )
+}
+
+/// Centered full-area state used for empty, loading, error, and permission views.
+pub fn state_view(
+    icon: IconName,
+    color: Hsla,
+    tokens: &theme::Tokens,
+    title: impl Into<SharedString>,
+    body: impl Into<SharedString>,
+) -> Div {
+    v_flex()
+        .flex_1()
+        .size_full()
+        .items_center()
+        .justify_center()
+        .gap(metrics::SPACE_2)
+        .px(metrics::SPACE_6)
+        .child(state_icon(icon, color, metrics::ICON_XL))
+        .child(
+            div()
+                .text_size(metrics::FONT_LG)
+                .font_semibold()
+                .child(title.into()),
+        )
+        .child(
+            div()
+                .max_w(px(440.))
+                .text_center()
+                .text_size(metrics::FONT_MD)
+                .text_color(tokens.text_muted)
+                .child(body.into()),
+        )
+}
+
+/// Disclosure control for content that stays hidden until the user asks for it.
+pub fn disclosure_toggle(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    expanded: bool,
+    on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Button {
+    Button::new(id)
+        .ghost()
+        .xsmall()
+        .icon(if expanded {
+            IconName::ChevronDown
+        } else {
+            IconName::ChevronRight
+        })
+        .label(label.into())
+        .on_click(on_toggle)
+}
+
+/// Determinate progress bar with a readable name.
+pub fn progress_meter(
+    id: &'static str,
+    percent: f32,
+    color: Hsla,
+    label: impl Into<SharedString>,
+) -> Progress {
+    Progress::new(id)
+        .small()
+        .w_full()
+        .color(color)
+        .value(percent.clamp(0., 100.))
+        .accessibility_label(label.into())
+}
+
+/// Quiet single-line fact under a task's main phase.
+pub fn fact_line(
+    id: &'static str,
+    text: impl Into<SharedString>,
+    tokens: &theme::Tokens,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .test_support()
+        .text_size(metrics::FONT_SM)
+        .text_color(tokens.text_muted)
+        .child(text.into())
+}
 
 /// Application icon tile showing the decoded icon or an avatar fallback.
 pub fn app_icon(name: &str, icon: Option<&Arc<RenderImage>>, size: Pixels, cx: &App) -> AnyElement {

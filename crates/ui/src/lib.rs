@@ -6,6 +6,7 @@ pub mod format;
 pub mod i18n;
 pub mod inventory;
 pub mod leftover;
+pub mod task;
 pub mod theme;
 
 pub use actions::{AppActions, SystemActions};
