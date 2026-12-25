@@ -8,9 +8,9 @@ use anyhow::bail;
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 use unis_app::{
-    AppError, LeftoverPreviewSession, LeftoverSnapshotSession, backup_selected_leftovers,
-    execute_uninstall, plan_uninstall, prepare_restore, resolve_target, restore_backup,
-    scan_leftovers, scan_leftovers_after_uninstall, scan_leftovers_by_target,
+    AppError, CleanupOutcome, LeftoverPreviewSession, LeftoverSnapshotSession,
+    backup_selected_leftovers, execute_uninstall, plan_uninstall, prepare_restore, resolve_target,
+    restore_backup, scan_leftovers, scan_leftovers_after_uninstall, scan_leftovers_by_target,
     try_capture_leftover_session,
 };
 use unis_core::{
@@ -141,7 +141,7 @@ trait CliBackend {
 
     fn scan(&self, target: &str) -> Result<LeftoverPreviewSession, AppError>;
 
-    fn clean(&self, session: &LeftoverPreviewSession) -> Result<BackupManifest, AppError>;
+    fn clean(&self, session: &LeftoverPreviewSession) -> Result<CleanupOutcome, AppError>;
 
     fn prepare_restore(&self, backup_id: &str) -> Result<RestorePlan, AppError>;
 
@@ -209,7 +209,7 @@ impl CliBackend for RealBackend {
         }
     }
 
-    fn clean(&self, session: &LeftoverPreviewSession) -> Result<BackupManifest, AppError> {
+    fn clean(&self, session: &LeftoverPreviewSession) -> Result<CleanupOutcome, AppError> {
         backup_selected_leftovers(session)
     }
 
@@ -437,17 +437,42 @@ fn run_cli(cli: Cli, backend: &dyn CliBackend, io: &mut CliIo<'_>) -> anyhow::Re
                 return Ok(EXIT_USER_CANCELLED);
             }
 
-            let manifest = backend.clean(&session)?;
-            if json {
-                write_scan_output(io.output, false, false, &session, Some(&manifest))?;
-            } else {
-                writeln!(
-                    io.output,
-                    "Cleaned {} item(s) into backup {}. Restore with: unis restore {}",
-                    manifest.entries.len(),
-                    manifest.id,
-                    manifest.id
-                )?;
+            match backend.clean(&session)? {
+                CleanupOutcome::Completed {
+                    manifest,
+                    skipped_targets,
+                } => {
+                    if json {
+                        write_scan_output(io.output, false, false, &session, Some(&manifest))?;
+                    } else {
+                        writeln!(
+                            io.output,
+                            "Cleaned {} item(s) into backup {}. Restore with: unis restore {}",
+                            manifest.entries.len(),
+                            manifest.id,
+                            manifest.id
+                        )?;
+                        if skipped_targets > 0 {
+                            writeln!(
+                                io.output,
+                                "Skipped {skipped_targets} selected item(s) that no longer exist."
+                            )?;
+                        }
+                    }
+                }
+                CleanupOutcome::NothingToDo => {
+                    if json {
+                        write_scan_output(io.output, false, false, &session, None)?;
+                    } else {
+                        writeln!(
+                            io.output,
+                            "Nothing was cleaned: the selected leftovers no longer exist."
+                        )?;
+                    }
+                }
+                CleanupOutcome::Cancelled(_) => {
+                    unreachable!("the CLI cleanup path never cancels")
+                }
             }
             Ok(0)
         }
@@ -1332,7 +1357,7 @@ mod tests {
             Err(AppError::Platform(PlatformError::Unsupported))
         }
 
-        fn clean(&self, _session: &LeftoverPreviewSession) -> Result<BackupManifest, AppError> {
+        fn clean(&self, _session: &LeftoverPreviewSession) -> Result<CleanupOutcome, AppError> {
             Err(AppError::Platform(PlatformError::Unsupported))
         }
 
@@ -1776,6 +1801,7 @@ mod tests {
         manifest: BackupManifest,
         plan: RestorePlan,
         report: RestoreReport,
+        outcome: RefCell<CleanupOutcome>,
         cleaned: RefCell<Vec<LeftoverPreviewSession>>,
         restored: RefCell<Vec<(String, bool)>>,
         runner: FakeRunner,
@@ -1807,6 +1833,10 @@ mod tests {
                     restored_count: 2,
                     overwritten_count: 1,
                 },
+                outcome: RefCell::new(CleanupOutcome::Completed {
+                    manifest: manifest.clone(),
+                    skipped_targets: 0,
+                }),
                 cleaned: RefCell::new(Vec::new()),
                 restored: RefCell::new(Vec::new()),
                 runner: FakeRunner::exited(0),
@@ -1835,9 +1865,9 @@ mod tests {
             Ok(self.session.clone())
         }
 
-        fn clean(&self, session: &LeftoverPreviewSession) -> Result<BackupManifest, AppError> {
+        fn clean(&self, session: &LeftoverPreviewSession) -> Result<CleanupOutcome, AppError> {
             self.cleaned.borrow_mut().push(session.clone());
-            Ok(self.manifest.clone())
+            Ok(self.outcome.borrow().clone())
         }
 
         fn prepare_restore(&self, backup_id: &str) -> Result<RestorePlan, AppError> {
@@ -2002,6 +2032,44 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn scan_reports_nothing_to_do_when_selected_leftovers_are_gone() {
+        let backend = FakeServiceBackend::new();
+        *backend.outcome.borrow_mut() = CleanupOutcome::NothingToDo;
+
+        let (result, output, _) = execute(&["scan", "Contoso App", "--yes"], &backend, "", false);
+        assert_eq!(result.expect("exit code"), 0);
+        assert!(output.contains("Nothing was cleaned: the selected leftovers no longer exist."));
+
+        let (result, output, _) = execute(
+            &["scan", "Contoso App", "--yes", "--json"],
+            &backend,
+            "",
+            false,
+        );
+        assert_eq!(result.expect("exit code"), 0);
+        let value: serde_json::Value = serde_json::from_str(&output).expect("json");
+        assert_eq!(value["dry_run"], false);
+        assert_eq!(value["cancelled"], false);
+        assert!(value.get("backup").is_none());
+        assert_eq!(backend.cleaned.borrow().len(), 2);
+    }
+
+    #[test]
+    fn scan_reports_targets_skipped_after_they_disappeared() {
+        let backend = FakeServiceBackend::new();
+        *backend.outcome.borrow_mut() = CleanupOutcome::Completed {
+            manifest: backend.manifest.clone(),
+            skipped_targets: 1,
+        };
+
+        let (result, output, _) = execute(&["scan", "Contoso App", "--yes"], &backend, "", false);
+
+        assert_eq!(result.expect("exit code"), 0);
+        assert!(output.contains("Cleaned 1 item(s) into backup 1700000000-contoso"));
+        assert!(output.contains("Skipped 1 selected item(s) that no longer exist."));
     }
 
     #[test]
@@ -2244,7 +2312,7 @@ mod tests {
             Err(AppError::Platform(PlatformError::Unsupported))
         }
 
-        fn clean(&self, _session: &LeftoverPreviewSession) -> Result<BackupManifest, AppError> {
+        fn clean(&self, _session: &LeftoverPreviewSession) -> Result<CleanupOutcome, AppError> {
             Err(AppError::Platform(PlatformError::Unsupported))
         }
 
@@ -2499,7 +2567,7 @@ mod tests {
             Err(AppError::Platform(PlatformError::Unsupported))
         }
 
-        fn clean(&self, _session: &LeftoverPreviewSession) -> Result<BackupManifest, AppError> {
+        fn clean(&self, _session: &LeftoverPreviewSession) -> Result<CleanupOutcome, AppError> {
             Err(AppError::Platform(PlatformError::Unsupported))
         }
 

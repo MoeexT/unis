@@ -1313,21 +1313,40 @@ impl InventoryView {
     ) {
         let strings = self.locale.strings();
         match result {
-            Ok(CleanupOutcome::Completed(manifest)) => {
+            Ok(CleanupOutcome::Completed {
+                manifest,
+                skipped_targets,
+            }) => {
                 self.reload(cx);
                 self.refresh_backups(cx);
+                let count = manifest.entries.len().to_string();
+                let size = format_size_bytes(manifest.total_size_bytes());
+                let skipped = skipped_targets.to_string();
+                let mut values = vec![
+                    ("backup", manifest.id.as_str()),
+                    ("count", count.as_str()),
+                    ("size", size.as_str()),
+                ];
+                let template = if skipped_targets == 0 {
+                    &strings.leftover_cleanup_done_body
+                } else {
+                    values.push(("skipped", skipped.as_str()));
+                    &strings.leftover_cleanup_done_body_skipped
+                };
+                let body = Strings::fill(template, &values);
                 self.modal = Some(Modal::Notice {
                     tone: NoticeTone::Success,
                     title: strings.leftover_cleanup_done_title.clone(),
-                    body: Strings::fill(
-                        &strings.leftover_cleanup_done_body,
-                        &[
-                            ("backup", &manifest.id),
-                            ("count", &manifest.entries.len().to_string()),
-                            ("size", &format_size_bytes(manifest.total_size_bytes())),
-                        ],
-                    ),
+                    body,
                     show_backups: true,
+                });
+            }
+            Ok(CleanupOutcome::NothingToDo) => {
+                self.modal = Some(Modal::Notice {
+                    tone: NoticeTone::Info,
+                    title: strings.leftover_cleanup_nothing_title.clone(),
+                    body: strings.leftover_cleanup_nothing_body.clone(),
+                    show_backups: false,
                 });
             }
             Ok(CleanupOutcome::Cancelled(cancellation)) => {
@@ -5083,7 +5102,10 @@ mod headless_tests {
                     baseline_available: true,
                     execute: Ok(uninstall_result(ExitOutcome::Success, Some(0))),
                     scan: Ok(leftover_session()),
-                    clean: Ok(CleanupOutcome::Completed(manifest.clone())),
+                    clean: Ok(CleanupOutcome::Completed {
+                        manifest: manifest.clone(),
+                        skipped_targets: 0,
+                    }),
                     backups: Ok(vec![
                         backup_summary("1700000000-contoso", Some("Contoso Editor"), 2, 4096),
                         backup_summary("1700000100-fabrikam", None, 1, 512),
@@ -5124,7 +5146,10 @@ mod headless_tests {
         }
 
         fn set_clean_result(&self, result: Result<BackupManifest, String>) {
-            self.state.lock().clean = result.map(CleanupOutcome::Completed);
+            self.state.lock().clean = result.map(|manifest| CleanupOutcome::Completed {
+                manifest,
+                skipped_targets: 0,
+            });
         }
 
         fn set_clean_outcome(&self, result: Result<CleanupOutcome, String>) {
@@ -6698,6 +6723,88 @@ mod headless_tests {
         });
         cx.update(|window, _| {
             assert!(window.try_find("leftover-cleanup-error").is_some());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn cleanup_reports_nothing_to_do_when_targets_already_disappeared(cx: &mut TestAppContext) {
+        let actions = Arc::new(FakeActions::new());
+        actions.set_clean_outcome(Ok(CleanupOutcome::NothingToDo));
+        let (view, cx) = open_view_with_actions(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            actions.clone(),
+            Locale::En,
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        begin_uninstall(cx);
+        run_uninstall(cx);
+        cx.update(|window, cx| {
+            window.click("clean-leftovers", cx);
+            window.render_frame(cx);
+            window.click("leftover-cleanup-confirm", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, _| match &view.modal {
+            Some(Modal::Notice {
+                tone,
+                title,
+                body,
+                show_backups,
+            }) => {
+                assert_eq!(*tone, NoticeTone::Info);
+                assert_eq!(title, "Nothing to clean");
+                assert!(body.contains("No backup was created"), "{body}");
+                assert!(!*show_backups);
+            }
+            _ => panic!("expected nothing-to-clean notice"),
+        });
+        assert_eq!(
+            actions
+                .calls()
+                .iter()
+                .filter(|call| call.as_str() == "clean")
+                .count(),
+            1
+        );
+    }
+
+    #[gpui_kit::test]
+    fn cleanup_success_mentions_targets_that_already_disappeared(cx: &mut TestAppContext) {
+        let actions = Arc::new(FakeActions::new());
+        actions.set_clean_outcome(Ok(CleanupOutcome::Completed {
+            manifest: cleanup_manifest(),
+            skipped_targets: 1,
+        }));
+        let (view, cx) = open_view_with_actions(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            actions.clone(),
+            Locale::En,
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        begin_uninstall(cx);
+        run_uninstall(cx);
+        cx.update(|window, cx| {
+            window.click("clean-leftovers", cx);
+            window.render_frame(cx);
+            window.click("leftover-cleanup-confirm", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, _| match &view.modal {
+            Some(Modal::Notice { tone, body, .. }) => {
+                assert_eq!(*tone, NoticeTone::Success);
+                assert!(
+                    body.contains("1 selected item(s) no longer existed"),
+                    "{body}"
+                );
+                assert!(body.contains("backup 1700000000-contoso"), "{body}");
+            }
+            _ => panic!("expected cleanup success notice"),
         });
     }
 

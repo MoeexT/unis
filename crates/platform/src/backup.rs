@@ -55,7 +55,11 @@ pub struct BackupCancellation {
 /// Outcome of a cancellable backup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BackupRunOutcome {
-    Completed(BackupManifest),
+    Completed {
+        manifest: BackupManifest,
+        skipped_targets: usize,
+    },
+    NothingToDo,
     Cancelled(BackupCancellation),
 }
 
@@ -139,7 +143,7 @@ impl Default for BackupLimits {
 /// Persistent quarantine used by cleanup and restore use cases.
 pub trait BackupStore {
     fn root(&self) -> &Path;
-    fn backup(&self, request: &BackupRequest) -> Result<BackupManifest, PlatformError>;
+    fn backup(&self, request: &BackupRequest) -> Result<BackupRunOutcome, PlatformError>;
 
     fn backup_with_observer(
         &self,
@@ -154,7 +158,7 @@ pub trait BackupStore {
                 rolled_back: true,
             }));
         }
-        self.backup(request).map(BackupRunOutcome::Completed)
+        self.backup(request)
     }
 
     fn list_backups(&self) -> Result<Vec<BackupSummary>, PlatformError>;
@@ -231,7 +235,7 @@ impl BackupStore for WindowsBackupStore {
         &self.root
     }
 
-    fn backup(&self, request: &BackupRequest) -> Result<BackupManifest, PlatformError> {
+    fn backup(&self, request: &BackupRequest) -> Result<BackupRunOutcome, PlatformError> {
         #[cfg(windows)]
         {
             system::backup(self, request)
@@ -413,11 +417,8 @@ mod system {
     pub(super) fn backup(
         store: &WindowsBackupStore,
         request: &BackupRequest,
-    ) -> Result<BackupManifest, PlatformError> {
-        match backup_with_observer(store, request, &mut NoopBackupObserver)? {
-            BackupRunOutcome::Completed(manifest) => Ok(manifest),
-            BackupRunOutcome::Cancelled(_) => unreachable!("the no-op observer cannot cancel"),
-        }
+    ) -> Result<BackupRunOutcome, PlatformError> {
+        backup_with_observer(store, request, &mut NoopBackupObserver)
     }
 
     pub(super) fn backup_with_observer(
@@ -455,6 +456,7 @@ mod system {
         manifest.app_id = request.app_id.clone();
         manifest.app_name = request.app_name.clone();
         let mut completed = Vec::new();
+        let mut skipped_targets = 0usize;
 
         for (index, target) in targets.iter().enumerate() {
             if observer.should_cancel() {
@@ -467,7 +469,16 @@ mod system {
                 ));
             }
             let entry = match capture_target(store, &staging, index + 1, target, observer) {
-                Ok(entry) => entry,
+                Ok(Some(entry)) => entry,
+                Ok(None) => {
+                    skipped_targets += 1;
+                    observer.progress(BackupProgress {
+                        phase: BackupPhase::Capturing,
+                        completed_targets: index + 1,
+                        total_targets,
+                    });
+                    continue;
+                }
                 Err(PlatformError::BackupCancelled) => {
                     return Ok(cancel_backup(
                         &staging,
@@ -492,6 +503,11 @@ mod system {
                 completed_targets: index + 1,
                 total_targets,
             });
+        }
+
+        if completed.is_empty() {
+            let _ = remove_path(&staging);
+            return Ok(BackupRunOutcome::NothingToDo);
         }
 
         if observer.should_cancel() {
@@ -569,7 +585,10 @@ mod system {
             }
             return Err(PlatformError::BackupIo);
         }
-        Ok(BackupRunOutcome::Completed(manifest))
+        Ok(BackupRunOutcome::Completed {
+            manifest,
+            skipped_targets,
+        })
     }
 
     fn cancel_backup(
@@ -690,7 +709,7 @@ mod system {
         ordinal: usize,
         target: &LeftoverTarget,
         observer: &dyn BackupObserver,
-    ) -> Result<BackupEntry, PlatformError> {
+    ) -> Result<Option<BackupEntry>, PlatformError> {
         match target {
             LeftoverTarget::FileSystem(path) => {
                 capture_filesystem(store, staging, ordinal, target, path, Some(observer))
@@ -717,10 +736,13 @@ mod system {
         target: &LeftoverTarget,
         path: &Path,
         cancel: Option<&dyn BackupObserver>,
-    ) -> Result<BackupEntry, PlatformError> {
+    ) -> Result<Option<BackupEntry>, PlatformError> {
         check_cancelled(cancel)?;
-        let metadata =
-            fs::symlink_metadata(path).map_err(|_| PlatformError::BackupTargetMissing)?;
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(PlatformError::BackupIo),
+        };
         if is_reparse_point(&metadata) {
             return Err(PlatformError::BackupUnsafeTarget);
         }
@@ -783,11 +805,11 @@ mod system {
                             Err(_) => Err(PlatformError::BackupRollbackIncomplete),
                         };
                     }
-                    return Ok(BackupEntry {
+                    return Ok(Some(BackupEntry {
                         target: target.clone(),
                         captured_at,
                         payload,
-                    });
+                    }));
                 }
                 Err(error) if error.raw_os_error() == Some(ERROR_NOT_SAME_DEVICE) => {}
                 Err(_) => return Err(PlatformError::BackupIo),
@@ -845,11 +867,11 @@ mod system {
             // The complete verified copy is kept if source cleanup failed
             // partially, so publishing the entry is safer than discarding it.
         }
-        Ok(BackupEntry {
+        Ok(Some(BackupEntry {
             target: target.clone(),
             captured_at,
             payload,
-        })
+        }))
     }
 
     fn discard_failed_copy(destination: &Path, error: PlatformError) -> PlatformError {
@@ -874,7 +896,7 @@ mod system {
         key: &RegistryKeyRef,
         limits: &BackupLimits,
         cancel: Option<&dyn BackupObserver>,
-    ) -> Result<BackupEntry, PlatformError> {
+    ) -> Result<Option<BackupEntry>, PlatformError> {
         check_cancelled(cancel)?;
         let normalized = key
             .normalized_path()
@@ -884,8 +906,9 @@ mod system {
             estimated_bytes: 0,
             limits: *limits,
         };
-        let backup = read_registry_key_tree(key, &normalized, 0, &mut state, cancel)?
-            .ok_or(PlatformError::BackupTargetMissing)?;
+        let Some(backup) = read_registry_key_tree(key, &normalized, 0, &mut state, cancel)? else {
+            return Ok(None);
+        };
         let export_text = render_registry_key_export(&backup);
         let export_bytes = encode_reg_export(&export_text);
         let metadata_bytes =
@@ -911,7 +934,7 @@ mod system {
             let _ = merge_registry_key_backup(&backup, limits);
             return Err(PlatformError::BackupRegistry { code: 5 });
         }
-        Ok(BackupEntry {
+        Ok(Some(BackupEntry {
             target: target.clone(),
             captured_at: unix_now(),
             payload: BackupPayload::RegistryKey {
@@ -923,7 +946,7 @@ mod system {
                 value_count: backup.value_count(),
                 subkey_count: backup.subkey_count(),
             },
-        })
+        }))
     }
 
     fn capture_registry_value(
@@ -934,15 +957,17 @@ mod system {
         value_name: &str,
         limits: &BackupLimits,
         cancel: Option<&dyn BackupObserver>,
-    ) -> Result<BackupEntry, PlatformError> {
+    ) -> Result<Option<BackupEntry>, PlatformError> {
         check_cancelled(cancel)?;
         let normalized = key
             .normalized_path()
             .ok_or(PlatformError::BackupUnsafeTarget)?;
-        let owned =
-            open_registry_key_for(key, KEY_READ)?.ok_or(PlatformError::BackupTargetMissing)?;
-        let record = read_named_value(&owned, value_name, &normalized, limits)?
-            .ok_or(PlatformError::BackupTargetMissing)?;
+        let Some(owned) = open_registry_key_for(key, KEY_READ)? else {
+            return Ok(None);
+        };
+        let Some(record) = read_named_value(&owned, value_name, &normalized, limits)? else {
+            return Ok(None);
+        };
         let backup = RegistryValueBackup {
             hive: key.hive,
             view: key.view,
@@ -975,7 +1000,7 @@ mod system {
             let _ = set_registry_value(key, &backup.value);
             return Err(PlatformError::BackupRegistry { code: 5 });
         }
-        Ok(BackupEntry {
+        Ok(Some(BackupEntry {
             target: target.clone(),
             captured_at: unix_now(),
             payload: BackupPayload::RegistryValue {
@@ -985,7 +1010,7 @@ mod system {
                 metadata_sha256: files.metadata_sha256,
                 size_bytes: files.export_bytes.len() as u64 + files.metadata_bytes.len() as u64,
             },
-        })
+        }))
     }
 
     fn write_registry_files(
@@ -1590,8 +1615,10 @@ mod system {
             key.hive,
             parent_path,
             KEY_READ | KEY_WRITE | KEY_DELETE | view_access(key.view),
-        )?
-        .ok_or(PlatformError::BackupTargetMissing)?;
+        )?;
+        let Some(parent) = parent else {
+            return Ok(());
+        };
         let leaf_wide = wide(leaf);
         // SAFETY: the parent handle is open for delete access and `leaf_wide`
         // is a NUL-terminated subkey name for the duration of the call.
@@ -1627,8 +1654,10 @@ mod system {
             key.hive,
             &key.path,
             KEY_READ | KEY_SET_VALUE | view_access(key.view),
-        )?
-        .ok_or(PlatformError::BackupTargetMissing)?;
+        )?;
+        let Some(owned) = owned else {
+            return Ok(());
+        };
         let name_wide = wide(name);
         // SAFETY: the key handle is open for value writes and `name_wide` is a
         // NUL-terminated value name.
@@ -2875,6 +2904,16 @@ mod tests {
         LeftoverTarget::FileSystem(path.to_path_buf())
     }
 
+    fn completed(outcome: BackupRunOutcome) -> BackupManifest {
+        match outcome {
+            BackupRunOutcome::Completed {
+                manifest,
+                skipped_targets: 0,
+            } => manifest,
+            other => panic!("expected a completed backup without skips, got {other:?}"),
+        }
+    }
+
     #[test]
     fn resolves_sandbox_and_local_app_data_roots() {
         assert_eq!(
@@ -2909,7 +2948,7 @@ mod tests {
         let mut request = BackupRequest::new(vec![filesystem_target(&target)]);
         request.app_id = Some("registry:hkcu:64:Contoso".to_string());
         request.app_name = Some("Contoso Editor".to_string());
-        let manifest = store.backup(&request).expect("backup");
+        let manifest = completed(store.backup(&request).expect("backup"));
 
         assert!(!target.exists());
         assert_eq!(manifest.version, 1);
@@ -2998,9 +3037,11 @@ mod tests {
         permissions.set_readonly(true);
         fs::set_permissions(&config, permissions).expect("readonly");
 
-        let manifest = store
-            .backup(&BackupRequest::new(vec![filesystem_target(&target)]))
-            .expect("backup directory");
+        let manifest = completed(
+            store
+                .backup(&BackupRequest::new(vec![filesystem_target(&target)]))
+                .expect("backup directory"),
+        );
         assert!(!target.exists());
         let BackupPayload::Directory {
             size_bytes,
@@ -3037,6 +3078,56 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn skips_targets_that_disappeared_before_capture() {
+        let dir = tempdir().expect("temp dir");
+        let store = store(dir.path());
+        let work = dir.path().join("work");
+        fs::create_dir_all(&work).expect("work dir");
+        let vanished = work.join("vanished.txt");
+        let existing = work.join("existing.txt");
+        fs::write(&existing, b"still-here").expect("fixture");
+
+        let outcome = store
+            .backup(&BackupRequest::new(vec![
+                filesystem_target(&vanished),
+                filesystem_target(&existing),
+            ]))
+            .expect("backup with a vanished target");
+
+        let BackupRunOutcome::Completed {
+            manifest,
+            skipped_targets,
+        } = outcome
+        else {
+            panic!("expected a completed backup");
+        };
+        assert_eq!(skipped_targets, 1);
+        assert_eq!(manifest.entries.len(), 1);
+        assert_eq!(manifest.entries[0].target, filesystem_target(&existing));
+        assert!(!existing.exists());
+        let plan = store.prepare_restore(&manifest.id).expect("prepare");
+        assert_eq!(plan.items.len(), 1);
+        assert_eq!(plan.items[0].target, filesystem_target(&existing));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reports_nothing_to_do_when_every_target_is_gone() {
+        let dir = tempdir().expect("temp dir");
+        let store = store(dir.path());
+        let vanished = dir.path().join("work").join("vanished.txt");
+
+        let outcome = store
+            .backup(&BackupRequest::new(vec![filesystem_target(&vanished)]))
+            .expect("backup with every target gone");
+
+        assert_eq!(outcome, BackupRunOutcome::NothingToDo);
+        assert!(store.list_backups().expect("list").is_empty());
+        assert_eq!(fs::read_dir(store.root()).expect("root").count(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn copy_fallback_verifies_before_removing_the_source() {
         let dir = tempdir().expect("temp dir");
         let mut store = store(dir.path());
@@ -3050,9 +3141,11 @@ mod tests {
         permissions.set_readonly(true);
         fs::set_permissions(&readonly, permissions).expect("readonly");
 
-        let manifest = store
-            .backup(&BackupRequest::new(vec![filesystem_target(&target)]))
-            .expect("copy backup");
+        let manifest = completed(
+            store
+                .backup(&BackupRequest::new(vec![filesystem_target(&target)]))
+                .expect("copy backup"),
+        );
         assert!(!target.exists());
         let report = store.restore(&manifest.id, false).expect("restore");
         assert_eq!(report.restored_count, 1);
@@ -3153,9 +3246,11 @@ mod tests {
         let store = store(dir.path());
         let target = dir.path().join("Contoso.txt");
         fs::write(&target, b"payload").expect("fixture");
-        let manifest = store
-            .backup(&BackupRequest::new(vec![filesystem_target(&target)]))
-            .expect("backup");
+        let manifest = completed(
+            store
+                .backup(&BackupRequest::new(vec![filesystem_target(&target)]))
+                .expect("backup"),
+        );
         let BackupPayload::File { stored_path, .. } = &manifest.entries[0].payload else {
             panic!("file payload");
         };
@@ -3488,11 +3583,13 @@ mod tests {
                 RegistryView::Registry64,
                 path.clone(),
             );
-            let manifest = store
-                .backup(&BackupRequest::new(vec![LeftoverTarget::RegistryKey(
-                    key.clone(),
-                )]))
-                .expect("backup registry key");
+            let manifest = completed(
+                store
+                    .backup(&BackupRequest::new(vec![LeftoverTarget::RegistryKey(
+                        key.clone(),
+                    )]))
+                    .expect("backup registry key"),
+            );
             assert!(!key_exists(&path));
             let plan = store.prepare_restore(&manifest.id).expect("prepare");
             assert!(!plan.has_conflicts());
@@ -3525,6 +3622,34 @@ mod tests {
                 let _ = RegCloseKey(restored);
             }
             delete_key(&path);
+        }
+
+        #[test]
+        #[ignore = "reads the real Windows registry; run only with UNIS_DISPOSABLE_MACHINE=1"]
+        fn treats_missing_registry_keys_and_values_as_nothing_to_do() {
+            let dir = tempdir().expect("temp dir");
+            let store = store(dir.path());
+            let key = RegistryKeyRef::new(
+                RegistryHive::CurrentUser,
+                RegistryView::Registry64,
+                format!(r"Software\Contoso\unis-missing-{}", std::process::id()),
+            );
+
+            let missing_key = store
+                .backup(&BackupRequest::new(vec![LeftoverTarget::RegistryKey(
+                    key.clone(),
+                )]))
+                .expect("missing registry key");
+            assert_eq!(missing_key, BackupRunOutcome::NothingToDo);
+
+            let missing_value = store
+                .backup(&BackupRequest::new(vec![LeftoverTarget::RegistryValue {
+                    key,
+                    name: "Missing".to_string(),
+                }]))
+                .expect("missing registry value");
+            assert_eq!(missing_value, BackupRunOutcome::NothingToDo);
+            assert!(store.list_backups().expect("list").is_empty());
         }
     }
 }

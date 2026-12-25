@@ -20,8 +20,8 @@ use unis_core::{
     query_app_indices,
 };
 use unis_platform::{
-    BackupRequest, BackupStore, SnapshotSource, UninstallEntry, WindowsBackupStore,
-    WindowsSnapshotSource,
+    BackupRequest, BackupRunOutcome, BackupStore, SnapshotSource, UninstallEntry,
+    WindowsBackupStore, WindowsSnapshotSource,
 };
 
 const INVENTORY_ENTRIES: usize = 5_000;
@@ -350,9 +350,17 @@ fn measure_backup_restore(root: &Path) -> Result<(f64, f64), String> {
     let mut restore_samples = Vec::with_capacity(3);
     for _ in 0..3 {
         let start = Instant::now();
-        let manifest = store
+        let manifest = match store
             .backup(&request)
-            .map_err(|error| format!("backup failed: {error}"))?;
+            .map_err(|error| format!("backup failed: {error}"))?
+        {
+            BackupRunOutcome::Completed { manifest, .. } => manifest,
+            other => {
+                return Err(format!(
+                    "backup fixture returned unexpected outcome: {other:?}"
+                ));
+            }
+        };
         backup_samples.push(start.elapsed().as_secs_f64() * 1000.0);
         if manifest.entries.len() != 1 {
             return Err("backup fixture did not capture exactly one target".to_string());

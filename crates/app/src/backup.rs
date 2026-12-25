@@ -38,7 +38,11 @@ pub struct CleanupCancellation {
 /// Outcome of a cancellable cleanup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CleanupOutcome {
-    Completed(BackupManifest),
+    Completed {
+        manifest: BackupManifest,
+        skipped_targets: usize,
+    },
+    NothingToDo,
     Cancelled(CleanupCancellation),
 }
 
@@ -60,7 +64,7 @@ impl CleanupObserver for NoopCleanupObserver {}
 /// Back up the currently selected leftovers using the standard locations.
 pub fn backup_selected_leftovers(
     session: &LeftoverPreviewSession,
-) -> Result<BackupManifest, AppError> {
+) -> Result<CleanupOutcome, AppError> {
     let store = WindowsBackupStore::default_location()?;
     backup_selected_leftovers_with(session, &WindowsOccupancyChecker::new(), &store)
 }
@@ -70,16 +74,8 @@ pub fn backup_selected_leftovers_with(
     session: &LeftoverPreviewSession,
     checker: &(impl OccupancyChecker + ?Sized),
     store: &(impl BackupStore + ?Sized),
-) -> Result<BackupManifest, AppError> {
-    match backup_selected_leftovers_observed_with(
-        session,
-        checker,
-        store,
-        &mut NoopCleanupObserver,
-    )? {
-        CleanupOutcome::Completed(manifest) => Ok(manifest),
-        CleanupOutcome::Cancelled(_) => unreachable!("the no-op observer cannot cancel"),
-    }
+) -> Result<CleanupOutcome, AppError> {
+    backup_selected_leftovers_observed_with(session, checker, store, &mut NoopCleanupObserver)
 }
 
 /// Back up the currently selected leftovers using the standard locations, reporting
@@ -143,7 +139,14 @@ pub fn backup_selected_leftovers_observed_with(
     };
     let mut platform_observer = PlatformCleanupObserver { observer };
     match store.backup_with_observer(&request, &mut platform_observer)? {
-        BackupRunOutcome::Completed(manifest) => Ok(CleanupOutcome::Completed(manifest)),
+        BackupRunOutcome::Completed {
+            manifest,
+            skipped_targets,
+        } => Ok(CleanupOutcome::Completed {
+            manifest,
+            skipped_targets,
+        }),
+        BackupRunOutcome::NothingToDo => Ok(CleanupOutcome::NothingToDo),
         BackupRunOutcome::Cancelled(cancellation) => {
             Ok(CleanupOutcome::Cancelled(CleanupCancellation {
                 phase: cleanup_phase(cancellation.phase),
@@ -323,7 +326,7 @@ mod tests {
             Path::new(r"C:\Sandbox\backups")
         }
 
-        fn backup(&self, request: &BackupRequest) -> Result<BackupManifest, PlatformError> {
+        fn backup(&self, request: &BackupRequest) -> Result<BackupRunOutcome, PlatformError> {
             self.backups.lock().push(request.clone());
             let mut manifest = self.manifest.clone();
             manifest.app_id = request.app_id.clone();
@@ -343,7 +346,10 @@ mod tests {
                     },
                 })
                 .collect();
-            Ok(manifest)
+            Ok(BackupRunOutcome::Completed {
+                manifest,
+                skipped_targets: 0,
+            })
         }
 
         fn list_backups(&self) -> Result<Vec<BackupSummary>, PlatformError> {
@@ -477,7 +483,15 @@ mod tests {
         )]);
         let store = FakeStore::new();
 
-        let manifest = backup_selected_leftovers_with(&session, &checker, &store).expect("backup");
+        let outcome = backup_selected_leftovers_with(&session, &checker, &store).expect("backup");
+        let CleanupOutcome::Completed {
+            manifest,
+            skipped_targets,
+        } = outcome
+        else {
+            panic!("expected a completed cleanup");
+        };
+        assert_eq!(skipped_targets, 0);
 
         assert_eq!(
             *checker.requests.lock(),
@@ -592,6 +606,7 @@ mod tests {
         fake: FakeStore,
         requests: Mutex<Vec<BackupRequest>>,
         rollback_complete: bool,
+        skipped_targets: usize,
     }
 
     impl ObservedStore {
@@ -600,6 +615,7 @@ mod tests {
                 fake: FakeStore::new(),
                 requests: Mutex::new(Vec::new()),
                 rollback_complete: true,
+                skipped_targets: 0,
             }
         }
     }
@@ -609,7 +625,7 @@ mod tests {
             self.fake.root()
         }
 
-        fn backup(&self, _request: &BackupRequest) -> Result<BackupManifest, PlatformError> {
+        fn backup(&self, _request: &BackupRequest) -> Result<BackupRunOutcome, PlatformError> {
             panic!("observed cleanup must use the observer-aware backup path")
         }
 
@@ -642,7 +658,10 @@ mod tests {
                     }));
                 }
             }
-            Ok(BackupRunOutcome::Completed(self.fake.manifest.clone()))
+            Ok(BackupRunOutcome::Completed {
+                manifest: self.fake.manifest.clone(),
+                skipped_targets: self.skipped_targets,
+            })
         }
 
         fn list_backups(&self) -> Result<Vec<BackupSummary>, PlatformError> {
@@ -692,7 +711,10 @@ mod tests {
 
         assert!(matches!(
             outcome,
-            CleanupOutcome::Completed(manifest) if manifest.entries.len() == 2
+            CleanupOutcome::Completed {
+                manifest,
+                skipped_targets: 0
+            } if manifest.entries.len() == 2
         ));
         assert_eq!(
             observer.progress,
@@ -906,5 +928,76 @@ mod tests {
                 total_targets: 2,
             }]
         );
+    }
+
+    #[test]
+    fn observed_cleanup_reports_targets_that_disappeared() {
+        let session = preview_session();
+        let checker = free_checker();
+        let mut store = ObservedStore::new();
+        store.skipped_targets = 1;
+        let mut observer = RecordingObserver::default();
+
+        let outcome =
+            backup_selected_leftovers_observed_with(&session, &checker, &store, &mut observer)
+                .expect("cleanup with a vanished target");
+
+        assert_eq!(
+            outcome,
+            CleanupOutcome::Completed {
+                manifest: store.fake.manifest.clone(),
+                skipped_targets: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn observed_cleanup_succeeds_when_every_target_is_gone() {
+        struct NothingLeftStore(FakeStore);
+
+        impl BackupStore for NothingLeftStore {
+            fn root(&self) -> &Path {
+                self.0.root()
+            }
+
+            fn backup(&self, _request: &BackupRequest) -> Result<BackupRunOutcome, PlatformError> {
+                Ok(BackupRunOutcome::NothingToDo)
+            }
+
+            fn list_backups(&self) -> Result<Vec<BackupSummary>, PlatformError> {
+                self.0.list_backups()
+            }
+
+            fn load_manifest(&self, backup_id: &str) -> Result<BackupManifest, PlatformError> {
+                self.0.load_manifest(backup_id)
+            }
+
+            fn prepare_restore(&self, backup_id: &str) -> Result<RestorePlan, PlatformError> {
+                self.0.prepare_restore(backup_id)
+            }
+
+            fn restore(
+                &self,
+                backup_id: &str,
+                overwrite_existing: bool,
+            ) -> Result<RestoreReport, PlatformError> {
+                self.0.restore(backup_id, overwrite_existing)
+            }
+
+            fn delete_backup(&self, backup_id: &str) -> Result<(), PlatformError> {
+                self.0.delete_backup(backup_id)
+            }
+        }
+
+        let session = preview_session();
+        let checker = free_checker();
+        let store = NothingLeftStore(FakeStore::new());
+        let mut observer = RecordingObserver::default();
+
+        let outcome =
+            backup_selected_leftovers_observed_with(&session, &checker, &store, &mut observer)
+                .expect("cleanup with every target gone");
+
+        assert_eq!(outcome, CleanupOutcome::NothingToDo);
     }
 }

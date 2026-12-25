@@ -100,8 +100,6 @@ pub enum PlatformError {
     BackupRootUnavailable,
     #[error("the backup request is invalid")]
     BackupInvalidRequest,
-    #[error("the backup target is missing")]
-    BackupTargetMissing,
     #[error("the backup target is invalid, protected, or contains a reparse point")]
     BackupUnsafeTarget,
     #[error("the requested backup was not found")]
