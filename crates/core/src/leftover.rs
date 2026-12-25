@@ -1,6 +1,6 @@
 //! Pure leftover rules, snapshot planning and before/after evaluation.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -12,6 +12,10 @@ use crate::snapshot::{
 use crate::windows_path::{NormalizedPath, WindowsPathError};
 
 pub const UNINSTALL_REGISTRY_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
+/// Application id used by reports produced by a global leftover scan.
+pub const GLOBAL_SCAN_APP_ID: &str = "global";
+/// Application name used by reports produced by a global leftover scan.
+pub const GLOBAL_SCAN_APP_NAME: &str = "Global scan";
 
 /// Standard Windows locations used to decide what may be cleaned automatically.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -444,6 +448,374 @@ pub fn build_registry_scan_plan(
     );
     add_name_match_roots(&mut plan, key_name, locations);
     plan
+}
+
+/// Directory roots probed by a global leftover scan, in deterministic order.
+pub fn global_scan_roots(locations: &SystemLocations) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for root in [&locations.program_files, &locations.program_files_x86]
+        .into_iter()
+        .flatten()
+    {
+        push_unique_root(&mut roots, root.clone());
+    }
+    if let Some(local) = &locations.local_app_data {
+        push_unique_root(&mut roots, local.join("Programs"));
+        push_unique_root(&mut roots, local.clone());
+    }
+    for root in [&locations.roaming_app_data, &locations.program_data]
+        .into_iter()
+        .flatten()
+    {
+        push_unique_root(&mut roots, root.clone());
+    }
+    roots
+}
+
+fn push_unique_root(roots: &mut Vec<PathBuf>, root: PathBuf) {
+    if roots.iter().any(|existing| existing == &root) {
+        return;
+    }
+    roots.push(root);
+}
+
+/// Pick folder names discovered on this PC that do not belong to an installed
+/// app or a known system container, sorted case-insensitively and deduplicated.
+pub fn select_global_scan_names(installed: &[InstalledApp], discovered: &[String]) -> Vec<String> {
+    let installed_tokens: Vec<HashSet<String>> = installed
+        .iter()
+        .map(installed_app_tokens)
+        .filter(|tokens| !tokens.is_empty())
+        .collect();
+    let mut names = BTreeMap::new();
+    for raw in discovered {
+        let name = raw.trim();
+        if is_global_scan_ignored_name(name) || is_owned_by_installed_apps(name, &installed_tokens)
+        {
+            continue;
+        }
+        names
+            .entry(name.to_lowercase())
+            .or_insert_with(|| name.to_string());
+    }
+    names.into_values().collect()
+}
+
+/// Build a best-effort plan for folder names that look like leftovers of apps
+/// that are no longer installed. Every candidate is a name match.
+pub fn build_global_scan_plan(
+    installed: &[InstalledApp],
+    discovered: &[String],
+    locations: &SystemLocations,
+) -> SnapshotPlan {
+    let mut plan = SnapshotPlan::default();
+    for name in select_global_scan_names(installed, discovered) {
+        let name_plan = build_name_scan_plan(&name, locations);
+        for root in name_plan.paths {
+            add_path_root(&mut plan, root.path, root.source, root.ownership, locations);
+        }
+        for root in name_plan.registry {
+            add_registry_root(&mut plan, root.key, root.source, root.ownership);
+        }
+    }
+    plan
+}
+
+fn is_global_scan_ignored_name(name: &str) -> bool {
+    if !is_guessable_folder_name(name) {
+        return true;
+    }
+    let trimmed = name.trim();
+    if trimmed.starts_with('$')
+        || trimmed.starts_with('.')
+        || trimmed
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("s-1-"))
+        || is_guid_like(trimmed)
+    {
+        return true;
+    }
+    let compact = compact_name(trimmed);
+    if compact.is_empty() {
+        return true;
+    }
+    matches!(
+        compact.as_str(),
+        "commonfiles"
+            | "windowsapps"
+            | "modifiablewindowsapps"
+            | "windowsnt"
+            | "windowsdefender"
+            | "windowsdefenderadvancedthreatprotection"
+            | "windowsmail"
+            | "windowsmediaplayer"
+            | "windowsmultimediaplatform"
+            | "windowsphotoviewer"
+            | "windowsportabledevices"
+            | "windowssecurity"
+            | "windowssidebar"
+            | "windowssync"
+            | "windowspowershell"
+            | "windowskits"
+            | "windowsmessagingsubsystem"
+            | "windowsholographic"
+            | "windowsholographicdevices"
+            | "windowsmasterstore"
+            | "windowsupdate"
+            | "referenceassemblies"
+            | "msbuild"
+            | "dotnet"
+            | "internetexplorer"
+            | "microsoft"
+            | "microsoftoffice"
+            | "microsoftnet"
+            | "microsoftshared"
+            | "msecache"
+            | "xboxgames"
+            | "applicationverifier"
+            | "softwaredistribution"
+            | "packagemanagement"
+            | "packagecache"
+            | "packages"
+            | "programs"
+            | "publishers"
+            | "placeholdertilelogofolder"
+            | "tiledatalayer"
+            | "virtualstore"
+            | "connecteddevicesplatform"
+            | "comms"
+            | "crashdumps"
+            | "d3dscache"
+            | "elevateddiagnostics"
+            | "fontcache"
+            | "iconcache"
+            | "inetcache"
+            | "inetcookies"
+            | "applicationdata"
+            | "history"
+            | "temporaryinternetfiles"
+            | "desktop"
+            | "documents"
+            | "downloads"
+            | "favorites"
+            | "links"
+            | "music"
+            | "pictures"
+            | "savedgames"
+            | "searches"
+            | "videos"
+            | "onedrive"
+            | "usoprivate"
+            | "usoshared"
+            | "windows"
+            | "temp"
+            | "tmp"
+            | "system"
+            | "system32"
+            | "syswow64"
+            | "unis"
+            | "programdata"
+            | "programfiles"
+            | "programfilesx86"
+            | "appdata"
+            | "local"
+            | "roaming"
+            | "wow6432node"
+    )
+}
+
+fn is_guid_like(name: &str) -> bool {
+    let trimmed = name.trim();
+    let core = trimmed
+        .strip_prefix('{')
+        .and_then(|value| value.strip_suffix('}'))
+        .unwrap_or(trimmed);
+    core.len() == 36
+        && core.chars().enumerate().all(|(index, ch)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                ch == '-'
+            } else {
+                ch.is_ascii_hexdigit()
+            }
+        })
+}
+
+fn is_owned_by_installed_apps(name: &str, installed_tokens: &[HashSet<String>]) -> bool {
+    let tokens = name_tokens(name);
+    if tokens.is_empty() {
+        return true;
+    }
+    installed_tokens
+        .iter()
+        .any(|owned| tokens.iter().all(|token| owned.contains(token)))
+}
+
+fn installed_app_tokens(app: &InstalledApp) -> HashSet<String> {
+    let mut tokens = name_tokens(&app.name);
+    if let Some(publisher) = &app.publisher {
+        tokens.extend(name_tokens(publisher));
+    }
+    if let Some(location) = &app.install_location {
+        for component in location.components() {
+            if let std::path::Component::Normal(part) = component
+                && let Some(part) = part.to_str()
+            {
+                tokens.extend(name_tokens(part));
+            }
+        }
+    }
+    if let AppSource::Registry { key, .. } = &app.source {
+        tokens.extend(name_tokens(key));
+    }
+    tokens
+}
+
+fn name_tokens(value: &str) -> HashSet<String> {
+    value
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .map(str::to_lowercase)
+        .filter(|token| token.chars().count() >= 2 && !is_generic_name_token(token))
+        .collect()
+}
+
+fn compact_name(value: &str) -> String {
+    value
+        .chars()
+        .filter(|ch| ch.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn is_generic_name_token(token: &str) -> bool {
+    matches!(
+        token,
+        "app"
+            | "apps"
+            | "application"
+            | "applications"
+            | "program"
+            | "programs"
+            | "software"
+            | "system"
+            | "systems"
+            | "windows"
+            | "window"
+            | "win"
+            | "win32"
+            | "win64"
+            | "x86"
+            | "x64"
+            | "file"
+            | "files"
+            | "common"
+            | "local"
+            | "roaming"
+            | "appdata"
+            | "programdata"
+            | "programfiles"
+            | "users"
+            | "user"
+            | "public"
+            | "default"
+            | "desktop"
+            | "documents"
+            | "downloads"
+            | "music"
+            | "pictures"
+            | "videos"
+            | "the"
+            | "and"
+            | "for"
+            | "with"
+            | "of"
+            | "from"
+            | "inc"
+            | "incorporated"
+            | "corp"
+            | "corporation"
+            | "co"
+            | "company"
+            | "ltd"
+            | "limited"
+            | "llc"
+            | "gmbh"
+            | "plc"
+            | "ag"
+            | "sa"
+            | "srl"
+            | "bv"
+            | "pty"
+            | "technologies"
+            | "technology"
+            | "tech"
+            | "labs"
+            | "lab"
+            | "studio"
+            | "studios"
+            | "group"
+            | "holdings"
+            | "international"
+            | "global"
+            | "solutions"
+            | "services"
+            | "service"
+            | "products"
+            | "product"
+            | "enterprise"
+            | "enterprises"
+            | "ventures"
+            | "partners"
+            | "media"
+            | "digital"
+            | "interactive"
+            | "entertainment"
+            | "games"
+            | "gaming"
+            | "network"
+            | "networks"
+            | "publishing"
+            | "publisher"
+            | "works"
+            | "productions"
+            | "consulting"
+            | "client"
+            | "server"
+            | "player"
+            | "viewer"
+            | "editor"
+            | "manager"
+            | "tool"
+            | "tools"
+            | "utility"
+            | "utilities"
+            | "suite"
+            | "pro"
+            | "professional"
+            | "premium"
+            | "ultimate"
+            | "standard"
+            | "edition"
+            | "version"
+            | "free"
+            | "trial"
+            | "beta"
+            | "alpha"
+            | "setup"
+            | "installer"
+            | "update"
+            | "updater"
+            | "portable"
+            | "online"
+            | "cloud"
+            | "web"
+            | "community"
+            | "classic"
+            | "plus"
+            | "home"
+            | "personal"
+            | "business"
+    )
 }
 
 fn add_name_match_install_roots(plan: &mut SnapshotPlan, name: &str, locations: &SystemLocations) {
@@ -2028,6 +2400,149 @@ mod tests {
                 .items
                 .iter()
                 .all(|item| item.reason == LeftoverReason::NameMatchRequiresReview)
+        );
+    }
+
+    #[test]
+    fn global_scan_selects_orphans_excluding_installed_and_system_names() {
+        let mut installed = app(
+            AppSource::Registry {
+                hive: RegistryHive::LocalMachine,
+                view: RegistryView::Registry64,
+                key: "Contoso Editor".to_string(),
+            },
+            Some(r"C:\Program Files\Contoso\Editor"),
+            "Contoso Editor",
+        );
+        installed.publisher = Some("Contoso Labs".to_string());
+        let mut other = app(
+            AppSource::Msi {
+                product_code: "{11111111-2222-3333-4444-555555555555}".to_string(),
+            },
+            None,
+            "Fabrikam Reader",
+        );
+        other.publisher = Some("Fabrikam".to_string());
+        let mut unicode = app(
+            AppSource::Msi {
+                product_code: "{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}".to_string(),
+            },
+            None,
+            "网易云音乐",
+        );
+        unicode.publisher = None;
+
+        let discovered = vec![
+            "Contoso".to_string(),
+            "Contoso Editor".to_string(),
+            "Fabrikam".to_string(),
+            "网易云音乐".to_string(),
+            "OldApp".to_string(),
+            "oldapp".to_string(),
+            "Common Files".to_string(),
+            "WindowsApps".to_string(),
+            "Microsoft".to_string(),
+            "Package Cache".to_string(),
+            "Temp".to_string(),
+            "unis".to_string(),
+            "$Recycle.Bin".to_string(),
+            "S-1-5-21-1".to_string(),
+            "{12345678-1234-1234-1234-123456789ABC}".to_string(),
+            "OldApp".to_string(),
+        ];
+
+        let names = select_global_scan_names(&[installed, other, unicode], &discovered);
+
+        assert_eq!(names, vec!["OldApp".to_string()]);
+    }
+
+    #[test]
+    fn global_scan_plan_uses_name_matches_for_orphan_names_only() {
+        let locations = locations();
+        let installed = app(
+            AppSource::Registry {
+                hive: RegistryHive::LocalMachine,
+                view: RegistryView::Registry64,
+                key: "Contoso".to_string(),
+            },
+            Some(r"C:\Program Files\Contoso"),
+            "Contoso",
+        );
+        let discovered = vec![
+            "Contoso".to_string(),
+            "OldApp".to_string(),
+            "Common Files".to_string(),
+        ];
+
+        let plan = build_global_scan_plan(&[installed], &discovered, &locations);
+
+        assert!(
+            plan.paths
+                .iter()
+                .all(|root| root.ownership == OwnershipEvidence::NameMatch)
+        );
+        assert!(
+            plan.registry
+                .iter()
+                .all(|root| root.ownership == OwnershipEvidence::NameMatch)
+        );
+        assert!(
+            plan.paths
+                .iter()
+                .any(|root| root.path == Path::new(r"C:\Program Files\OldApp"))
+        );
+        assert!(plan.paths.iter().any(|root| {
+            root.path == Path::new(r"C:\Users\Contoso\AppData\Local\Programs\OldApp")
+        }));
+        assert!(
+            plan.paths
+                .iter()
+                .any(|root| root.path == Path::new(r"C:\Users\Contoso\AppData\Local\OldApp"))
+        );
+        assert!(
+            plan.paths
+                .iter()
+                .any(|root| { root.path == Path::new(r"C:\Users\Contoso\AppData\Roaming\OldApp") })
+        );
+        assert!(
+            plan.paths
+                .iter()
+                .any(|root| root.path == Path::new(r"C:\ProgramData\OldApp"))
+        );
+        assert!(plan.paths.iter().any(|root| {
+            root.source == LeftoverSource::Shortcut && root.path.ends_with("OldApp.lnk")
+        }));
+        assert!(
+            plan.registry
+                .iter()
+                .any(|root| root.key.path == r"Software\OldApp")
+        );
+        assert!(
+            plan.paths
+                .iter()
+                .all(|root| !root.path.ends_with("Contoso"))
+        );
+        assert!(
+            plan.registry
+                .iter()
+                .all(|root| !root.key.path.ends_with(r"\Contoso"))
+        );
+    }
+
+    #[test]
+    fn global_scan_roots_cover_install_and_app_data_locations() {
+        let locations = locations();
+        let roots = global_scan_roots(&locations);
+        assert_eq!(
+            roots,
+            vec![
+                PathBuf::from(r"C:\Program Files"),
+                PathBuf::from(r"C:\Program Files (x86)"),
+                PathBuf::from(r"C:\Users\Contoso\AppData\Local\Programs"),
+                PathBuf::from(r"C:\Users\Contoso\AppData\Local"),
+                PathBuf::from(r"C:\Users\Contoso\AppData\Roaming"),
+                PathBuf::from(r"C:\ProgramData"),
+            ]
         );
     }
 }

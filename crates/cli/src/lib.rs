@@ -10,7 +10,7 @@ use serde::Serialize;
 use unis_app::{
     AppError, CleanupMode, CleanupOutcome, LeftoverPreviewSession, LeftoverSnapshotSession,
     backup_selected_leftovers, delete_selected_leftovers, execute_uninstall, plan_uninstall,
-    prepare_restore, resolve_target, restore_backup, scan_leftovers,
+    prepare_restore, resolve_target, restore_backup, scan_global_leftovers, scan_leftovers,
     scan_leftovers_after_uninstall, scan_leftovers_by_target, try_capture_leftover_session,
 };
 use unis_core::{
@@ -89,8 +89,11 @@ pub enum Command {
     },
     /// Scan for leftovers of an application.
     Scan {
-        /// Application id or name.
-        target: String,
+        /// Application id or exact name.
+        target: Option<String>,
+        /// Scan this PC's allowed install and app data folders for leftovers of uninstalled apps.
+        #[arg(long, conflicts_with = "target")]
+        global: bool,
         /// Also select leftover items that need review.
         #[arg(long)]
         include_review: bool,
@@ -143,6 +146,10 @@ trait CliBackend {
     }
 
     fn scan(&self, target: &str) -> Result<LeftoverPreviewSession, AppError>;
+
+    fn scan_global(&self) -> Result<LeftoverPreviewSession, AppError> {
+        Err(AppError::Platform(PlatformError::Unsupported))
+    }
 
     fn clean(
         &self,
@@ -214,6 +221,10 @@ impl CliBackend for RealBackend {
             Err(AppError::TargetNotFound(_)) => scan_leftovers_by_target(target),
             Err(error) => Err(error),
         }
+    }
+
+    fn scan_global(&self) -> Result<LeftoverPreviewSession, AppError> {
+        scan_global_leftovers()
     }
 
     fn clean(
@@ -391,18 +402,36 @@ fn run_cli(cli: Cli, backend: &dyn CliBackend, io: &mut CliIo<'_>) -> anyhow::Re
         }
         Command::Scan {
             target,
+            global,
             include_review,
             yes,
             no_backup,
             dry_run,
             json,
         } => {
+            if global && target.is_some() {
+                bail!("--global cannot be combined with a target");
+            }
+            if !global && target.is_none() {
+                bail!(
+                    "a target is required; pass an application name or registry identifier, or use `unis scan --global` to scan this PC"
+                );
+            }
+            let scope = if global {
+                "this PC".to_string()
+            } else {
+                target.clone().unwrap_or_default()
+            };
             let mode = if no_backup {
                 CleanupMode::Permanent
             } else {
                 CleanupMode::Backup
             };
-            let mut session = backend.scan(&target)?;
+            let mut session = if global {
+                backend.scan_global()?
+            } else {
+                backend.scan(&scope)?
+            };
             if include_review {
                 let review_keys: Vec<String> = session
                     .preview()
@@ -429,7 +458,7 @@ fn run_cli(cli: Cli, backend: &dyn CliBackend, io: &mut CliIo<'_>) -> anyhow::Re
                 } else if dry_run {
                     writeln!(io.output, "Dry run: nothing would be cleaned.")?;
                 } else if session.preview().is_empty() {
-                    writeln!(io.output, "No leftovers found for {target}.")?;
+                    writeln!(io.output, "No leftovers found for {scope}.")?;
                 } else {
                     writeln!(
                         io.output,
@@ -1805,6 +1834,22 @@ mod tests {
         LeftoverPreviewSession::from_report(&preview_report())
     }
 
+    fn global_preview_session() -> LeftoverPreviewSession {
+        LeftoverPreviewSession::from_report(&LeftoverReport {
+            app_id: unis_core::GLOBAL_SCAN_APP_ID.to_string(),
+            app_name: unis_core::GLOBAL_SCAN_APP_NAME.to_string(),
+            items: vec![classified(
+                fs(r"C:\Program Files\OldApp"),
+                LeftoverClass::NeedsReview,
+                LeftoverSource::InstallLocation,
+                OwnershipEvidence::NameMatch,
+                LeftoverReason::NameMatchRequiresReview,
+                Some(128),
+            )],
+            diff: None,
+        })
+    }
+
     fn preview_session_with_diff() -> LeftoverPreviewSession {
         let mut report = preview_report();
         report.diff = Some(SnapshotDiff::default());
@@ -1876,6 +1921,7 @@ mod tests {
         plan: RestorePlan,
         report: RestoreReport,
         outcome: RefCell<CleanupOutcome>,
+        scanned: RefCell<Vec<String>>,
         cleaned: RefCell<Vec<LeftoverPreviewSession>>,
         modes: RefCell<Vec<CleanupMode>>,
         restored: RefCell<Vec<(String, bool)>>,
@@ -1912,6 +1958,7 @@ mod tests {
                     manifest: manifest.clone(),
                     skipped_targets: 0,
                 }),
+                scanned: RefCell::new(Vec::new()),
                 cleaned: RefCell::new(Vec::new()),
                 modes: RefCell::new(Vec::new()),
                 restored: RefCell::new(Vec::new()),
@@ -1938,6 +1985,12 @@ mod tests {
         }
 
         fn scan(&self, _target: &str) -> Result<LeftoverPreviewSession, AppError> {
+            self.scanned.borrow_mut().push(format!("scan:{_target}"));
+            Ok(self.session.clone())
+        }
+
+        fn scan_global(&self) -> Result<LeftoverPreviewSession, AppError> {
+            self.scanned.borrow_mut().push("scan_global".to_string());
             Ok(self.session.clone())
         }
 
@@ -1984,13 +2037,15 @@ mod tests {
         ]) {
             Command::Scan {
                 target,
+                global,
                 include_review,
                 yes,
                 no_backup,
                 dry_run,
                 json,
             } => {
-                assert_eq!(target, "Contoso App");
+                assert_eq!(target.as_deref(), Some("Contoso App"));
+                assert!(!global);
                 assert!(include_review);
                 assert!(yes);
                 assert!(no_backup);
@@ -1999,6 +2054,21 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+        match parse_command(&["scan", "--global", "--include-review"]) {
+            Command::Scan {
+                target,
+                global,
+                include_review,
+                ..
+            } => {
+                assert!(target.is_none());
+                assert!(global);
+                assert!(include_review);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(Cli::try_parse_from(["unis", "scan"]).is_ok());
+        assert!(Cli::try_parse_from(["unis", "scan", "Contoso App", "--global"]).is_err());
         match parse_command(&[
             "restore",
             "1700000000-contoso",
@@ -2255,6 +2325,68 @@ mod tests {
         let (result, output, _) = execute(&["scan", "Contoso"], &backend, "", false);
         assert_eq!(result.expect("exit code"), 0);
         assert!(output.contains("--include-review"));
+        assert!(backend.cleaned.borrow().is_empty());
+    }
+
+    #[test]
+    fn scan_global_uses_global_backend_and_requires_explicit_review_selection() {
+        let mut backend = FakeServiceBackend::new();
+        backend.session = global_preview_session();
+
+        let (result, output, _) = execute(&["scan", "--global", "--json"], &backend, "", false);
+        assert_eq!(result.expect("exit code"), 0);
+        assert_eq!(*backend.scanned.borrow(), vec!["scan_global".to_string()]);
+        let value: serde_json::Value = serde_json::from_str(&output).expect("json");
+        assert_eq!(value["preview"]["app_id"], "global");
+        assert_eq!(value["preview"]["app_name"], "Global scan");
+        assert_eq!(value["selection"]["selected_count"], 0);
+        assert!(backend.cleaned.borrow().is_empty());
+
+        let (result, output, _) = execute(&["scan", "--global"], &backend, "", false);
+        assert_eq!(result.expect("exit code"), 0);
+        assert!(output.contains("--include-review"));
+        assert!(backend.cleaned.borrow().is_empty());
+
+        let (result, output, _) = execute(
+            &[
+                "scan",
+                "--global",
+                "--include-review",
+                "--dry-run",
+                "--json",
+            ],
+            &backend,
+            "",
+            false,
+        );
+        assert_eq!(result.expect("exit code"), 0);
+        let value: serde_json::Value = serde_json::from_str(&output).expect("json");
+        assert_eq!(value["selection"]["selected_count"], 1);
+        assert_eq!(value["dry_run"], true);
+        assert!(backend.cleaned.borrow().is_empty());
+    }
+
+    #[test]
+    fn scan_global_reports_empty_result_and_requires_target_without_flag() {
+        let mut backend = FakeServiceBackend::new();
+        backend.session = LeftoverPreviewSession::from_report(&LeftoverReport {
+            app_id: unis_core::GLOBAL_SCAN_APP_ID.to_string(),
+            app_name: unis_core::GLOBAL_SCAN_APP_NAME.to_string(),
+            items: Vec::new(),
+            diff: None,
+        });
+
+        let (result, output, error) = execute(&["scan", "--global"], &backend, "", false);
+        assert_eq!(result.expect("exit code"), 0);
+        assert!(
+            output.contains("No leftovers found for this PC."),
+            "{output}"
+        );
+        assert!(error.contains("Global scan"), "{error}");
+
+        let (result, _, _) = execute(&["scan"], &backend, "", false);
+        let message = result.expect_err("missing target").to_string();
+        assert!(message.contains("--global"), "{message}");
         assert!(backend.cleaned.borrow().is_empty());
     }
 

@@ -1,13 +1,16 @@
 //! Application-level snapshot capture and leftover evaluation.
 
 use unis_core::{
-    InstalledApp, LeftoverCandidate, LeftoverPreview, LeftoverReport, LeftoverSelection,
-    LeftoverSelectionError, LeftoverSelectionSummary, LeftoverTarget, SnapshotDiff, SnapshotPlan,
-    SystemLocations, UninstallSnapshot, build_name_scan_plan, build_registry_scan_plan,
-    build_snapshot_plan, evaluate_leftover_plan, evaluate_leftover_snapshots,
-    parse_registry_app_id,
+    GLOBAL_SCAN_APP_ID, GLOBAL_SCAN_APP_NAME, InstalledApp, LeftoverCandidate, LeftoverPreview,
+    LeftoverReport, LeftoverSelection, LeftoverSelectionError, LeftoverSelectionSummary,
+    LeftoverTarget, SnapshotDiff, SnapshotPlan, SystemLocations, UninstallSnapshot,
+    build_global_scan_plan, build_name_scan_plan, build_registry_scan_plan, build_snapshot_plan,
+    evaluate_leftover_plan, evaluate_leftover_snapshots, global_scan_roots, parse_registry_app_id,
 };
-use unis_platform::{SnapshotSource, WindowsSnapshotSource, current_system_locations};
+use unis_platform::{
+    LeftoverLocationDiscovery, SnapshotSource, WindowsLeftoverLocationDiscovery,
+    WindowsSnapshotSource, current_system_locations,
+};
 
 use crate::AppError;
 
@@ -280,10 +283,53 @@ pub fn scan_leftovers_by_target_with(
     Ok(LeftoverPreviewSession::from_report(&report))
 }
 
+/// Scan allowed install and app data locations on this PC for leftovers of
+/// applications that are no longer installed.
+pub fn scan_global_leftovers() -> Result<LeftoverPreviewSession, AppError> {
+    let installed = crate::list_installed()?;
+    let locations = current_system_locations();
+    scan_global_leftovers_with(
+        &installed,
+        &locations,
+        &WindowsLeftoverLocationDiscovery::new(),
+        &WindowsSnapshotSource::new(),
+    )
+}
+
+/// Run a global leftover scan with injected installed apps, locations, folder
+/// discovery, and snapshot capture.
+pub fn scan_global_leftovers_with(
+    installed: &[InstalledApp],
+    locations: &SystemLocations,
+    discovery: &(impl LeftoverLocationDiscovery + ?Sized),
+    snapshotter: &(impl SnapshotSource + ?Sized),
+) -> Result<LeftoverPreviewSession, AppError> {
+    let mut discovered = Vec::new();
+    for root in global_scan_roots(locations) {
+        discovered.extend(discovery.child_directories(&root)?);
+    }
+    let plan = build_global_scan_plan(installed, &discovered, locations);
+    let snapshot = if plan.is_empty() {
+        UninstallSnapshot::default()
+    } else {
+        snapshotter.capture(&plan)?
+    };
+    let report = evaluate_leftover_plan(
+        GLOBAL_SCAN_APP_ID,
+        GLOBAL_SCAN_APP_NAME,
+        &plan,
+        locations,
+        None,
+        &snapshot,
+        &[],
+    );
+    Ok(LeftoverPreviewSession::from_report(&report))
+}
+
 #[cfg(test)]
 mod tests {
-    use std::collections::VecDeque;
-    use std::path::PathBuf;
+    use std::collections::{HashMap, VecDeque};
+    use std::path::{Path, PathBuf};
 
     use parking_lot::Mutex;
     use unis_core::{
@@ -292,7 +338,7 @@ mod tests {
         LeftoverSource, LeftoverTarget, NormalizedPath, OwnershipEvidence, PathFacts, RegistryHive,
         RegistrySnapshotEntry, RegistryView, SnapshotTimestamp,
     };
-    use unis_platform::{PlatformError, SnapshotSource};
+    use unis_platform::{LeftoverLocationDiscovery, PlatformError, SnapshotSource};
 
     use super::*;
 
@@ -900,5 +946,194 @@ mod tests {
         assert!(!refreshed.selection().is_selected(&key(protected)));
         assert!(refreshed.preview().item(&key(gone_review)).is_none());
         assert_eq!(refreshed.summary().selected_count, 3);
+    }
+
+    struct FakeDiscovery {
+        directories: HashMap<PathBuf, Vec<String>>,
+        fail: bool,
+    }
+
+    impl LeftoverLocationDiscovery for FakeDiscovery {
+        fn child_directories(&self, root: &Path) -> Result<Vec<String>, PlatformError> {
+            if self.fail {
+                return Err(PlatformError::LeftoverDiscoveryIo);
+            }
+            Ok(self.directories.get(root).cloned().unwrap_or_default())
+        }
+    }
+
+    #[test]
+    fn global_scan_finds_orphan_names_and_excludes_installed_and_system_folders() {
+        let locations = locations();
+        let mut installed = app();
+        installed.name = "Contoso Editor".to_string();
+        installed.publisher = Some("Contoso Labs".to_string());
+        installed.install_location = Some(PathBuf::from(r"C:\Program Files\Contoso"));
+        let mut reader = app();
+        reader.name = "Fabrikam Reader".to_string();
+        reader.publisher = Some("Fabrikam".to_string());
+        reader.install_location = None;
+        reader.source = AppSource::Msi {
+            product_code: "{11111111-2222-3333-4444-555555555555}".to_string(),
+        };
+        let discovery = FakeDiscovery {
+            directories: HashMap::from([
+                (
+                    PathBuf::from(r"C:\Program Files"),
+                    vec![
+                        "Contoso".to_string(),
+                        "Fabrikam".to_string(),
+                        "OldApp".to_string(),
+                        "Common Files".to_string(),
+                    ],
+                ),
+                (
+                    PathBuf::from(r"C:\Program Files (x86)"),
+                    vec!["OldApp".to_string()],
+                ),
+                (
+                    PathBuf::from(r"C:\Users\Contoso\AppData\Local\Programs"),
+                    vec!["oldapp".to_string()],
+                ),
+                (
+                    PathBuf::from(r"C:\Users\Contoso\AppData\Local"),
+                    vec![
+                        "OldApp".to_string(),
+                        "Microsoft".to_string(),
+                        "Packages".to_string(),
+                        "Temp".to_string(),
+                        "unis".to_string(),
+                    ],
+                ),
+                (
+                    PathBuf::from(r"C:\Users\Contoso\AppData\Roaming"),
+                    vec!["OldApp".to_string(), "Microsoft".to_string()],
+                ),
+                (
+                    PathBuf::from(r"C:\ProgramData"),
+                    vec![
+                        "OldApp".to_string(),
+                        "Package Cache".to_string(),
+                        "Microsoft".to_string(),
+                    ],
+                ),
+            ]),
+            fail: false,
+        };
+        let mut snapshot = UninstallSnapshot::default();
+        for path in [
+            r"C:\Program Files\OldApp",
+            r"C:\Program Files (x86)\OldApp",
+            r"C:\Users\Contoso\AppData\Local\Programs\OldApp",
+            r"C:\Users\Contoso\AppData\Local\OldApp",
+            r"C:\Users\Contoso\AppData\Roaming\OldApp",
+            r"C:\ProgramData\OldApp",
+        ] {
+            let item = entry(path, "root", false);
+            snapshot.files.insert(item.normalized_path.clone(), item);
+        }
+        let software_key = RegistrySnapshotEntry::key(
+            RegistryHive::CurrentUser,
+            RegistryView::Registry64,
+            r"Software\OldApp",
+        );
+        snapshot
+            .registry
+            .insert(software_key.id().expect("id"), software_key);
+        let snapshotter = FakeSnapshotter::with_snapshot(snapshot);
+
+        let session =
+            scan_global_leftovers_with(&[installed, reader], &locations, &discovery, &snapshotter)
+                .expect("global scan");
+
+        assert_eq!(session.preview().app_id, GLOBAL_SCAN_APP_ID);
+        assert_eq!(session.preview().app_name, GLOBAL_SCAN_APP_NAME);
+        assert_eq!(session.summary().selected_count, 0);
+        assert_eq!(session.preview().counts().safe_to_clean, 0);
+        assert_eq!(session.preview().counts().needs_review, 7);
+        let targets: Vec<_> = session
+            .preview()
+            .items
+            .iter()
+            .map(|item| item.target.clone())
+            .collect();
+        for path in [
+            r"C:\Program Files\OldApp",
+            r"C:\Program Files (x86)\OldApp",
+            r"C:\Users\Contoso\AppData\Local\Programs\OldApp",
+            r"C:\Users\Contoso\AppData\Local\OldApp",
+            r"C:\Users\Contoso\AppData\Roaming\OldApp",
+            r"C:\ProgramData\OldApp",
+        ] {
+            assert!(targets.contains(&LeftoverTarget::FileSystem(PathBuf::from(path))));
+        }
+        assert!(targets.iter().any(|target| {
+            matches!(target, LeftoverTarget::RegistryKey(key) if key.path == r"Software\OldApp")
+        }));
+        assert!(!targets.iter().any(|target| {
+            matches!(
+                target,
+                LeftoverTarget::FileSystem(path)
+                    if path.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
+                        matches!(
+                            name,
+                            "Contoso"
+                                | "Fabrikam"
+                                | "Microsoft"
+                                | "Packages"
+                                | "Temp"
+                                | "Common Files"
+                                | "Package Cache"
+                                | "unis"
+                        )
+                    })
+            )
+        }));
+        let plan = &snapshotter.plans.lock()[0];
+        assert!(
+            plan.paths
+                .iter()
+                .any(|root| root.path == Path::new(r"C:\Program Files\OldApp"))
+        );
+        assert!(
+            plan.paths
+                .iter()
+                .all(|root| !root.path.ends_with("Contoso") && !root.path.ends_with("Fabrikam"))
+        );
+    }
+
+    #[test]
+    fn global_scan_with_only_installed_apps_skips_snapshot_capture() {
+        let discovery = FakeDiscovery {
+            directories: HashMap::from([(
+                PathBuf::from(r"C:\Program Files"),
+                vec!["Contoso".to_string(), "Microsoft".to_string()],
+            )]),
+            fail: false,
+        };
+        let snapshotter = FakeSnapshotter::failing(PlatformError::SnapshotTooLarge);
+
+        let session = scan_global_leftovers_with(&[app()], &locations(), &discovery, &snapshotter)
+            .expect("empty global scan");
+
+        assert!(session.preview().is_empty());
+        assert!(snapshotter.plans.lock().is_empty());
+    }
+
+    #[test]
+    fn global_scan_propagates_discovery_failure() {
+        let discovery = FakeDiscovery {
+            directories: HashMap::new(),
+            fail: true,
+        };
+        let snapshotter = FakeSnapshotter::with_snapshot(UninstallSnapshot::default());
+
+        let error = scan_global_leftovers_with(&[], &locations(), &discovery, &snapshotter)
+            .expect_err("discovery error");
+
+        assert!(matches!(
+            error,
+            AppError::Platform(PlatformError::LeftoverDiscoveryIo)
+        ));
     }
 }

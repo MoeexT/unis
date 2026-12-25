@@ -30,11 +30,12 @@ pub use inventory::{
     sort_app_indices,
 };
 pub use leftover::{
-    ClassifiedLeftover, LeftoverCandidate, LeftoverClass, LeftoverReason, LeftoverReport,
-    LeftoverSource, LeftoverTarget, OwnershipEvidence, PathFacts, PathSnapshotRoot,
-    RegistrySnapshotRoot, SnapshotPlan, SystemLocations, UNINSTALL_REGISTRY_PATH,
-    build_name_scan_plan, build_registry_scan_plan, build_snapshot_plan, classify_leftover,
-    evaluate_leftover_plan, evaluate_leftover_snapshots,
+    ClassifiedLeftover, GLOBAL_SCAN_APP_ID, GLOBAL_SCAN_APP_NAME, LeftoverCandidate, LeftoverClass,
+    LeftoverReason, LeftoverReport, LeftoverSource, LeftoverTarget, OwnershipEvidence, PathFacts,
+    PathSnapshotRoot, RegistrySnapshotRoot, SnapshotPlan, SystemLocations, UNINSTALL_REGISTRY_PATH,
+    build_global_scan_plan, build_name_scan_plan, build_registry_scan_plan, build_snapshot_plan,
+    classify_leftover, evaluate_leftover_plan, evaluate_leftover_snapshots, global_scan_roots,
+    select_global_scan_names,
 };
 pub use leftover_preview::{
     LeftoverCounts, LeftoverPreview, LeftoverPreviewItem, LeftoverSelection,

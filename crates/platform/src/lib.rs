@@ -4,6 +4,7 @@
 //! only `PlatformError::Unsupported` so shared crates can still be checked.
 
 pub mod backup;
+pub mod discovery;
 pub mod elevation;
 pub mod icons;
 pub mod locations;
@@ -21,6 +22,7 @@ pub use backup::{
     DirectDeleteStore, NoopBackupObserver, NoopDirectDeleteObserver, RestorePlan, RestorePlanItem,
     RestoreReport, WindowsBackupStore, backup_root_with, default_backup_root,
 };
+pub use discovery::{LeftoverLocationDiscovery, WindowsLeftoverLocationDiscovery};
 pub use elevation::{
     ElevatedRunOutcome, ElevationBroker, PendingElevationFiles, WindowsElevationBroker,
     create_elevation_request, create_elevation_request_in, ipc_directory, read_elevation_request,
@@ -93,6 +95,8 @@ pub enum PlatformError {
     SnapshotIo,
     #[error("the snapshot exceeded its safety limit")]
     SnapshotTooLarge,
+    #[error("leftover locations could not be read")]
+    LeftoverDiscoveryIo,
     #[error("a snapshot root is invalid or too broad")]
     SnapshotInvalidRoot,
     #[error("the snapshot contained data that could not be decoded safely")]

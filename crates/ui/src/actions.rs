@@ -47,6 +47,8 @@ pub trait AppActions: Send + Sync + 'static {
 
     fn scan_uninstalled_leftovers(&self, target: &str) -> Result<LeftoverPreviewSession, String>;
 
+    fn scan_global_leftovers(&self) -> Result<LeftoverPreviewSession, String>;
+
     fn clean_leftovers(
         &self,
         session: &LeftoverPreviewSession,
@@ -105,6 +107,10 @@ impl AppActions for SystemActions {
 
     fn scan_uninstalled_leftovers(&self, target: &str) -> Result<LeftoverPreviewSession, String> {
         unis_app::scan_leftovers_by_target(target).map_err(|error| error.to_string())
+    }
+
+    fn scan_global_leftovers(&self) -> Result<LeftoverPreviewSession, String> {
+        unis_app::scan_global_leftovers().map_err(|error| error.to_string())
     }
 
     fn clean_leftovers(

@@ -51,6 +51,7 @@ Backup is the default cleanup mode. Permanent deletion without a backup is avail
 - CLI `restore` validates the manifest, payload, target boundaries, and conflicts before any modification; when targets already exist without `--overwrite`, nothing is changed and exit code `183` is returned; `--dry-run` only outputs targets and conflicts.
 - Previews group items as "safe to clean / needs review / protected"; safe items are selected by default, needs-review items are not, and protected items cannot be selected.
 - Scanning an already-uninstalled app may derive file, shortcut, and registry candidates from the supplied name or registry id; every name-derived candidate remains "needs review" and requires explicit user selection before cleanup.
+- A global scan (`Scan this PC` in the GUI, `unis scan --global` in the CLI) only reads the names of top-level folders under the allow-listed install and app-data locations; it does not recurse, follow reparse points, or delete anything. Folder names owned by installed apps, known system containers, hidden or `$` items, GUIDs, and SIDs are excluded before planning. Each remaining name goes through the same name-match rules, so every discovered candidate stays "needs review" and is not selected by default. Registry entries and shortcuts are only found when their names match a discovered orphan folder name, so leftovers with no remaining folder are not discovered by the global scan and need an exact name scan instead.
 
 ## Permanent cleanup without backup
 

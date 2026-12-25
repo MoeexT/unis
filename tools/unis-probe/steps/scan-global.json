@@ -1,0 +1,35 @@
+{
+  "about": "Global leftover scan: open Scan leftovers, click Scan this PC, and verify the review-only preview of orphan folders found by the in-memory fake backend. Every item needs review, none is selected by default, and the preview explains where the results came from. The dialog also documents that typed names are matched exactly. Uses an in-memory fake backend; no real scan or cleanup runs.",
+  "window": [900, 560],
+  "fixture": "global-scan",
+  "steps": [
+    {
+      "wait": 300,
+      "inspect": "inventory",
+      "label": "ready",
+      "expect": { "selectedId": "contoso", "locale": "zh-CN" }
+    },
+    {
+      "control": { "click": "scan-uninstalled" },
+      "wait": 100,
+      "capture": "scan-dialog-zh-light"
+    },
+    {
+      "control": { "click": "scan-global" },
+      "wait": 300,
+      "capture": "leftover-global-preview-zh-light"
+    },
+    {
+      "inspect": "leftover",
+      "label": "global-preview",
+      "expect": {
+        "appName": "本机",
+        "counts": { "safe": 0, "review": 2, "protected": 0 },
+        "selectedCount": 0,
+        "selectedReview": 0,
+        "locale": "zh-CN",
+        "dark": false
+      }
+    }
+  ]
+}
