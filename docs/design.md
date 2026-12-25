@@ -32,7 +32,8 @@ Initial rules, expanded as the interface evolves. References: Argus's `docs/desi
 - Every flow is keyboard-completable: Up/Down selection, Enter opens details, Ctrl+F search, Delete uninstall (confirmation configurable), Esc closes dialogs.
 - The search box auto-focuses; IME input works and composition does not trigger shortcuts.
 - Uninstall and cleanup progress can be cancelled; after cancellation, state what step was reached and never pretend changes were rolled back.
-- Leftover items that no longer exist before cleanup are skipped; when all targets are gone, report nothing to clean without creating an empty backup or error.
+- Before cleaning, the leftover preview refreshes its scan with the same source (the post-uninstall comparison or the manual name lookup), keeps the user's checkbox choices for items that still exist, and drops vanished items from the preview. The cleanup confirmation then reflects only what remains; when nothing is left, show a calm informational notice instead of an error, and when only protected items remain, return to the refreshed preview. A refresh failure keeps the previous preview with a retryable warning and never starts cleanup.
+- Targets that disappear in the final moment after confirmation are still skipped; when all targets are gone, report nothing to clean without creating an empty backup or error.
 - The cleanup confirmation keeps **Back up selected items before cleaning** checked by default. Clearing it changes the explanation and confirm button to an irreversible permanent-delete action; progress and cancellation copy must state that deleted items cannot be restored.
 - **Scan leftovers** asks for an app name or registry identifier, supports submitting with Enter, and explains that name-derived candidates always need review.
 - Focus stays inside an open dialog and returns to the triggering control after close.

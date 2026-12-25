@@ -1,0 +1,36 @@
+{
+  "about": "Cleanup refresh: after a fake uninstall, select the needs-review leftover and click Clean selected. The refresh scan drops the install folder that no longer exists and keeps the user's choice for the remaining selected items, so the confirmation lists only what still exists. Uses an in-memory fake backend; no real uninstall, scan, or cleanup runs.",
+  "window": [900, 560],
+  "fixture": "uninstall-rescan",
+  "steps": [
+    {
+      "wait": 300,
+      "inspect": "inventory",
+      "label": "ready",
+      "expect": { "selectedId": "contoso", "locale": "zh-CN" }
+    },
+    {
+      "control": { "click": "uninstall-app" },
+      "wait": 100
+    },
+    {
+      "control": { "click": "uninstall-confirm" },
+      "wait": 300,
+      "capture": "leftovers-before-rescan-zh-light"
+    },
+    {
+      "control": { "click": "leftover-item-2" },
+      "wait": 100,
+      "capture": "leftovers-chosen-before-rescan-zh-light"
+    },
+    {
+      "control": { "click": "clean-leftovers" },
+      "wait": 100,
+      "capture": "leftover-rescan-zh-light"
+    },
+    {
+      "wait": 300,
+      "capture": "leftover-cleanup-confirm-after-rescan-zh-light"
+    }
+  ]
+}

@@ -77,6 +77,25 @@ impl LeftoverPreviewSession {
     pub fn selected_targets(&self) -> Vec<LeftoverTarget> {
         self.selection.selected_targets(&self.preview)
     }
+
+    /// Re-apply the user's choices to a refreshed scan. Items that are gone keep
+    /// nothing selected; items new to the refreshed scan keep their defaults.
+    pub fn preserve_selection_from(&mut self, previous: &Self) {
+        let choices: Vec<(String, bool)> = self
+            .preview
+            .items
+            .iter()
+            .filter(|item| item.is_selectable() && previous.preview.item(&item.key()).is_some())
+            .map(|item| {
+                let key = item.key();
+                let selected = previous.selection.is_selected(&key);
+                (key, selected)
+            })
+            .collect();
+        for (key, selected) in choices {
+            let _ = self.set_selected(&key, selected);
+        }
+    }
 }
 
 /// Build the snapshot plan using the current Windows known folders.
@@ -268,10 +287,10 @@ mod tests {
 
     use parking_lot::Mutex;
     use unis_core::{
-        AppSource, FilesystemKind, FilesystemSnapshotEntry, InstallScope, LeftoverCandidate,
-        LeftoverClass, LeftoverSelectionError, LeftoverSource, LeftoverTarget, NormalizedPath,
-        OwnershipEvidence, PathFacts, RegistryHive, RegistrySnapshotEntry, RegistryView,
-        SnapshotTimestamp,
+        AppSource, ClassifiedLeftover, FilesystemKind, FilesystemSnapshotEntry, InstallScope,
+        LeftoverCandidate, LeftoverClass, LeftoverReason, LeftoverReport, LeftoverSelectionError,
+        LeftoverSource, LeftoverTarget, NormalizedPath, OwnershipEvidence, PathFacts, RegistryHive,
+        RegistrySnapshotEntry, RegistryView, SnapshotTimestamp,
     };
     use unis_platform::{PlatformError, SnapshotSource};
 
@@ -797,5 +816,89 @@ mod tests {
             assert!(session.preview().is_empty());
         }
         assert!(snapshotter.plans.lock().is_empty());
+    }
+
+    #[test]
+    fn refreshed_scan_preserves_choices_for_items_that_still_exist() {
+        fn item(path: &str, class: LeftoverClass) -> ClassifiedLeftover {
+            let (ownership, reason, source) = match class {
+                LeftoverClass::SafeToClean => (
+                    OwnershipEvidence::RegisteredInstallLocation,
+                    LeftoverReason::RegisteredInstallLocation,
+                    LeftoverSource::InstallLocation,
+                ),
+                LeftoverClass::NeedsReview => (
+                    OwnershipEvidence::NameMatch,
+                    LeftoverReason::NameMatchRequiresReview,
+                    LeftoverSource::ApplicationData,
+                ),
+                LeftoverClass::Protected => (
+                    OwnershipEvidence::RegisteredInstallLocation,
+                    LeftoverReason::ReparsePoint,
+                    LeftoverSource::InstallLocation,
+                ),
+            };
+            ClassifiedLeftover {
+                candidate: LeftoverCandidate {
+                    target: LeftoverTarget::FileSystem(PathBuf::from(path)),
+                    source,
+                    ownership,
+                    path_facts: Some(PathFacts::default()),
+                },
+                classification: class,
+                reason,
+                observed_size_bytes: Some(1024),
+            }
+        }
+        fn session(items: Vec<ClassifiedLeftover>) -> LeftoverPreviewSession {
+            LeftoverPreviewSession::from_report(&LeftoverReport {
+                app_id: "contoso".to_string(),
+                app_name: "Contoso".to_string(),
+                items,
+                diff: None,
+            })
+        }
+        fn key(path: &str) -> String {
+            LeftoverTarget::FileSystem(PathBuf::from(path)).sort_key()
+        }
+        let keep = r"C:\Program Files\Contoso\keep";
+        let cleared = r"C:\Program Files\Contoso\cleared";
+        let review = r"C:\Users\Contoso\AppData\Local\Contoso";
+        let gone_review = r"C:\Users\Contoso\AppData\Roaming\Contoso";
+        let new_safe = r"C:\ProgramData\Contoso";
+        let protected = r"C:\Program Files\Contoso\link";
+
+        let mut previous = session(vec![
+            item(keep, LeftoverClass::SafeToClean),
+            item(cleared, LeftoverClass::SafeToClean),
+            item(review, LeftoverClass::NeedsReview),
+            item(gone_review, LeftoverClass::NeedsReview),
+        ]);
+        previous
+            .set_selected(&key(cleared), false)
+            .expect("deselect safe item");
+        previous
+            .set_selected(&key(review), true)
+            .expect("select review item");
+        previous
+            .set_selected(&key(gone_review), true)
+            .expect("select review item");
+
+        let mut refreshed = session(vec![
+            item(keep, LeftoverClass::SafeToClean),
+            item(cleared, LeftoverClass::SafeToClean),
+            item(review, LeftoverClass::NeedsReview),
+            item(new_safe, LeftoverClass::SafeToClean),
+            item(protected, LeftoverClass::Protected),
+        ]);
+        refreshed.preserve_selection_from(&previous);
+
+        assert!(refreshed.selection().is_selected(&key(keep)));
+        assert!(!refreshed.selection().is_selected(&key(cleared)));
+        assert!(refreshed.selection().is_selected(&key(review)));
+        assert!(refreshed.selection().is_selected(&key(new_safe)));
+        assert!(!refreshed.selection().is_selected(&key(protected)));
+        assert!(refreshed.preview().item(&key(gone_review)).is_none());
+        assert_eq!(refreshed.summary().selected_count, 3);
     }
 }

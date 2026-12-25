@@ -190,6 +190,7 @@ enum NoticeTone {
 enum CleanupState {
     Idle,
     Failed(String),
+    RescanFailed(String),
     Cancelled(CleanupCancellation),
 }
 
@@ -198,6 +199,15 @@ struct BackupListState {
     loading: bool,
     items: Option<Vec<BackupSummary>>,
     error: Option<String>,
+}
+
+#[derive(Clone)]
+enum LeftoverRescan {
+    AfterUninstall {
+        app: Arc<InstalledApp>,
+        baseline: Option<Arc<LeftoverSnapshotSession>>,
+    },
+    Target(String),
 }
 
 enum Modal {
@@ -242,12 +252,14 @@ enum Modal {
         view: Entity<LeftoverPreviewView>,
         app_name: String,
         reboot_required: bool,
+        rescan: LeftoverRescan,
         cleanup: CleanupState,
     },
     CleanupConfirm {
         view: Entity<LeftoverPreviewView>,
         app_name: String,
         reboot_required: bool,
+        rescan: LeftoverRescan,
         mode: CleanupMode,
     },
     Backups {
@@ -942,7 +954,10 @@ impl InventoryView {
     ) {
         let strings = self.locale.strings();
         match result {
-            Ok(session) => self.show_leftover_preview(app_name, session, false, cx),
+            Ok(session) => {
+                let rescan = LeftoverRescan::Target(app_name.clone());
+                self.show_leftover_preview(app_name, session, false, rescan, cx);
+            }
             Err(error) => {
                 self.modal = Some(Modal::Notice {
                     tone: NoticeTone::Warning,
@@ -960,6 +975,7 @@ impl InventoryView {
         app_name: String,
         session: LeftoverPreviewSession,
         reboot_required: bool,
+        rescan: LeftoverRescan,
         cx: &mut Context<Self>,
     ) {
         let locale = self.locale;
@@ -970,6 +986,7 @@ impl InventoryView {
             view,
             app_name,
             reboot_required,
+            rescan,
             cleanup: CleanupState::Idle,
         });
     }
@@ -1019,11 +1036,13 @@ impl InventoryView {
                 view,
                 app_name,
                 reboot_required,
+                rescan,
                 ..
             } => Some(Modal::Leftovers {
                 view,
                 app_name,
                 reboot_required,
+                rescan,
                 cleanup: CleanupState::Idle,
             }),
             Modal::RestoreConfirm { .. } | Modal::DeleteBackupConfirm { .. } => {
@@ -1214,13 +1233,19 @@ impl InventoryView {
                 });
                 let actions = self.actions.clone();
                 let scan_app = app.clone();
-                let task = cx
-                    .background_executor()
-                    .spawn(async move { actions.scan_leftovers(&scan_app, baseline.as_ref()) });
+                let scan_baseline = baseline.clone();
+                let task = cx.background_executor().spawn(async move {
+                    actions.scan_leftovers(&scan_app, scan_baseline.as_ref())
+                });
+                let app_name = app.name.clone();
+                let rescan = LeftoverRescan::AfterUninstall {
+                    app: Arc::new(app),
+                    baseline: baseline.map(Arc::new),
+                };
                 self._flow_task = Some(cx.spawn(async move |this, cx| {
                     let scan = task.await;
                     let _ = this.update(cx, |view, cx| {
-                        view.finish_leftover_scan(app, scan, reboot_required, cx);
+                        view.finish_leftover_scan(app_name, scan, reboot_required, rescan, cx);
                     });
                 }));
             }
@@ -1245,15 +1270,16 @@ impl InventoryView {
 
     fn finish_leftover_scan(
         &mut self,
-        app: InstalledApp,
+        app_name: String,
         scan: Result<LeftoverPreviewSession, String>,
         reboot_required: bool,
+        rescan: LeftoverRescan,
         cx: &mut Context<Self>,
     ) {
         let strings = self.locale.strings();
         match scan {
             Ok(session) => {
-                self.show_leftover_preview(app.name, session, reboot_required, cx);
+                self.show_leftover_preview(app_name, session, reboot_required, rescan, cx);
             }
             Err(error) => {
                 self.modal = Some(Modal::Notice {
@@ -1272,6 +1298,7 @@ impl InventoryView {
             view,
             app_name,
             reboot_required,
+            rescan,
             ..
         }) = &self.modal
         else {
@@ -1283,12 +1310,91 @@ impl InventoryView {
         let view = view.clone();
         let app_name = app_name.clone();
         let reboot_required = *reboot_required;
-        self.modal = Some(Modal::CleanupConfirm {
-            view,
-            app_name,
-            reboot_required,
-            mode: CleanupMode::Backup,
+        let rescan = rescan.clone();
+        let strings = self.locale.strings();
+        self.modal = Some(Modal::Busy {
+            title: strings.leftover_rescan_title.clone(),
+            message: strings.leftover_rescan_body.clone(),
         });
+        let actions = self.actions.clone();
+        let scan_rescan = rescan.clone();
+        let scan_task = cx.background_executor().spawn(async move {
+            match &scan_rescan {
+                LeftoverRescan::AfterUninstall { app, baseline } => {
+                    actions.scan_leftovers(app, baseline.as_deref())
+                }
+                LeftoverRescan::Target(target) => actions.scan_uninstalled_leftovers(target),
+            }
+        });
+        self._flow_task = Some(cx.spawn(async move |this, cx| {
+            let result = scan_task.await;
+            let _ = this.update(cx, |view_state, cx| {
+                view_state.finish_cleanup_rescan(
+                    result,
+                    view,
+                    app_name,
+                    reboot_required,
+                    rescan,
+                    cx,
+                );
+            });
+        }));
+        cx.notify();
+    }
+
+    fn finish_cleanup_rescan(
+        &mut self,
+        result: Result<LeftoverPreviewSession, String>,
+        previous: Entity<LeftoverPreviewView>,
+        app_name: String,
+        reboot_required: bool,
+        rescan: LeftoverRescan,
+        cx: &mut Context<Self>,
+    ) {
+        let strings = self.locale.strings();
+        match result {
+            Ok(mut fresh) => {
+                let previous_session = previous.read(cx).session().clone();
+                fresh.preserve_selection_from(&previous_session);
+                let counts = fresh.preview().counts();
+                let nothing_left = counts.total() == 0;
+                let selected_count = fresh.summary().selected_count;
+                previous.update(cx, |view, cx| view.replace_session(fresh, cx));
+                if nothing_left {
+                    self.modal = Some(Modal::Notice {
+                        tone: NoticeTone::Info,
+                        title: strings.leftover_cleanup_nothing_title.clone(),
+                        body: strings.leftover_cleanup_nothing_body.clone(),
+                        show_backups: false,
+                    });
+                } else if selected_count == 0 {
+                    self.modal = Some(Modal::Leftovers {
+                        view: previous,
+                        app_name,
+                        reboot_required,
+                        rescan,
+                        cleanup: CleanupState::Idle,
+                    });
+                } else {
+                    self.modal = Some(Modal::CleanupConfirm {
+                        view: previous,
+                        app_name,
+                        reboot_required,
+                        rescan,
+                        mode: CleanupMode::Backup,
+                    });
+                }
+            }
+            Err(error) => {
+                self.modal = Some(Modal::Leftovers {
+                    view: previous,
+                    app_name,
+                    reboot_required,
+                    rescan,
+                    cleanup: CleanupState::RescanFailed(error),
+                });
+            }
+        }
         cx.notify();
     }
 
@@ -1297,6 +1403,7 @@ impl InventoryView {
             view,
             app_name,
             reboot_required,
+            rescan,
             ..
         }) = self.modal.take()
         else {
@@ -1306,6 +1413,7 @@ impl InventoryView {
             view,
             app_name,
             reboot_required,
+            rescan,
             cleanup: CleanupState::Idle,
         });
         cx.notify();
@@ -1328,6 +1436,7 @@ impl InventoryView {
             app_name,
             reboot_required,
             mode,
+            rescan,
         }) = self.modal.take()
         else {
             return;
@@ -1338,6 +1447,7 @@ impl InventoryView {
                 view,
                 app_name,
                 reboot_required,
+                rescan,
                 cleanup: CleanupState::Idle,
             });
             cx.notify();
@@ -1373,7 +1483,14 @@ impl InventoryView {
                     }
                     CleanupFlowEvent::Finished(result) => {
                         let _ = this.update(cx, |view, cx| {
-                            view.finish_cleanup(leftovers, app_name, reboot_required, result, cx)
+                            view.finish_cleanup(
+                                leftovers,
+                                app_name,
+                                reboot_required,
+                                rescan,
+                                result,
+                                cx,
+                            )
                         });
                         break;
                     }
@@ -1421,6 +1538,7 @@ impl InventoryView {
         leftovers: Entity<LeftoverPreviewView>,
         app_name: String,
         reboot_required: bool,
+        rescan: LeftoverRescan,
         result: Result<CleanupOutcome, String>,
         cx: &mut Context<Self>,
     ) {
@@ -1488,6 +1606,7 @@ impl InventoryView {
                     view: leftovers,
                     app_name,
                     reboot_required,
+                    rescan,
                     cleanup: CleanupState::Cancelled(cancellation),
                 });
             }
@@ -1496,6 +1615,7 @@ impl InventoryView {
                     view: leftovers,
                     app_name,
                     reboot_required,
+                    rescan,
                     cleanup: CleanupState::Failed(error),
                 });
             }
@@ -2508,6 +2628,7 @@ impl InventoryView {
                 app_name,
                 reboot_required,
                 cleanup,
+                ..
             } => (
                 px(780.),
                 self.render_leftovers_modal(
@@ -2525,6 +2646,7 @@ impl InventoryView {
                 app_name,
                 reboot_required,
                 mode,
+                ..
             } => (
                 px(540.),
                 self.render_cleanup_confirm(
@@ -3314,6 +3436,36 @@ impl InventoryView {
                             .text_color(tokens.danger)
                             .child(Strings::fill(
                                 &strings.leftover_cleanup_error,
+                                &[("detail", error)],
+                            )),
+                    )
+                    .into_any_element(),
+            );
+        }
+        if let CleanupState::RescanFailed(error) = cleanup {
+            alerts.push(
+                h_flex()
+                    .id("leftover-rescan-error")
+                    .test_support()
+                    .items_start()
+                    .gap(metrics::SPACE_2)
+                    .rounded(metrics::RADIUS_MD)
+                    .border_1()
+                    .border_color(tokens.danger)
+                    .px(metrics::SPACE_3)
+                    .py(metrics::SPACE_2)
+                    .child(
+                        Icon::new(IconName::CircleAlert)
+                            .with_size(metrics::ICON_SM)
+                            .text_color(tokens.danger),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(metrics::FONT_SM)
+                            .text_color(tokens.danger)
+                            .child(Strings::fill(
+                                &strings.leftover_rescan_failed_alert,
                                 &[("detail", error)],
                             )),
                     )
@@ -5432,6 +5584,8 @@ mod headless_tests {
         baseline_available: bool,
         execute: Result<UninstallResult, String>,
         scan: Result<LeftoverPreviewSession, String>,
+        scan_queue: VecDeque<Result<LeftoverPreviewSession, String>>,
+        cleaned: Vec<Vec<LeftoverTarget>>,
         clean: Result<CleanupOutcome, String>,
         backups: Result<Vec<BackupSummary>, String>,
         restore_plan: Result<RestorePlan, String>,
@@ -5453,6 +5607,8 @@ mod headless_tests {
                     baseline_available: true,
                     execute: Ok(uninstall_result(ExitOutcome::Success, Some(0))),
                     scan: Ok(leftover_session()),
+                    scan_queue: VecDeque::new(),
+                    cleaned: Vec::new(),
                     clean: Ok(CleanupOutcome::Completed {
                         manifest: manifest.clone(),
                         skipped_targets: 0,
@@ -5498,6 +5654,14 @@ mod headless_tests {
 
         fn set_scan_result(&self, result: Result<LeftoverPreviewSession, String>) {
             self.state.lock().scan = result;
+        }
+
+        fn push_scan_result(&self, result: Result<LeftoverPreviewSession, String>) {
+            self.state.lock().scan_queue.push_back(result);
+        }
+
+        fn cleaned_targets(&self) -> Vec<Vec<LeftoverTarget>> {
+            self.state.lock().cleaned.clone()
         }
 
         fn set_clean_result(&self, result: Result<BackupManifest, String>) {
@@ -5609,7 +5773,8 @@ mod headless_tests {
                     "standalone"
                 }
             ));
-            state.scan.clone()
+            let queued = state.scan_queue.pop_front();
+            queued.unwrap_or_else(|| state.scan.clone())
         }
 
         fn scan_uninstalled_leftovers(
@@ -5618,7 +5783,8 @@ mod headless_tests {
         ) -> Result<LeftoverPreviewSession, String> {
             let mut state = self.state.lock();
             state.calls.push(format!("scan_target:{target}"));
-            state.scan.clone()
+            let queued = state.scan_queue.pop_front();
+            queued.unwrap_or_else(|| state.scan.clone())
         }
 
         fn clean_leftovers(
@@ -5629,6 +5795,7 @@ mod headless_tests {
             progress: &mut dyn FnMut(CleanupProgress),
         ) -> Result<CleanupOutcome, String> {
             let mut state = self.state.lock();
+            state.cleaned.push(session.selected_targets());
             state.calls.push(match mode {
                 CleanupMode::Backup => "clean".to_string(),
                 CleanupMode::Permanent => "clean_permanent".to_string(),
@@ -5795,6 +5962,12 @@ mod headless_tests {
 
     fn leftover_session() -> LeftoverPreviewSession {
         LeftoverPreviewSession::from_report(&leftover_report())
+    }
+
+    fn leftover_session_filtered(keep: impl Fn(&LeftoverTarget) -> bool) -> LeftoverPreviewSession {
+        let mut report = leftover_report();
+        report.items.retain(|item| keep(&item.candidate.target));
+        LeftoverPreviewSession::from_report(&report)
     }
 
     fn app(id: &str, name: &str) -> InstalledApp {
@@ -6886,6 +7059,12 @@ mod headless_tests {
         cx.update(|window, cx| window.render_frame(cx));
     }
 
+    fn open_cleanup_confirm(cx: &mut gpui_kit::VisualTestContext) {
+        cx.update(|window, cx| window.click("clean-leftovers", cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+    }
+
     #[gpui_kit::test]
     fn uninstall_dialog_builds_plan_and_switches_mode(cx: &mut TestAppContext) {
         let actions = Arc::new(FakeActions::new());
@@ -7020,6 +7199,7 @@ mod headless_tests {
                 app_name,
                 reboot_required,
                 cleanup,
+                ..
             }) => {
                 assert_eq!(app_name, "Contoso");
                 assert!(!reboot_required);
@@ -7068,6 +7248,41 @@ mod headless_tests {
     }
 
     #[gpui_kit::test]
+    fn manual_leftover_scan_rescans_before_cleanup(cx: &mut TestAppContext) {
+        let actions = Arc::new(FakeActions::new());
+        let (view, cx) = open_view_with_actions(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            actions.clone(),
+            Locale::En,
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|window, cx| {
+            window.click("scan-uninstalled", cx);
+            window.render_frame(cx);
+        });
+        cx.simulate_input("Contoso");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+
+        open_cleanup_confirm(cx);
+        view.read_with(cx, |view, _| {
+            assert!(matches!(view.modal, Some(Modal::CleanupConfirm { .. })));
+        });
+        let calls = actions.calls();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| call.as_str() == "scan_target:Contoso")
+                .count(),
+            2
+        );
+        assert!(!calls.iter().any(|call| call == "clean"));
+    }
+
+    #[gpui_kit::test]
     fn uninstall_flow_scans_and_cleans_only_after_confirmation(cx: &mut TestAppContext) {
         let actions = Arc::new(FakeActions::new());
         let (view, cx) = open_view_with_actions(
@@ -7092,6 +7307,7 @@ mod headless_tests {
                 app_name,
                 reboot_required,
                 cleanup,
+                ..
             }) => {
                 assert_eq!(app_name, "Contoso Editor");
                 assert!(!reboot_required);
@@ -7117,10 +7333,7 @@ mod headless_tests {
         assert!(execute_index < scan_index);
         assert!(!calls.contains(&"clean".to_string()));
 
-        cx.update(|window, cx| {
-            window.click("clean-leftovers", cx);
-            window.render_frame(cx);
-        });
+        open_cleanup_confirm(cx);
         view.read_with(cx, |view, _| {
             assert!(matches!(view.modal, Some(Modal::CleanupConfirm { .. })));
         });
@@ -7137,9 +7350,8 @@ mod headless_tests {
         view.read_with(cx, |view, _| {
             assert!(matches!(view.modal, Some(Modal::Leftovers { .. })));
         });
+        open_cleanup_confirm(cx);
         cx.update(|window, cx| {
-            window.click("clean-leftovers", cx);
-            window.render_frame(cx);
             window.click("leftover-cleanup-confirm", cx);
         });
         cx.run_until_parked();
@@ -7178,9 +7390,8 @@ mod headless_tests {
         cx.update(|window, cx| window.render_frame(cx));
         begin_uninstall(cx);
         run_uninstall(cx);
+        open_cleanup_confirm(cx);
         cx.update(|window, cx| {
-            window.click("clean-leftovers", cx);
-            window.render_frame(cx);
             assert!(window.try_find("leftover-cleanup-backup").is_some());
             window.click("leftover-cleanup-backup", cx);
             window.render_frame(cx);
@@ -7229,9 +7440,8 @@ mod headless_tests {
         cx.update(|window, cx| window.render_frame(cx));
         begin_uninstall(cx);
         run_uninstall(cx);
+        open_cleanup_confirm(cx);
         cx.update(|window, cx| {
-            window.click("clean-leftovers", cx);
-            window.render_frame(cx);
             window.click("leftover-cleanup-confirm", cx);
         });
         cx.run_until_parked();
@@ -7266,9 +7476,8 @@ mod headless_tests {
         cx.update(|window, cx| window.render_frame(cx));
         begin_uninstall(cx);
         run_uninstall(cx);
+        open_cleanup_confirm(cx);
         cx.update(|window, cx| {
-            window.click("clean-leftovers", cx);
-            window.render_frame(cx);
             window.click("leftover-cleanup-confirm", cx);
         });
         cx.run_until_parked();
@@ -7281,8 +7490,9 @@ mod headless_tests {
                 show_backups,
             }) => {
                 assert_eq!(*tone, NoticeTone::Info);
-                assert_eq!(title, "Nothing to clean");
-                assert!(body.contains("No backup was created"), "{body}");
+                assert_eq!(title, "No leftovers to clean");
+                assert!(body.contains("already removed"), "{body}");
+                assert!(body.contains("no backup was created"), "{body}");
                 assert!(!*show_backups);
             }
             _ => panic!("expected nothing-to-clean notice"),
@@ -7295,6 +7505,220 @@ mod headless_tests {
                 .count(),
             1
         );
+    }
+
+    #[gpui_kit::test]
+    fn cleanup_rescan_drops_vanished_leftovers_and_preserves_choices(cx: &mut TestAppContext) {
+        let actions = Arc::new(FakeActions::new());
+        let (view, cx) = open_view_with_actions(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            actions.clone(),
+            Locale::En,
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        begin_uninstall(cx);
+        run_uninstall(cx);
+        cx.update(|window, cx| {
+            window.click("leftover-item-2", cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, cx| {
+            let Some(Modal::Leftovers { view: preview, .. }) = &view.modal else {
+                panic!("expected leftovers preview");
+            };
+            assert_eq!(preview.read(cx).session().summary().selected_count, 3);
+        });
+
+        let install_folder = PathBuf::from(r"C:\Program Files\Contoso");
+        let review_folder = PathBuf::from(r"C:\Users\Contoso\AppData\Local\Contoso");
+        actions.push_scan_result(Ok(leftover_session_filtered(
+            |target| !matches!(target, LeftoverTarget::FileSystem(path) if path == &install_folder),
+        )));
+
+        open_cleanup_confirm(cx);
+        let expected = view.read_with(cx, |view, cx| match &view.modal {
+            Some(Modal::CleanupConfirm {
+                view: preview, ..
+            }) => {
+                let session = preview.read(cx).session();
+                assert_eq!(session.summary().selected_count, 2);
+                let selected = session.selected_targets();
+                assert!(
+                    selected
+                        .iter()
+                        .any(|target| matches!(target, LeftoverTarget::RegistryKey(_)))
+                );
+                assert!(selected.iter().any(
+                    |target| matches!(target, LeftoverTarget::FileSystem(path) if path == &review_folder)
+                ));
+                assert!(!selected.iter().any(
+                    |target| matches!(target, LeftoverTarget::FileSystem(path) if path == &install_folder)
+                ));
+                selected
+            }
+            _ => panic!("expected cleanup confirmation"),
+        });
+        let calls = actions.calls();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| call.as_str() == "scan:contoso:baseline")
+                .count(),
+            2
+        );
+        assert!(!calls.iter().any(|call| call == "clean"));
+
+        cx.update(|window, cx| {
+            window.click("leftover-cleanup-confirm", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        assert_eq!(actions.cleaned_targets(), vec![expected]);
+        view.read_with(cx, |view, _| match &view.modal {
+            Some(Modal::Notice { tone, title, .. }) => {
+                assert_eq!(*tone, NoticeTone::Success);
+                assert_eq!(title, "Leftovers cleaned");
+            }
+            _ => panic!("expected cleanup success notice"),
+        });
+    }
+
+    #[gpui_kit::test]
+    fn cleanup_rescan_reports_nothing_left_without_running_cleanup(cx: &mut TestAppContext) {
+        let actions = Arc::new(FakeActions::new());
+        let (view, cx) = open_view_with_actions(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            actions.clone(),
+            Locale::En,
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        begin_uninstall(cx);
+        run_uninstall(cx);
+        actions.push_scan_result(Ok(leftover_session_filtered(|_| false)));
+        cx.update(|window, cx| {
+            window.click("clean-leftovers", cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, _| {
+            assert!(matches!(view.modal, Some(Modal::Busy { .. })));
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, _| match &view.modal {
+            Some(Modal::Notice {
+                tone,
+                title,
+                body,
+                show_backups,
+            }) => {
+                assert_eq!(*tone, NoticeTone::Info);
+                assert_eq!(title, "No leftovers to clean");
+                assert!(body.contains("already removed"), "{body}");
+                assert!(!*show_backups);
+            }
+            _ => panic!("expected no-leftovers notice"),
+        });
+        let calls = actions.calls();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| call.as_str() == "scan:contoso:baseline")
+                .count(),
+            2
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|call| call == "clean" || call == "clean_permanent")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn cleanup_rescan_failure_keeps_preview_and_allows_retry(cx: &mut TestAppContext) {
+        let actions = Arc::new(FakeActions::new());
+        let (view, cx) = open_view_with_actions(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            actions.clone(),
+            Locale::En,
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        begin_uninstall(cx);
+        run_uninstall(cx);
+        actions.push_scan_result(Err("Contoso registry is busy".to_string()));
+
+        open_cleanup_confirm(cx);
+        view.read_with(cx, |view, cx| match &view.modal {
+            Some(Modal::Leftovers {
+                cleanup: CleanupState::RescanFailed(error),
+                view: preview,
+                ..
+            }) => {
+                assert_eq!(error, "Contoso registry is busy");
+                assert_eq!(preview.read(cx).session().summary().selected_count, 2);
+            }
+            _ => panic!("expected leftovers preview with rescan error"),
+        });
+        cx.update(|window, _| {
+            assert!(window.try_find("leftover-rescan-error").is_some());
+            assert!(window.try_find("leftover-cleanup-error").is_none());
+        });
+        assert!(!actions.calls().iter().any(|call| call == "clean"));
+
+        open_cleanup_confirm(cx);
+        view.read_with(cx, |view, _| {
+            assert!(matches!(view.modal, Some(Modal::CleanupConfirm { .. })));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn cleanup_rescan_returns_to_preview_when_only_protected_items_remain(cx: &mut TestAppContext) {
+        let actions = Arc::new(FakeActions::new());
+        let (view, cx) = open_view_with_actions(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            actions.clone(),
+            Locale::En,
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        begin_uninstall(cx);
+        run_uninstall(cx);
+        let protected = PathBuf::from(r"C:\Program Files\Contoso\link");
+        actions.push_scan_result(Ok(leftover_session_filtered(
+            |target| matches!(target, LeftoverTarget::FileSystem(path) if path == &protected),
+        )));
+
+        open_cleanup_confirm(cx);
+        view.read_with(cx, |view, cx| match &view.modal {
+            Some(Modal::Leftovers {
+                cleanup,
+                view: preview,
+                ..
+            }) => {
+                assert!(matches!(cleanup, CleanupState::Idle));
+                let session = preview.read(cx).session();
+                assert_eq!(session.summary().selected_count, 0);
+                let counts = session.preview().counts();
+                assert_eq!(counts.total(), 1);
+                assert_eq!(counts.protected, 1);
+            }
+            _ => panic!("expected refreshed leftovers preview"),
+        });
+        let calls = actions.calls();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| call.as_str() == "scan:contoso:baseline")
+                .count(),
+            2
+        );
+        assert!(!calls.iter().any(|call| call == "clean"));
     }
 
     #[gpui_kit::test]
@@ -7314,9 +7738,8 @@ mod headless_tests {
         cx.update(|window, cx| window.render_frame(cx));
         begin_uninstall(cx);
         run_uninstall(cx);
+        open_cleanup_confirm(cx);
         cx.update(|window, cx| {
-            window.click("clean-leftovers", cx);
-            window.render_frame(cx);
             window.click("leftover-cleanup-confirm", cx);
         });
         cx.run_until_parked();
@@ -7513,9 +7936,8 @@ mod headless_tests {
         cx.update(|window, cx| window.render_frame(cx));
         begin_uninstall(cx);
         run_uninstall(cx);
+        open_cleanup_confirm(cx);
         cx.update(|window, cx| {
-            window.click("clean-leftovers", cx);
-            window.render_frame(cx);
             window.click("leftover-cleanup-confirm", cx);
             window.render_frame(cx);
         });
@@ -7578,9 +8000,8 @@ mod headless_tests {
         cx.update(|window, cx| window.render_frame(cx));
         begin_uninstall(cx);
         run_uninstall(cx);
+        open_cleanup_confirm(cx);
         cx.update(|window, cx| {
-            window.click("clean-leftovers", cx);
-            window.render_frame(cx);
             window.click("leftover-cleanup-confirm", cx);
         });
         cx.run_until_parked();
@@ -7634,9 +8055,8 @@ mod headless_tests {
         cx.update(|window, cx| window.render_frame(cx));
         begin_uninstall(cx);
         run_uninstall(cx);
+        open_cleanup_confirm(cx);
         cx.update(|window, cx| {
-            window.click("clean-leftovers", cx);
-            window.render_frame(cx);
             window.click("leftover-cleanup-confirm", cx);
         });
         cx.run_until_parked();
@@ -7970,10 +8390,7 @@ mod headless_tests {
                 assert!(clean.origin.y + clean.size.height <= px(561.));
             });
         }
-        cx.update(|window, cx| {
-            window.click("clean-leftovers", cx);
-            window.render_frame(cx);
-        });
+        open_cleanup_confirm(cx);
         for scale in [1.0_f32, 1.25, 1.5, 2.0] {
             cx.simulate_window_scale_factor_change(handle, scale);
             cx.simulate_window_resize(handle, size(px(900.), px(560.)));

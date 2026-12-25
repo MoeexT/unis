@@ -53,6 +53,12 @@ impl LeftoverPreviewView {
         &self.session
     }
 
+    /// Replace the displayed scan result while keeping the current locale and layout mode.
+    pub fn replace_session(&mut self, session: LeftoverPreviewSession, cx: &mut Context<Self>) {
+        self.session = session;
+        cx.notify();
+    }
+
     pub fn locale(&self) -> Locale {
         self.locale
     }
