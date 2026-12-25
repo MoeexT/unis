@@ -393,7 +393,7 @@ impl LeftoverPreviewView {
             .id("leftover-preview")
             .test_support()
             .w_full()
-            .h_full()
+            .flex_1()
             .min_h_0()
             .max_h_full()
             .child(

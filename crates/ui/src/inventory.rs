@@ -3657,28 +3657,26 @@ impl InventoryView {
                     .on_click(cx.listener(|this, _, _, cx| this.request_cleanup(cx))),
             )
             .into_any_element();
-        let body = div()
+        let body = v_flex()
             .id("leftover-modal-body")
+            .test_support()
             .flex_1()
             .min_h_0()
             .w_full()
             .overflow_hidden()
             .px(metrics::SPACE_5)
             .py(metrics::SPACE_4)
+            .gap(metrics::SPACE_3)
+            .children(alerts)
             .child(
                 v_flex()
-                    .size_full()
+                    .id("leftover-preview-host")
+                    .test_support()
+                    .flex_1()
                     .min_h_0()
-                    .gap(metrics::SPACE_3)
-                    .children(alerts)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .overflow_hidden()
-                            .child(view.clone()),
-                    ),
+                    .w_full()
+                    .overflow_hidden()
+                    .child(view.clone()),
             )
             .into_any_element();
         modal_frame(
@@ -8821,6 +8819,87 @@ mod headless_tests {
         }
         view.read_with(cx, |view, _| {
             assert!(matches!(view.modal, Some(Modal::ScanInput { .. })));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn global_leftover_preview_scrolls_with_long_results(cx: &mut TestAppContext) {
+        let actions = Arc::new(FakeActions::new());
+        let report = LeftoverReport {
+            app_id: unis_core::GLOBAL_SCAN_APP_ID.to_string(),
+            app_name: unis_core::GLOBAL_SCAN_APP_NAME.to_string(),
+            items: (0..30)
+                .map(|index| ClassifiedLeftover {
+                    candidate: LeftoverCandidate {
+                        target: LeftoverTarget::FileSystem(PathBuf::from(format!(
+                            r"C:\Program Files\OldApp{index}"
+                        ))),
+                        source: LeftoverSource::InstallLocation,
+                        ownership: OwnershipEvidence::NameMatch,
+                        path_facts: Some(PathFacts::default()),
+                    },
+                    classification: LeftoverClass::NeedsReview,
+                    reason: LeftoverReason::NameMatchRequiresReview,
+                    observed_size_bytes: Some(1024),
+                })
+                .collect(),
+            diff: None,
+        };
+        actions.set_scan_result(Ok(LeftoverPreviewSession::from_report(&report)));
+        let (view, cx) =
+            open_view_with_actions(cx, FakeSource::ok(fixture_apps()), actions, Locale::En);
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        let handle = cx.windows()[0];
+        cx.simulate_window_resize(handle, size(px(900.), px(560.)));
+        cx.update(|window, cx| {
+            window.click("scan-uninstalled", cx);
+            window.render_frame(cx);
+        });
+        cx.update(|window, cx| {
+            window.scroll(
+                "modal-scroll-body",
+                ScrollDelta::Pixels(point(px(0.), px(-600.))),
+                cx,
+            );
+            window.render_frame(cx);
+        });
+        cx.update(|window, cx| {
+            window.click("scan-global", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|window, cx| {
+            let card = window.find("modal-card").bounds();
+            let body = window.find("leftover-modal-body").bounds();
+            let host = window.find("leftover-preview-host").bounds();
+            let preview = window.find("leftover-preview").bounds();
+            let row0 = window.find("leftover-row-0").bounds();
+            assert!(
+                preview.size.height <= card.size.height,
+                "long global results must stay constrained inside the dialog: {preview:?} vs {card:?}"
+            );
+            assert!(
+                host.origin.y + host.size.height <= body.origin.y + body.size.height + px(1.),
+                "preview host stays inside the modal body: {host:?} vs {body:?}"
+            );
+            assert!(row0.size.height > px(0.), "first result row is rendered");
+            window.scroll(
+                "leftover-preview",
+                ScrollDelta::Pixels(point(px(0.), px(-800.))),
+                cx,
+            );
+            window.render_frame(cx);
+        });
+        cx.update(|window, _| {
+            let row0_after = window.find("leftover-row-0").bounds();
+            assert!(
+                row0_after.origin.y < px(250.),
+                "scrolling moves the first row upward: {row0_after:?}"
+            );
+        });
+        view.read_with(cx, |view, _| {
+            assert!(matches!(view.modal, Some(Modal::Leftovers { .. })));
         });
     }
 
