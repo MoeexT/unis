@@ -106,7 +106,6 @@ impl SnapshotSource for WindowsSnapshotSource {
 #[cfg(windows)]
 mod system {
     use std::fs;
-    use std::io;
     use std::path::Path;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -131,6 +130,7 @@ mod system {
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
     const KEY_NAME_CHARS: usize = 256;
     const MAX_VALUE_NAME_CHARS: usize = 32_768;
+    const ROOT_PROGRESS_INTERVAL: usize = 64;
 
     struct OwnedKey(HKEY);
 
@@ -209,12 +209,22 @@ mod system {
             if normalized.is_filesystem_root() {
                 return Err(PlatformError::SnapshotInvalidRoot);
             }
+            let phase_changed = state.phase != SnapshotPhase::Filesystem;
             state.phase = SnapshotPhase::Filesystem;
             state.current_location = Some(root.path.to_string_lossy().into_owned());
-            emit_progress(observer, &mut state);
+            if state.completed_roots == 0
+                || phase_changed
+                || state.completed_roots.is_multiple_of(ROOT_PROGRESS_INTERVAL)
+            {
+                emit_progress(observer, &mut state);
+            }
             capture_path(&root.path, 0, &mut snapshot, &mut state, observer)?;
             state.completed_roots += 1;
-            emit_progress(observer, &mut state);
+            if state.completed_roots == state.total_roots
+                || state.completed_roots.is_multiple_of(ROOT_PROGRESS_INTERVAL)
+            {
+                emit_progress(observer, &mut state);
+            }
         }
         for root in &plan.registry {
             check_cancel(observer)?;
@@ -222,33 +232,94 @@ mod system {
                 .key
                 .normalized_path()
                 .ok_or(PlatformError::SnapshotInvalidRoot)?;
+            let phase_changed = state.phase != SnapshotPhase::Registry;
             state.phase = SnapshotPhase::Registry;
             state.current_location = Some(normalized.clone());
-            emit_progress(observer, &mut state);
-            capture_registry_root(&root.key, &normalized, &mut snapshot, &mut state, observer)?;
+            if state.completed_roots == 0
+                || phase_changed
+                || state.completed_roots.is_multiple_of(ROOT_PROGRESS_INTERVAL)
+            {
+                emit_progress(observer, &mut state);
+            }
+            capture_registry_root(
+                &root.key,
+                &normalized,
+                plan.capture_registry_descendants,
+                &mut snapshot,
+                &mut state,
+                observer,
+            )?;
             state.completed_roots += 1;
-            emit_progress(observer, &mut state);
+            if state.completed_roots == state.total_roots
+                || state.completed_roots.is_multiple_of(ROOT_PROGRESS_INTERVAL)
+            {
+                emit_progress(observer, &mut state);
+            }
         }
         for root in &plan.registry_values {
             check_cancel(observer)?;
+            let phase_changed = state.phase != SnapshotPhase::Registry;
+            state.phase = SnapshotPhase::Registry;
+            if state.completed_roots == 0
+                || phase_changed
+                || state.completed_roots.is_multiple_of(ROOT_PROGRESS_INTERVAL)
+            {
+                state.current_location = root.key.normalized_path();
+                emit_progress(observer, &mut state);
+            }
+            if !plan.capture_registry_descendants {
+                let normalized = root
+                    .key
+                    .normalized_path()
+                    .ok_or(PlatformError::SnapshotInvalidRoot)?;
+                capture_registry_value(
+                    &root.key,
+                    &root.name,
+                    &normalized,
+                    &mut snapshot,
+                    &mut state,
+                    observer,
+                )?;
+                state.completed_roots += 1;
+                if state.completed_roots == state.total_roots
+                    || state.completed_roots.is_multiple_of(ROOT_PROGRESS_INTERVAL)
+                {
+                    state.current_location = Some(normalized);
+                    emit_progress(observer, &mut state);
+                }
+                continue;
+            }
             let key_entry =
                 RegistrySnapshotEntry::key(root.key.hive, root.key.view, root.key.path.clone());
             let key_id = key_entry.id().ok_or(PlatformError::SnapshotInvalidRoot)?;
             if snapshot.registry.contains_key(&key_id) {
                 state.completed_roots += 1;
-                emit_progress(observer, &mut state);
+                if state.completed_roots == state.total_roots
+                    || state.completed_roots.is_multiple_of(ROOT_PROGRESS_INTERVAL)
+                {
+                    emit_progress(observer, &mut state);
+                }
                 continue;
             }
             let normalized = root
                 .key
                 .normalized_path()
                 .ok_or(PlatformError::SnapshotInvalidRoot)?;
-            state.phase = SnapshotPhase::Registry;
             state.current_location = Some(normalized.clone());
-            emit_progress(observer, &mut state);
-            capture_registry_root(&root.key, &normalized, &mut snapshot, &mut state, observer)?;
+            capture_registry_root(
+                &root.key,
+                &normalized,
+                true,
+                &mut snapshot,
+                &mut state,
+                observer,
+            )?;
             state.completed_roots += 1;
-            emit_progress(observer, &mut state);
+            if state.completed_roots == state.total_roots
+                || state.completed_roots.is_multiple_of(ROOT_PROGRESS_INTERVAL)
+            {
+                emit_progress(observer, &mut state);
+            }
         }
         check_cancel(observer)?;
         Ok(snapshot)
@@ -264,8 +335,7 @@ mod system {
         check_cancel(observer)?;
         let metadata = match fs::symlink_metadata(path) {
             Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(_) => return Err(PlatformError::SnapshotIo),
+            Err(_) => return Ok(false),
         };
         if state.file_entries >= state.limits.max_file_entries {
             return Err(PlatformError::SnapshotTooLarge);
@@ -294,11 +364,16 @@ mod system {
         maybe_emit_entry_progress(observer, state);
 
         if kind == FilesystemKind::Directory && !reparse_point {
-            let entries = fs::read_dir(path).map_err(|_| PlatformError::SnapshotIo)?;
+            let entries = match fs::read_dir(path) {
+                Ok(entries) => entries,
+                Err(_) => return Ok(true),
+            };
             let mut children = Vec::new();
             for entry in entries {
                 check_cancel(observer)?;
-                let entry = entry.map_err(|_| PlatformError::SnapshotIo)?;
+                let Ok(entry) = entry else {
+                    continue;
+                };
                 children.push(entry.path());
             }
             children.sort_by(|left, right| left.file_name().cmp(&right.file_name()));
@@ -356,11 +431,28 @@ mod system {
     fn capture_registry_root(
         key: &RegistryKeyRef,
         normalized: &str,
+        capture_descendants: bool,
         snapshot: &mut UninstallSnapshot,
         state: &mut CaptureState,
         observer: &mut dyn SnapshotObserver,
     ) -> Result<(), PlatformError> {
         check_cancel(observer)?;
+        let Some(owned) = open_registry_key(key, normalized)? else {
+            return Ok(());
+        };
+        if capture_descendants {
+            capture_registry_key(
+                &owned, key.hive, key.view, &key.path, 0, snapshot, state, observer,
+            )
+        } else {
+            record_registry_key(key.hive, key.view, &key.path, snapshot, state, observer)
+        }
+    }
+
+    fn open_registry_key(
+        key: &RegistryKeyRef,
+        normalized: &str,
+    ) -> Result<Option<OwnedKey>, PlatformError> {
         let path = wide(&key.path);
         let mut handle = HKEY::default();
         // SAFETY: `path` is NUL-terminated, `handle` is a valid out pointer and
@@ -375,15 +467,47 @@ mod system {
             )
         };
         if code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND {
-            return Ok(());
+            return Ok(None);
         }
         if code != ERROR_SUCCESS {
             return Err(registry_error(normalized, code));
         }
-        let owned = OwnedKey(handle);
-        capture_registry_key(
-            &owned, key.hive, key.view, &key.path, 0, snapshot, state, observer,
-        )
+        Ok(Some(OwnedKey(handle)))
+    }
+
+    fn capture_registry_value(
+        key: &RegistryKeyRef,
+        name: &str,
+        normalized: &str,
+        snapshot: &mut UninstallSnapshot,
+        state: &mut CaptureState,
+        observer: &mut dyn SnapshotObserver,
+    ) -> Result<(), PlatformError> {
+        check_cancel(observer)?;
+        let Some(owned) = open_registry_key(key, normalized)? else {
+            return Ok(());
+        };
+        let Some((value_type, data)) =
+            read_value_optional(&owned, name, normalized, &state.limits)?
+        else {
+            return Ok(());
+        };
+        if state.registry_entries >= state.limits.max_registry_entries {
+            return Err(PlatformError::SnapshotTooLarge);
+        }
+        let entry = RegistrySnapshotEntry::value(
+            key.hive,
+            key.view,
+            key.path.clone(),
+            name,
+            value_type,
+            data,
+        );
+        let id = entry.id().ok_or(PlatformError::SnapshotInvalidData)?;
+        state.registry_entries += 1;
+        snapshot.registry.insert(id, entry);
+        maybe_emit_entry_progress(observer, state);
+        Ok(())
     }
 
     fn capture_registry_key(
@@ -398,18 +522,15 @@ mod system {
     ) -> Result<(), PlatformError> {
         check_cancel(observer)?;
         let normalized = normalize_registry_path(path).ok_or(PlatformError::SnapshotInvalidData)?;
-        if state.registry_entries >= state.limits.max_registry_entries {
-            return Err(PlatformError::SnapshotTooLarge);
-        }
-        let key_entry = RegistrySnapshotEntry::key(hive, view, path.to_string());
-        let key_id = key_entry.id().ok_or(PlatformError::SnapshotInvalidData)?;
-        state.registry_entries += 1;
-        snapshot.registry.insert(key_id, key_entry);
-        maybe_emit_entry_progress(observer, state);
+        record_registry_key(hive, view, path, snapshot, state, observer)?;
 
         for name in enumerate_value_names(key, &normalized, observer)? {
             check_cancel(observer)?;
-            let (value_type, data) = read_value(key, &name, &normalized, state)?;
+            let Some((value_type, data)) =
+                read_value_optional(key, &name, &normalized, &state.limits)?
+            else {
+                continue;
+            };
             let entry =
                 RegistrySnapshotEntry::value(hive, view, path.to_string(), name, value_type, data);
             let id = entry.id().ok_or(PlatformError::SnapshotInvalidData)?;
@@ -443,6 +564,25 @@ mod system {
                 observer,
             )?;
         }
+        Ok(())
+    }
+
+    fn record_registry_key(
+        hive: RegistryHive,
+        view: RegistryView,
+        path: &str,
+        snapshot: &mut UninstallSnapshot,
+        state: &mut CaptureState,
+        observer: &mut dyn SnapshotObserver,
+    ) -> Result<(), PlatformError> {
+        if state.registry_entries >= state.limits.max_registry_entries {
+            return Err(PlatformError::SnapshotTooLarge);
+        }
+        let key_entry = RegistrySnapshotEntry::key(hive, view, path.to_string());
+        let key_id = key_entry.id().ok_or(PlatformError::SnapshotInvalidData)?;
+        state.registry_entries += 1;
+        snapshot.registry.insert(key_id, key_entry);
+        maybe_emit_entry_progress(observer, state);
         Ok(())
     }
 
@@ -554,12 +694,12 @@ mod system {
         Ok(OwnedKey(handle))
     }
 
-    fn read_value(
+    fn read_value_optional(
         key: &OwnedKey,
         name: &str,
         key_label: &str,
-        state: &CaptureState,
-    ) -> Result<(u32, Vec<u8>), PlatformError> {
+        limits: &SnapshotLimits,
+    ) -> Result<Option<(u32, Vec<u8>)>, PlatformError> {
         let name_wide = wide(name);
         let mut value_type = REG_VALUE_TYPE(0);
         let mut size = 0u32;
@@ -575,11 +715,14 @@ mod system {
                 Some(&raw mut size),
             )
         };
+        if code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND {
+            return Ok(None);
+        }
         if code != ERROR_SUCCESS {
             return Err(registry_error(key_label, code));
         }
         let byte_length = size as usize;
-        if byte_length > state.limits.max_registry_value_bytes {
+        if byte_length > limits.max_registry_value_bytes {
             return Err(PlatformError::SnapshotTooLarge);
         }
         let mut data = vec![0u8; byte_length];
@@ -605,7 +748,7 @@ mod system {
             }
             data.truncate(actual as usize);
         }
-        Ok((value_type.0, data))
+        Ok(Some((value_type.0, data)))
     }
 }
 
@@ -684,6 +827,7 @@ mod tests {
             ],
             registry: Vec::new(),
             registry_values: Vec::new(),
+            capture_registry_descendants: true,
         }
     }
 
@@ -828,6 +972,39 @@ mod tests {
     }
 
     #[test]
+    fn observed_capture_coalesces_root_progress_for_large_plans() {
+        let dir = tempdir().expect("temp dir");
+        let plan = SnapshotPlan {
+            paths: (0..130)
+                .map(|index| {
+                    PathSnapshotRoot::new(
+                        dir.path().join(format!("missing-{index:03}")),
+                        LeftoverSource::InstallLocation,
+                        OwnershipEvidence::NameMatch,
+                    )
+                    .expect("valid root")
+                })
+                .collect(),
+            ..SnapshotPlan::default()
+        };
+        let mut observer = RecordingSnapshotObserver::new();
+
+        let snapshot = WindowsSnapshotSource::new()
+            .capture_observed(&plan, &mut observer)
+            .expect("observed snapshot");
+
+        assert!(snapshot.files.is_empty());
+        assert!(
+            observer.events.len() < 20,
+            "expected coalesced progress, got {} events",
+            observer.events.len()
+        );
+        let last = observer.events.last().expect("final progress");
+        assert_eq!(last.completed_roots, 130);
+        assert_eq!(last.total_roots, 130);
+    }
+
+    #[test]
     fn observed_capture_returns_cancelled_without_a_partial_snapshot() {
         let dir = tempdir().expect("temp dir");
         let root = dir.path().join("Contoso");
@@ -868,6 +1045,7 @@ mod tests {
                 ownership: OwnershipEvidence::RegisteredUninstallEntry,
             }],
             registry_values: Vec::new(),
+            capture_registry_descendants: true,
         };
         let snapshot = WindowsSnapshotSource::new()
             .capture(&plan)

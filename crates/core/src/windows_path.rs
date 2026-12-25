@@ -128,6 +128,10 @@ impl NormalizedPath {
         }
         self.0.rsplit('\\').next().filter(|name| !name.is_empty())
     }
+
+    pub(crate) fn descendant_lower_bound(&self) -> Self {
+        Self(format!("{}\\", self.0))
+    }
 }
 
 impl fmt::Display for NormalizedPath {

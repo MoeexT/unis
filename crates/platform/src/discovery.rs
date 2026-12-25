@@ -229,30 +229,17 @@ mod registry_scan {
         }
 
         fn finish(mut self) -> Vec<RegistryScanCandidate> {
-            self.items.sort_by(|left, right| {
-                left.key
-                    .hive
-                    .cmp(&right.key.hive)
-                    .then(left.key.view.cmp(&right.key.view))
-                    .then_with(|| {
-                        left.key
-                            .path
-                            .to_lowercase()
-                            .cmp(&right.key.path.to_lowercase())
-                    })
-                    .then_with(|| {
-                        left.value_name
-                            .as_deref()
-                            .unwrap_or_default()
-                            .to_lowercase()
-                            .cmp(
-                                &right
-                                    .value_name
-                                    .as_deref()
-                                    .unwrap_or_default()
-                                    .to_lowercase(),
-                            )
-                    })
+            self.items.sort_by_cached_key(|candidate| {
+                (
+                    candidate.key.hive,
+                    candidate.key.view,
+                    candidate.key.path.to_lowercase(),
+                    candidate
+                        .value_name
+                        .as_deref()
+                        .unwrap_or_default()
+                        .to_lowercase(),
+                )
             });
             self.items
         }

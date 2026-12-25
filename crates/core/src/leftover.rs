@@ -1,6 +1,7 @@
 //! Pure leftover rules, snapshot planning and before/after evaluation.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -269,7 +270,7 @@ pub struct ClassifiedLeftover {
     pub observed_size_bytes: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotPlan {
     #[serde(default)]
     pub paths: Vec<PathSnapshotRoot>,
@@ -277,6 +278,23 @@ pub struct SnapshotPlan {
     pub registry: Vec<RegistrySnapshotRoot>,
     #[serde(default)]
     pub registry_values: Vec<RegistryValueSnapshotRoot>,
+    #[serde(default = "default_capture_registry_descendants")]
+    pub capture_registry_descendants: bool,
+}
+
+impl Default for SnapshotPlan {
+    fn default() -> Self {
+        Self {
+            paths: Vec::new(),
+            registry: Vec::new(),
+            registry_values: Vec::new(),
+            capture_registry_descendants: true,
+        }
+    }
+}
+
+fn default_capture_registry_descendants() -> bool {
+    true
 }
 
 impl SnapshotPlan {
@@ -431,7 +449,10 @@ pub fn build_snapshot_plan(app: &InstalledApp, locations: &SystemLocations) -> S
 ///
 /// Every candidate is a name match and therefore requires explicit review.
 pub fn build_name_scan_plan(name: &str, locations: &SystemLocations) -> SnapshotPlan {
-    let mut plan = SnapshotPlan::default();
+    let mut plan = SnapshotPlan {
+        capture_registry_descendants: false,
+        ..SnapshotPlan::default()
+    };
     let name = name.trim();
     if !is_guessable_folder_name(name) {
         return plan;
@@ -452,7 +473,10 @@ pub fn build_registry_scan_plan(
     key_name: &str,
     locations: &SystemLocations,
 ) -> SnapshotPlan {
-    let mut plan = SnapshotPlan::default();
+    let mut plan = SnapshotPlan {
+        capture_registry_descendants: false,
+        ..SnapshotPlan::default()
+    };
     add_uninstall_registry_root(
         &mut plan,
         hive,
@@ -532,19 +556,24 @@ pub fn build_global_scan_plan(
     discovered: &[String],
     locations: &SystemLocations,
 ) -> SnapshotPlan {
-    let mut plan = SnapshotPlan::default();
+    let mut plan = SnapshotPlan {
+        capture_registry_descendants: false,
+        ..SnapshotPlan::default()
+    };
+    let mut builder = PlanBuilder::new(&mut plan);
     for name in select_global_scan_names(installed, discovered) {
         let name_plan = build_name_scan_plan(&name, locations);
         for root in name_plan.paths {
-            add_path_root(&mut plan, root.path, root.source, root.ownership, locations);
+            builder.add_path_root(root.path, root.source, root.ownership, locations);
         }
         for root in name_plan.registry {
-            add_registry_root(&mut plan, root.key, root.source, root.ownership);
+            builder.add_registry_root(root.key, root.source, root.ownership);
         }
         for root in name_plan.registry_values {
-            add_registry_value_root(&mut plan, root.key, root.name, root.source, root.ownership);
+            builder.add_registry_value_root(root.key, root.name, root.source, root.ownership);
         }
     }
+    drop(builder);
     plan
 }
 
@@ -586,14 +615,37 @@ pub fn extend_plan_with_discovered_registry(
     candidates: &[RegistryScanCandidate],
     ownership: OwnershipEvidence,
 ) {
-    for candidate in candidates {
+    let result =
+        extend_plan_with_discovered_registry_checked(plan, candidates, ownership, |_, _| {
+            Ok::<(), Infallible>(())
+        });
+    match result {
+        Ok(()) => {}
+        Err(never) => match never {},
+    }
+}
+
+/// Add discovered registry candidates while periodically yielding control to
+/// the caller for progress and cancellation checks.
+pub fn extend_plan_with_discovered_registry_checked<E>(
+    plan: &mut SnapshotPlan,
+    candidates: &[RegistryScanCandidate],
+    ownership: OwnershipEvidence,
+    mut checkpoint: impl FnMut(usize, usize) -> Result<(), E>,
+) -> Result<(), E> {
+    const CHECKPOINT_CANDIDATES: usize = 128;
+    let total = candidates.len();
+    let mut builder = PlanBuilder::new(plan);
+    for (index, candidate) in candidates.iter().enumerate() {
+        if index % CHECKPOINT_CANDIDATES == 0 {
+            checkpoint(index, total)?;
+        }
         let Some(normalized) = candidate.key.normalized_path() else {
             continue;
         };
         if let Some(value_name) = &candidate.value_name {
             if !value_name.trim().is_empty() && is_startup_run_key(&normalized) {
-                add_registry_value_root(
-                    plan,
+                builder.add_registry_value_root(
                     candidate.key.clone(),
                     value_name.clone(),
                     LeftoverSource::StartupEntry,
@@ -618,8 +670,10 @@ pub fn extend_plan_with_discovered_registry(
         } else {
             continue;
         };
-        add_registry_root(plan, candidate.key.clone(), source, ownership);
+        builder.add_registry_root(candidate.key.clone(), source, ownership);
     }
+    checkpoint(total, total)?;
+    Ok(())
 }
 
 fn is_global_scan_ignored_name(name: &str) -> bool {
@@ -1149,11 +1203,12 @@ pub fn evaluate_leftover_plan(
         let Some(entry) = after.files.get(&root.normalized_path) else {
             continue;
         };
-        let contains_reparse_point = after.files.iter().any(|(path, observed)| {
-            path != &root.normalized_path
-                && root.normalized_path.is_same_or_ancestor_of(path)
-                && observed.reparse_point
-        });
+        let prefix = format!("{}\\", root.normalized_path.as_str());
+        let contains_reparse_point = after
+            .files
+            .range(root.normalized_path.descendant_lower_bound()..)
+            .take_while(|(path, _)| path.as_str().starts_with(&prefix))
+            .any(|(_, observed)| observed.reparse_point);
         candidates.push(LeftoverCandidate::filesystem(
             root.path.clone(),
             root.source,
@@ -1211,12 +1266,7 @@ pub fn evaluate_leftover_plan(
             item
         })
         .collect();
-    items.sort_by(|left, right| {
-        left.candidate
-            .target
-            .sort_key()
-            .cmp(&right.candidate.target.sort_key())
-    });
+    items.sort_by_cached_key(|item| item.candidate.target.sort_key());
 
     LeftoverReport {
         app_id: app_id.to_string(),
@@ -1233,11 +1283,18 @@ fn observed_size_bytes(snapshot: &UninstallSnapshot, target: &LeftoverTarget) ->
     let normalized = NormalizedPath::parse(path).ok()?;
     let mut found = false;
     let mut size = 0_u64;
-    for (entry_path, entry) in &snapshot.files {
-        if *entry_path == normalized || normalized.is_same_or_ancestor_of(entry_path) {
-            found = true;
-            size = size.saturating_add(entry.size);
-        }
+    if let Some(entry) = snapshot.files.get(&normalized) {
+        found = true;
+        size = size.saturating_add(entry.size);
+    }
+    let prefix = format!("{}\\", normalized.as_str());
+    for (_, entry) in snapshot
+        .files
+        .range(normalized.descendant_lower_bound()..)
+        .take_while(|(entry_path, _)| entry_path.as_str().starts_with(&prefix))
+    {
+        found = true;
+        size = size.saturating_add(entry.size);
     }
     found.then_some(size)
 }
@@ -1751,6 +1808,131 @@ fn add_uninstall_registry_root(
         LeftoverSource::UninstallRegistryKey,
         ownership,
     );
+}
+
+struct PlanBuilder<'a> {
+    plan: &'a mut SnapshotPlan,
+    registry_ids: HashSet<String>,
+    registry_value_ids: HashSet<String>,
+    path_keys: BTreeSet<String>,
+}
+
+impl<'a> PlanBuilder<'a> {
+    fn new(plan: &'a mut SnapshotPlan) -> Self {
+        let registry_ids = plan
+            .registry
+            .iter()
+            .filter_map(|root| root.key.key_id())
+            .collect();
+        let registry_value_ids = plan
+            .registry_values
+            .iter()
+            .filter_map(|root| root.key.value_id(&root.name))
+            .collect();
+        let path_keys = plan
+            .paths
+            .iter()
+            .map(|root| root.normalized_path.as_str().to_string())
+            .collect();
+        Self {
+            plan,
+            registry_ids,
+            registry_value_ids,
+            path_keys,
+        }
+    }
+
+    fn add_registry_root(
+        &mut self,
+        key: RegistryKeyRef,
+        source: LeftoverSource,
+        ownership: OwnershipEvidence,
+    ) {
+        let Some(key_id) = key.key_id() else {
+            return;
+        };
+        if !self.registry_ids.insert(key_id) {
+            return;
+        }
+        self.plan.registry.push(RegistrySnapshotRoot {
+            key,
+            source,
+            ownership,
+        });
+    }
+
+    fn add_registry_value_root(
+        &mut self,
+        key: RegistryKeyRef,
+        name: String,
+        source: LeftoverSource,
+        ownership: OwnershipEvidence,
+    ) {
+        if name.trim().is_empty() || name.contains('\0') {
+            return;
+        }
+        let Some(value_id) = key.value_id(&name) else {
+            return;
+        };
+        if !self.registry_value_ids.insert(value_id) {
+            return;
+        }
+        self.plan.registry_values.push(RegistryValueSnapshotRoot {
+            key,
+            name,
+            source,
+            ownership,
+        });
+    }
+
+    fn add_path_root(
+        &mut self,
+        path: PathBuf,
+        source: LeftoverSource,
+        ownership: OwnershipEvidence,
+        locations: &SystemLocations,
+    ) {
+        let Ok(normalized) = NormalizedPath::parse(&path) else {
+            return;
+        };
+        if normalized.is_filesystem_root()
+            || protected_filesystem_reason(&normalized, source, locations).is_some()
+        {
+            return;
+        }
+        if self.path_conflicts(&normalized) {
+            return;
+        }
+        self.path_keys.insert(normalized.as_str().to_string());
+        self.plan.paths.push(PathSnapshotRoot {
+            path,
+            normalized_path: normalized,
+            source,
+            ownership,
+        });
+    }
+
+    fn path_conflicts(&self, normalized: &NormalizedPath) -> bool {
+        let key = normalized.as_str();
+        if self.path_keys.contains(key) {
+            return true;
+        }
+        let mut end = key.len();
+        while let Some(index) = key[..end].rfind('\\') {
+            if index == 0 {
+                break;
+            }
+            if self.path_keys.contains(&key[..index]) {
+                return true;
+            }
+            end = index;
+        }
+        let prefix = format!("{key}\\");
+        self.path_keys
+            .range(prefix.clone()..)
+            .next()
+            .is_some_and(|existing| existing.starts_with(&prefix))
+    }
 }
 
 fn add_registry_root(
@@ -2441,6 +2623,7 @@ mod tests {
                 ownership: OwnershipEvidence::RegisteredUninstallEntry,
             }],
             registry_values: Vec::new(),
+            capture_registry_descendants: true,
         };
 
         let mut before = UninstallSnapshot::default();
@@ -2513,6 +2696,7 @@ mod tests {
                 ownership: OwnershipEvidence::RegisteredUninstallEntry,
             }],
             registry_values: Vec::new(),
+            capture_registry_descendants: true,
         };
 
         let mut after = UninstallSnapshot::default();
@@ -2559,6 +2743,75 @@ mod tests {
             .find(|item| matches!(item.candidate.target, LeftoverTarget::RegistryKey(_)))
             .expect("registry leftover");
         assert_eq!(registry_item.observed_size_bytes, None);
+    }
+
+    #[test]
+    fn prefix_ranges_ignore_sorting_siblings_when_evaluating_descendants() {
+        let locations = locations();
+        let snapshot_app = app(
+            AppSource::Registry {
+                hive: RegistryHive::CurrentUser,
+                view: RegistryView::Registry64,
+                key: "Contoso".to_string(),
+            },
+            Some(r"C:\Program Files\Contoso"),
+            "Contoso",
+        );
+        let plan = SnapshotPlan {
+            paths: vec![
+                PathSnapshotRoot::new(
+                    r"C:\Program Files\Contoso",
+                    LeftoverSource::InstallLocation,
+                    OwnershipEvidence::RegisteredInstallLocation,
+                )
+                .expect("root"),
+            ],
+            ..SnapshotPlan::default()
+        };
+        let mut after = UninstallSnapshot::default();
+        for (path, kind, size, reparse_point) in [
+            (
+                r"C:\Program Files\Contoso",
+                FilesystemKind::Directory,
+                5_u64,
+                false,
+            ),
+            (
+                r"C:\Program Files\Contoso!",
+                FilesystemKind::File,
+                100,
+                false,
+            ),
+            (
+                r"C:\Program Files\Contoso\link",
+                FilesystemKind::File,
+                7,
+                true,
+            ),
+        ] {
+            let normalized_path = NormalizedPath::parse_str(path).expect("path");
+            let entry = FilesystemSnapshotEntry {
+                path: PathBuf::from(path),
+                normalized_path: normalized_path.clone(),
+                kind,
+                size,
+                modified: None,
+                reparse_point,
+            };
+            after.files.insert(normalized_path, entry);
+        }
+
+        let report =
+            evaluate_leftover_snapshots(&snapshot_app, &plan, &locations, None, &after, &[]);
+
+        let item = report
+            .items
+            .iter()
+            .find(|item| matches!(item.candidate.target, LeftoverTarget::FileSystem(_)))
+            .expect("filesystem leftover");
+        assert_eq!(item.classification, LeftoverClass::Protected);
+        assert_eq!(item.reason, LeftoverReason::NestedReparsePoint);
+        assert_eq!(item.observed_size_bytes, Some(12));
     }
 
     #[test]
@@ -2842,6 +3095,93 @@ mod tests {
         assert_eq!(plan.registry_values.len(), 1);
         assert_eq!(plan.registry_values[0].name, "ContosoAgent");
         assert_eq!(plan.registry_values[0].source, LeftoverSource::StartupEntry);
+    }
+
+    #[test]
+    fn checked_registry_extension_is_cancellable_and_deduplicates_large_batches() {
+        let mut plan = SnapshotPlan::default();
+        let candidates: Vec<RegistryScanCandidate> = (0..300)
+            .map(|index| RegistryScanCandidate {
+                key: RegistryKeyRef::new(
+                    RegistryHive::LocalMachine,
+                    RegistryView::Registry64,
+                    format!(r"SYSTEM\CurrentControlSet\Services\OldApp{index}"),
+                ),
+                value_name: None,
+            })
+            .collect();
+        let mut checkpoints = Vec::new();
+
+        let result = extend_plan_with_discovered_registry_checked(
+            &mut plan,
+            &candidates,
+            OwnershipEvidence::NameMatch,
+            |processed, total| {
+                assert_eq!(total, candidates.len());
+                checkpoints.push(processed);
+                if processed >= 128 {
+                    Err("cancelled")
+                } else {
+                    Ok(())
+                }
+            },
+        );
+
+        assert_eq!(result, Err("cancelled"));
+        assert_eq!(checkpoints, vec![0, 128]);
+        assert_eq!(plan.registry.len(), 128);
+
+        let mut deduplicated = SnapshotPlan::default();
+        let mut repeated = Vec::new();
+        for index in 0..5_000 {
+            repeated.push(RegistryScanCandidate {
+                key: RegistryKeyRef::new(
+                    RegistryHive::LocalMachine,
+                    RegistryView::Registry64,
+                    format!(r"SYSTEM\CurrentControlSet\Services\OldApp{index}"),
+                ),
+                value_name: None,
+            });
+        }
+        repeated.extend(repeated.clone());
+        repeated.push(RegistryScanCandidate {
+            key: RegistryKeyRef::new(
+                RegistryHive::LocalMachine,
+                RegistryView::Registry64,
+                r"system\currentcontrolset\services\oldapp0",
+            ),
+            value_name: None,
+        });
+        extend_plan_with_discovered_registry(
+            &mut deduplicated,
+            &repeated,
+            OwnershipEvidence::NameMatch,
+        );
+
+        assert_eq!(deduplicated.registry.len(), 5_000);
+    }
+
+    #[test]
+    fn global_and_manual_scan_plans_only_probe_registry_roots() {
+        let locations = locations();
+        let global = build_global_scan_plan(&[], &["OldApp".to_string()], &locations);
+        let manual = build_name_scan_plan("OldApp", &locations);
+        let baseline = build_snapshot_plan(
+            &app(
+                AppSource::Registry {
+                    hive: RegistryHive::LocalMachine,
+                    view: RegistryView::Registry64,
+                    key: "Contoso".to_string(),
+                },
+                Some(r"C:\Program Files\Contoso"),
+                "Contoso",
+            ),
+            &locations,
+        );
+
+        assert!(!global.capture_registry_descendants);
+        assert!(!manual.capture_registry_descendants);
+        assert!(baseline.capture_registry_descendants);
     }
 
     #[test]

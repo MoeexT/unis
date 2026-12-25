@@ -9,7 +9,8 @@ use unis_core::{
     SnapshotPlan, SystemLocations, UNINSTALL_REGISTRY_PATH, UninstallSnapshot,
     build_global_scan_plan, build_name_scan_plan, build_registry_scan_plan, build_snapshot_plan,
     evaluate_leftover_plan, evaluate_leftover_snapshots, extend_plan_with_discovered_registry,
-    global_scan_roots, parse_registry_app_id, scan_search_terms, select_global_scan_names,
+    extend_plan_with_discovered_registry_checked, global_scan_roots, parse_registry_app_id,
+    scan_search_terms, select_global_scan_names,
 };
 use unis_platform::{
     LeftoverDiscoveryObserver, LeftoverLocationDiscovery, PlatformError, RegistryDiscoveryProgress,
@@ -399,7 +400,12 @@ fn extend_plan_with_registry_discovery_observed(
         Ok(candidates) => {
             reporter.candidates_found = observed_candidates.max(candidates.len());
             reporter.check_cancel()?;
-            extend_plan_with_discovered_registry(plan, &candidates, OwnershipEvidence::NameMatch);
+            extend_plan_with_discovered_registry_checked(
+                plan,
+                &candidates,
+                OwnershipEvidence::NameMatch,
+                |_, _| reporter.check_cancel(),
+            )?;
             reporter.complete_phase();
             reporter.check_cancel()
         }
@@ -2103,6 +2109,9 @@ mod tests {
         );
         let last = observer.progress.last().expect("final progress");
         assert_eq!(last.completed_units, last.total_units);
+        let plans = snapshotter.plans.lock();
+        assert_eq!(plans.len(), 1);
+        assert!(!plans[0].capture_registry_descendants);
     }
 
     #[test]
