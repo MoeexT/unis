@@ -3,9 +3,11 @@
 use unis_core::{
     GLOBAL_SCAN_APP_ID, GLOBAL_SCAN_APP_NAME, InstalledApp, LeftoverCandidate, LeftoverPreview,
     LeftoverReport, LeftoverSelection, LeftoverSelectionError, LeftoverSelectionSummary,
-    LeftoverTarget, SnapshotDiff, SnapshotPlan, SystemLocations, UninstallSnapshot,
+    LeftoverTarget, OwnershipEvidence, RegistryHive, RegistryKeyRef, RegistryView, SnapshotDiff,
+    SnapshotPlan, SystemLocations, UNINSTALL_REGISTRY_PATH, UninstallSnapshot,
     build_global_scan_plan, build_name_scan_plan, build_registry_scan_plan, build_snapshot_plan,
-    evaluate_leftover_plan, evaluate_leftover_snapshots, global_scan_roots, parse_registry_app_id,
+    evaluate_leftover_plan, evaluate_leftover_snapshots, extend_plan_with_discovered_registry,
+    global_scan_roots, parse_registry_app_id, scan_search_terms, select_global_scan_names,
 };
 use unis_platform::{
     LeftoverLocationDiscovery, SnapshotSource, WindowsLeftoverLocationDiscovery,
@@ -115,10 +117,29 @@ pub fn leftover_snapshot_plan_with(
     build_snapshot_plan(app, locations)
 }
 
+fn extend_plan_with_registry_discovery(
+    plan: &mut SnapshotPlan,
+    names: &[String],
+    discovery: &(impl LeftoverLocationDiscovery + ?Sized),
+) -> Result<(), AppError> {
+    let terms = scan_search_terms(names, plan);
+    if terms.is_empty() {
+        return Ok(());
+    }
+    let candidates = discovery.registry_candidates(&terms)?;
+    extend_plan_with_discovered_registry(plan, &candidates, OwnershipEvidence::NameMatch);
+    Ok(())
+}
+
 /// Capture the pre-uninstall baseline using the real Windows snapshotter.
 pub fn capture_leftover_session(app: &InstalledApp) -> Result<LeftoverSnapshotSession, AppError> {
     let locations = current_system_locations();
-    capture_leftover_session_with(app, &locations, &WindowsSnapshotSource::new())
+    capture_leftover_session_with_discovery(
+        app,
+        &locations,
+        &WindowsLeftoverLocationDiscovery::new(),
+        &WindowsSnapshotSource::new(),
+    )
 }
 
 /// Capture the pre-uninstall baseline using injected locations and snapshotter.
@@ -128,6 +149,23 @@ pub fn capture_leftover_session_with(
     snapshotter: &(impl SnapshotSource + ?Sized),
 ) -> Result<LeftoverSnapshotSession, AppError> {
     let plan = build_snapshot_plan(app, locations);
+    let snapshot = snapshotter.capture(&plan)?;
+    Ok(LeftoverSnapshotSession {
+        locations: locations.clone(),
+        plan,
+        snapshot,
+    })
+}
+
+/// Capture the pre-uninstall baseline with injected discovery and snapshotter.
+pub fn capture_leftover_session_with_discovery(
+    app: &InstalledApp,
+    locations: &SystemLocations,
+    discovery: &(impl LeftoverLocationDiscovery + ?Sized),
+    snapshotter: &(impl SnapshotSource + ?Sized),
+) -> Result<LeftoverSnapshotSession, AppError> {
+    let mut plan = build_snapshot_plan(app, locations);
+    extend_plan_with_registry_discovery(&mut plan, std::slice::from_ref(&app.name), discovery)?;
     let snapshot = snapshotter.capture(&plan)?;
     Ok(LeftoverSnapshotSession {
         locations: locations.clone(),
@@ -187,7 +225,12 @@ pub fn evaluate_captured_leftovers(
 /// Scan the current leftover state of an installed application.
 pub fn scan_leftovers(app: &InstalledApp) -> Result<LeftoverPreviewSession, AppError> {
     let locations = current_system_locations();
-    scan_leftovers_with(app, &locations, &WindowsSnapshotSource::new())
+    scan_leftovers_with_discovery(
+        app,
+        &locations,
+        &WindowsLeftoverLocationDiscovery::new(),
+        &WindowsSnapshotSource::new(),
+    )
 }
 
 /// Scan an installed application using injected locations and snapshotter.
@@ -202,11 +245,31 @@ pub fn scan_leftovers_with(
     Ok(LeftoverPreviewSession::from_report(&report))
 }
 
+/// Scan an installed application with injected leftover discovery.
+pub fn scan_leftovers_with_discovery(
+    app: &InstalledApp,
+    locations: &SystemLocations,
+    discovery: &(impl LeftoverLocationDiscovery + ?Sized),
+    snapshotter: &(impl SnapshotSource + ?Sized),
+) -> Result<LeftoverPreviewSession, AppError> {
+    let mut plan = build_snapshot_plan(app, locations);
+    extend_plan_with_registry_discovery(&mut plan, std::slice::from_ref(&app.name), discovery)?;
+    let snapshot = snapshotter.capture(&plan)?;
+    let report = evaluate_leftover_plan(&app.id, &app.name, &plan, locations, None, &snapshot, &[]);
+    Ok(LeftoverPreviewSession::from_report(&report))
+}
+
 /// Capture the pre-uninstall baseline, ignoring read-only capture failures so
 /// an unavailable snapshot never blocks the uninstall itself.
 pub fn try_capture_leftover_session(app: &InstalledApp) -> Option<LeftoverSnapshotSession> {
     let locations = current_system_locations();
-    try_capture_leftover_session_with(app, &locations, &WindowsSnapshotSource::new())
+    capture_leftover_session_with_discovery(
+        app,
+        &locations,
+        &WindowsLeftoverLocationDiscovery::new(),
+        &WindowsSnapshotSource::new(),
+    )
+    .ok()
 }
 
 /// Capture the pre-uninstall baseline with injected collaborators, returning
@@ -225,8 +288,12 @@ pub fn scan_leftovers_after_uninstall(
     app: &InstalledApp,
     before: Option<&LeftoverSnapshotSession>,
 ) -> Result<LeftoverPreviewSession, AppError> {
-    let locations = current_system_locations();
-    scan_leftovers_after_uninstall_with(app, before, &locations, &WindowsSnapshotSource::new())
+    let Some(before) = before else {
+        return scan_leftovers(app);
+    };
+    let after = capture_after_snapshot_with(before, &WindowsSnapshotSource::new())?;
+    let report = compare_leftover_snapshots(app, before, &after, &[]);
+    Ok(LeftoverPreviewSession::from_report(&report))
 }
 
 /// Scan leftovers after an uninstall with injected collaborators.
@@ -253,7 +320,12 @@ pub fn scan_leftovers_after_uninstall_with(
 /// target is treated as a folder name, so every result needs explicit review.
 pub fn scan_leftovers_by_target(target: &str) -> Result<LeftoverPreviewSession, AppError> {
     let locations = current_system_locations();
-    scan_leftovers_by_target_with(target, &locations, &WindowsSnapshotSource::new())
+    scan_leftovers_by_target_with_discovery(
+        target,
+        &locations,
+        &WindowsLeftoverLocationDiscovery::new(),
+        &WindowsSnapshotSource::new(),
+    )
 }
 
 /// Scan a former application target using injected locations and snapshotter.
@@ -274,6 +346,36 @@ pub fn scan_leftovers_by_target_with(
             plan,
         )
     };
+    let snapshot = if plan.is_empty() {
+        UninstallSnapshot::default()
+    } else {
+        snapshotter.capture(&plan)?
+    };
+    let report = evaluate_leftover_plan(&app_id, &app_name, &plan, locations, None, &snapshot, &[]);
+    Ok(LeftoverPreviewSession::from_report(&report))
+}
+
+/// Scan a former application target with injected discovery and snapshotter.
+pub fn scan_leftovers_by_target_with_discovery(
+    target: &str,
+    locations: &SystemLocations,
+    discovery: &(impl LeftoverLocationDiscovery + ?Sized),
+    snapshotter: &(impl SnapshotSource + ?Sized),
+) -> Result<LeftoverPreviewSession, AppError> {
+    let trimmed = target.trim();
+    let (app_id, app_name, mut plan) =
+        if let Some((hive, view, key)) = parse_registry_app_id(trimmed) {
+            let plan = build_registry_scan_plan(hive, view, &key, locations);
+            (trimmed.to_string(), key, plan)
+        } else {
+            let plan = build_name_scan_plan(trimmed, locations);
+            (
+                format!("scan:{}", trimmed.to_lowercase()),
+                trimmed.to_string(),
+                plan,
+            )
+        };
+    extend_plan_with_registry_discovery(&mut plan, std::slice::from_ref(&app_name), discovery)?;
     let snapshot = if plan.is_empty() {
         UninstallSnapshot::default()
     } else {
@@ -308,7 +410,17 @@ pub fn scan_global_leftovers_with(
     for root in global_scan_roots(locations) {
         discovered.extend(discovery.child_directories(&root)?);
     }
-    let plan = build_global_scan_plan(installed, &discovered, locations);
+    for (hive, view) in [
+        (RegistryHive::LocalMachine, RegistryView::Registry64),
+        (RegistryHive::LocalMachine, RegistryView::Registry32),
+        (RegistryHive::CurrentUser, RegistryView::Registry64),
+    ] {
+        let key = RegistryKeyRef::new(hive, view, UNINSTALL_REGISTRY_PATH);
+        discovered.extend(discovery.registry_subkey_names(&key)?);
+    }
+    let names = select_global_scan_names(installed, &discovered);
+    let mut plan = build_global_scan_plan(installed, &discovered, locations);
+    extend_plan_with_registry_discovery(&mut plan, &names, discovery)?;
     let snapshot = if plan.is_empty() {
         UninstallSnapshot::default()
     } else {
@@ -336,7 +448,7 @@ mod tests {
         AppSource, ClassifiedLeftover, FilesystemKind, FilesystemSnapshotEntry, InstallScope,
         LeftoverCandidate, LeftoverClass, LeftoverReason, LeftoverReport, LeftoverSelectionError,
         LeftoverSource, LeftoverTarget, NormalizedPath, OwnershipEvidence, PathFacts, RegistryHive,
-        RegistrySnapshotEntry, RegistryView, SnapshotTimestamp,
+        RegistryScanCandidate, RegistrySnapshotEntry, RegistryView, SnapshotTimestamp,
     };
     use unis_platform::{LeftoverLocationDiscovery, PlatformError, SnapshotSource};
 
@@ -497,7 +609,14 @@ mod tests {
 
         assert_eq!(snapshotter.plans.lock().len(), 1);
         assert_eq!(snapshotter.plans.lock()[0], session.plan);
-        assert_eq!(session.plan.registry.len(), 1);
+        assert!(session.plan.registry.iter().any(|root| {
+            root.source == LeftoverSource::UninstallRegistryKey
+                && root.ownership == OwnershipEvidence::RegisteredUninstallEntry
+                && root.key.key_id().as_deref()
+                    == Some(
+                        "hkcu:64:key:software\\microsoft\\windows\\currentversion\\uninstall\\contoso",
+                    )
+        }));
         assert!(session.plan.paths.iter().any(|root| {
             root.source == LeftoverSource::InstallLocation
                 && root.ownership == OwnershipEvidence::RegisteredInstallLocation
@@ -950,6 +1069,9 @@ mod tests {
 
     struct FakeDiscovery {
         directories: HashMap<PathBuf, Vec<String>>,
+        registry_keys: HashMap<String, Vec<String>>,
+        candidates: Vec<RegistryScanCandidate>,
+        terms: Mutex<Vec<String>>,
         fail: bool,
     }
 
@@ -959,6 +1081,31 @@ mod tests {
                 return Err(PlatformError::LeftoverDiscoveryIo);
             }
             Ok(self.directories.get(root).cloned().unwrap_or_default())
+        }
+
+        fn registry_subkey_names(
+            &self,
+            key: &RegistryKeyRef,
+        ) -> Result<Vec<String>, PlatformError> {
+            if self.fail {
+                return Err(PlatformError::LeftoverDiscoveryIo);
+            }
+            Ok(self
+                .registry_keys
+                .get(&key.key_id().unwrap_or_default())
+                .cloned()
+                .unwrap_or_default())
+        }
+
+        fn registry_candidates(
+            &self,
+            terms: &[String],
+        ) -> Result<Vec<RegistryScanCandidate>, PlatformError> {
+            if self.fail {
+                return Err(PlatformError::LeftoverDiscoveryIo);
+            }
+            *self.terms.lock() = terms.to_vec();
+            Ok(self.candidates.clone())
         }
     }
 
@@ -1018,6 +1165,9 @@ mod tests {
                     ],
                 ),
             ]),
+            registry_keys: HashMap::new(),
+            candidates: Vec::new(),
+            terms: Mutex::new(Vec::new()),
             fail: false,
         };
         let mut snapshot = UninstallSnapshot::default();
@@ -1103,12 +1253,225 @@ mod tests {
     }
 
     #[test]
+    fn global_scan_covers_services_startup_associations_com_tasks_and_uninstall_keys() {
+        let locations = locations();
+        let uninstall_root = RegistryKeyRef::new(
+            RegistryHive::CurrentUser,
+            RegistryView::Registry64,
+            UNINSTALL_REGISTRY_PATH,
+        );
+        let discovery = FakeDiscovery {
+            directories: HashMap::from([(
+                PathBuf::from(r"C:\Program Files"),
+                vec!["OldApp".to_string()],
+            )]),
+            registry_keys: HashMap::from([(
+                uninstall_root.key_id().expect("key id"),
+                vec!["LegacyTool".to_string(), "Contoso".to_string()],
+            )]),
+            candidates: vec![
+                RegistryScanCandidate {
+                    key: RegistryKeyRef::new(
+                        RegistryHive::LocalMachine,
+                        RegistryView::Registry64,
+                        r"SYSTEM\CurrentControlSet\Services\OldAppService",
+                    ),
+                    value_name: None,
+                },
+                RegistryScanCandidate {
+                    key: RegistryKeyRef::new(
+                        RegistryHive::CurrentUser,
+                        RegistryView::Registry64,
+                        r"Software\Classes\CLSID\{01234567-0000-0000-0000-000000000000}",
+                    ),
+                    value_name: None,
+                },
+                RegistryScanCandidate {
+                    key: RegistryKeyRef::new(
+                        RegistryHive::LocalMachine,
+                        RegistryView::Registry64,
+                        r"Software\Classes\OldApp.Document",
+                    ),
+                    value_name: None,
+                },
+                RegistryScanCandidate {
+                    key: RegistryKeyRef::new(
+                        RegistryHive::CurrentUser,
+                        RegistryView::Registry64,
+                        r"Software\Microsoft\Windows\CurrentVersion\Run",
+                    ),
+                    value_name: Some("OldAppAgent".to_string()),
+                },
+            ],
+            terms: Mutex::new(Vec::new()),
+            fail: false,
+        };
+        let mut snapshot = UninstallSnapshot::default();
+        let task_path = r"C:\Windows\System32\Tasks\OldApp";
+        let task = entry(task_path, "task", false);
+        snapshot.files.insert(task.normalized_path.clone(), task);
+        for (hive, view, path) in [
+            (
+                RegistryHive::LocalMachine,
+                RegistryView::Registry64,
+                r"SYSTEM\CurrentControlSet\Services\OldAppService",
+            ),
+            (
+                RegistryHive::CurrentUser,
+                RegistryView::Registry64,
+                r"Software\Classes\CLSID\{01234567-0000-0000-0000-000000000000}",
+            ),
+            (
+                RegistryHive::LocalMachine,
+                RegistryView::Registry64,
+                r"Software\Classes\OldApp.Document",
+            ),
+            (
+                RegistryHive::CurrentUser,
+                RegistryView::Registry64,
+                r"Software\Microsoft\Windows\CurrentVersion\Uninstall\LegacyTool",
+            ),
+        ] {
+            let key = RegistrySnapshotEntry::key(hive, view, path);
+            snapshot.registry.insert(key.id().expect("key id"), key);
+        }
+        let run_path = r"Software\Microsoft\Windows\CurrentVersion\Run";
+        let run_key = RegistrySnapshotEntry::key(
+            RegistryHive::CurrentUser,
+            RegistryView::Registry64,
+            run_path,
+        );
+        snapshot
+            .registry
+            .insert(run_key.id().expect("run key id"), run_key);
+        let run_value = RegistrySnapshotEntry::value(
+            RegistryHive::CurrentUser,
+            RegistryView::Registry64,
+            run_path,
+            "OldAppAgent",
+            1,
+            vec![0, 0],
+        );
+        snapshot
+            .registry
+            .insert(run_value.id().expect("run value id"), run_value);
+        let snapshotter = FakeSnapshotter::with_snapshot(snapshot);
+
+        let session = scan_global_leftovers_with(&[app()], &locations, &discovery, &snapshotter)
+            .expect("global scan");
+
+        assert_eq!(session.preview().counts().safe_to_clean, 0);
+        assert_eq!(session.preview().counts().needs_review, 6);
+        assert_eq!(session.summary().selected_count, 0);
+        let sources: Vec<_> = session
+            .preview()
+            .items
+            .iter()
+            .map(|item| item.source)
+            .collect();
+        for source in [
+            LeftoverSource::UninstallRegistryKey,
+            LeftoverSource::Service,
+            LeftoverSource::StartupEntry,
+            LeftoverSource::FileAssociation,
+            LeftoverSource::ComRegistryKey,
+            LeftoverSource::ScheduledTask,
+        ] {
+            assert!(sources.contains(&source), "missing {source:?}: {sources:?}");
+        }
+        assert!(session.preview().items.iter().all(|item| {
+            item.classification == LeftoverClass::NeedsReview
+                && item.ownership == OwnershipEvidence::NameMatch
+        }));
+        let terms = discovery.terms.lock().clone();
+        assert!(terms.contains(&"oldapp".to_string()));
+        assert!(terms.contains(&"legacytool".to_string()));
+        assert!(
+            terms
+                .iter()
+                .any(|term| term.contains(r"c:\program files\oldapp"))
+        );
+        assert!(!terms.contains(&"contoso".to_string()));
+    }
+
+    #[test]
+    fn manual_name_scan_uses_registry_discovery_for_other_leftover_types() {
+        let locations = locations();
+        let discovery = FakeDiscovery {
+            directories: HashMap::new(),
+            registry_keys: HashMap::new(),
+            candidates: vec![
+                RegistryScanCandidate {
+                    key: RegistryKeyRef::new(
+                        RegistryHive::LocalMachine,
+                        RegistryView::Registry64,
+                        r"SYSTEM\CurrentControlSet\Services\OldAppService",
+                    ),
+                    value_name: None,
+                },
+                RegistryScanCandidate {
+                    key: RegistryKeyRef::new(
+                        RegistryHive::CurrentUser,
+                        RegistryView::Registry64,
+                        r"Software\Classes\CLSID\{01234567-0000-0000-0000-000000000000}",
+                    ),
+                    value_name: None,
+                },
+            ],
+            terms: Mutex::new(Vec::new()),
+            fail: false,
+        };
+        let mut snapshot = UninstallSnapshot::default();
+        for (hive, view, path) in [
+            (
+                RegistryHive::LocalMachine,
+                RegistryView::Registry64,
+                r"SYSTEM\CurrentControlSet\Services\OldAppService",
+            ),
+            (
+                RegistryHive::CurrentUser,
+                RegistryView::Registry64,
+                r"Software\Classes\CLSID\{01234567-0000-0000-0000-000000000000}",
+            ),
+        ] {
+            let key = RegistrySnapshotEntry::key(hive, view, path);
+            snapshot.registry.insert(key.id().expect("key id"), key);
+        }
+        let snapshotter = FakeSnapshotter::with_snapshot(snapshot);
+
+        let session =
+            scan_leftovers_by_target_with_discovery("OldApp", &locations, &discovery, &snapshotter)
+                .expect("manual scan");
+
+        assert_eq!(session.preview().counts().needs_review, 2);
+        assert_eq!(session.summary().selected_count, 0);
+        assert!(
+            session
+                .preview()
+                .items
+                .iter()
+                .any(|item| item.source == LeftoverSource::Service)
+        );
+        assert!(
+            session
+                .preview()
+                .items
+                .iter()
+                .any(|item| item.source == LeftoverSource::ComRegistryKey)
+        );
+        assert!(discovery.terms.lock().contains(&"oldapp".to_string()));
+    }
+
+    #[test]
     fn global_scan_with_only_installed_apps_skips_snapshot_capture() {
         let discovery = FakeDiscovery {
             directories: HashMap::from([(
                 PathBuf::from(r"C:\Program Files"),
                 vec!["Contoso".to_string(), "Microsoft".to_string()],
             )]),
+            registry_keys: HashMap::new(),
+            candidates: Vec::new(),
+            terms: Mutex::new(Vec::new()),
             fail: false,
         };
         let snapshotter = FakeSnapshotter::failing(PlatformError::SnapshotTooLarge);
@@ -1124,6 +1487,9 @@ mod tests {
     fn global_scan_propagates_discovery_failure() {
         let discovery = FakeDiscovery {
             directories: HashMap::new(),
+            registry_keys: HashMap::new(),
+            candidates: Vec::new(),
+            terms: Mutex::new(Vec::new()),
             fail: true,
         };
         let snapshotter = FakeSnapshotter::with_snapshot(UninstallSnapshot::default());

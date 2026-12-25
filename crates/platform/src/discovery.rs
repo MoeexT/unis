@@ -1,15 +1,28 @@
-//! Enumerates top-level folders under allow-listed leftover locations.
+//! Read-only discovery for global and name-based leftover scans.
 
 use std::path::Path;
 
+use unis_core::{RegistryKeyRef, RegistryScanCandidate};
+
 use crate::PlatformError;
 
-/// Lists candidate folder names under locations chosen by the application layer.
+/// Discovers candidate leftovers under locations chosen by the application layer.
 pub trait LeftoverLocationDiscovery {
     fn child_directories(&self, root: &Path) -> Result<Vec<String>, PlatformError>;
+
+    fn registry_subkey_names(&self, _key: &RegistryKeyRef) -> Result<Vec<String>, PlatformError> {
+        Ok(Vec::new())
+    }
+
+    fn registry_candidates(
+        &self,
+        _terms: &[String],
+    ) -> Result<Vec<RegistryScanCandidate>, PlatformError> {
+        Ok(Vec::new())
+    }
 }
 
-/// Filesystem-backed folder discovery used by global leftover scans.
+/// Filesystem- and registry-backed discovery used by leftover scans.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WindowsLeftoverLocationDiscovery;
 
@@ -44,12 +57,631 @@ impl LeftoverLocationDiscovery for WindowsLeftoverLocationDiscovery {
         names.sort_by_cached_key(|name| name.to_lowercase());
         Ok(names)
     }
+
+    fn registry_subkey_names(&self, key: &RegistryKeyRef) -> Result<Vec<String>, PlatformError> {
+        registry_scan::subkey_names(key)
+    }
+
+    fn registry_candidates(
+        &self,
+        terms: &[String],
+    ) -> Result<Vec<RegistryScanCandidate>, PlatformError> {
+        registry_scan::candidates(terms)
+    }
 }
 
 #[cfg(not(windows))]
 impl LeftoverLocationDiscovery for WindowsLeftoverLocationDiscovery {
     fn child_directories(&self, _root: &Path) -> Result<Vec<String>, PlatformError> {
         Err(PlatformError::Unsupported)
+    }
+}
+
+#[cfg(windows)]
+mod registry_scan {
+    use std::collections::HashSet;
+
+    use unis_core::{RegistryHive, RegistryKeyRef, RegistryScanCandidate, RegistryView};
+    use windows::Win32::Foundation::{
+        ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, WIN32_ERROR,
+    };
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY,
+        REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegEnumKeyExW, RegEnumValueW,
+        RegOpenKeyExW, RegQueryValueExW,
+    };
+    use windows::core::{PCWSTR, PWSTR};
+
+    use crate::PlatformError;
+    use crate::registry::UNINSTALL_KEY_PATH;
+
+    const KEY_NAME_CHARS: usize = 256;
+    const MAX_VALUE_NAME_CHARS: usize = 16_384;
+    const MAX_VALUE_BYTES: u32 = 64 * 1024;
+    const MAX_TERMS: usize = 2048;
+    const MAX_CLASS_KEYS: usize = 8_000;
+    const MAX_COM_KEYS: usize = 40_000;
+    const MAX_VALUES_PER_KEY: usize = 4_096;
+
+    struct OwnedKey(HKEY);
+
+    impl Drop for OwnedKey {
+        fn drop(&mut self) {
+            // SAFETY: the handle came from a successful RegOpenKeyExW call and
+            // is not used again after this drop.
+            unsafe {
+                let _ = RegCloseKey(self.0);
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct Collector {
+        items: Vec<RegistryScanCandidate>,
+        seen: HashSet<String>,
+    }
+
+    impl Collector {
+        fn push_key(&mut self, key: RegistryKeyRef) {
+            let Some(id) = key.key_id() else {
+                return;
+            };
+            if self.seen.insert(format!("key:{id}")) {
+                self.items.push(RegistryScanCandidate {
+                    key,
+                    value_name: None,
+                });
+            }
+        }
+
+        fn push_value(&mut self, key: RegistryKeyRef, value_name: String) {
+            let Some(id) = key.value_id(&value_name) else {
+                return;
+            };
+            if self.seen.insert(format!("value:{id}")) {
+                self.items.push(RegistryScanCandidate {
+                    key,
+                    value_name: Some(value_name),
+                });
+            }
+        }
+
+        fn finish(mut self) -> Vec<RegistryScanCandidate> {
+            self.items.sort_by(|left, right| {
+                left.key
+                    .hive
+                    .cmp(&right.key.hive)
+                    .then(left.key.view.cmp(&right.key.view))
+                    .then_with(|| {
+                        left.key
+                            .path
+                            .to_lowercase()
+                            .cmp(&right.key.path.to_lowercase())
+                    })
+                    .then_with(|| {
+                        left.value_name
+                            .as_deref()
+                            .unwrap_or_default()
+                            .to_lowercase()
+                            .cmp(
+                                &right
+                                    .value_name
+                                    .as_deref()
+                                    .unwrap_or_default()
+                                    .to_lowercase(),
+                            )
+                    })
+            });
+            self.items
+        }
+    }
+
+    pub fn subkey_names(key: &RegistryKeyRef) -> Result<Vec<String>, PlatformError> {
+        let Some(opened) = open_key(key)? else {
+            return Ok(Vec::new());
+        };
+        let mut names = enumerate_subkeys(&opened, &key.path)?;
+        names.sort_by_cached_key(|name| name.to_lowercase());
+        Ok(names)
+    }
+
+    pub fn candidates(terms: &[String]) -> Result<Vec<RegistryScanCandidate>, PlatformError> {
+        let terms = normalize_terms(terms);
+        if terms.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Collector::default();
+        collect_uninstall(&terms, &mut out)?;
+        collect_services(&terms, &mut out)?;
+        collect_startup(&terms, &mut out)?;
+        collect_applications(&terms, &mut out)?;
+        collect_file_classes(&terms, &mut out)?;
+        collect_com(&terms, &mut out)?;
+        Ok(out.finish())
+    }
+
+    fn normalize_terms(terms: &[String]) -> Vec<String> {
+        let mut normalized = Vec::new();
+        for raw in terms.iter().take(MAX_TERMS) {
+            let term = raw.trim().replace('/', "\\").to_lowercase();
+            if term.len() >= 2 && !normalized.contains(&term) {
+                normalized.push(term);
+            }
+        }
+        normalized
+    }
+
+    fn matches_term(text: &str, terms: &[String]) -> bool {
+        let normalized = text.replace('/', "\\").to_lowercase();
+        terms.iter().any(|term| normalized.contains(term))
+    }
+
+    fn hive_root(hive: RegistryHive) -> HKEY {
+        match hive {
+            RegistryHive::CurrentUser => HKEY_CURRENT_USER,
+            RegistryHive::LocalMachine => HKEY_LOCAL_MACHINE,
+        }
+    }
+
+    fn view_access(view: RegistryView) -> windows::Win32::System::Registry::REG_SAM_FLAGS {
+        match view {
+            RegistryView::Registry64 => KEY_READ | KEY_WOW64_64KEY,
+            RegistryView::Registry32 => KEY_READ | KEY_WOW64_32KEY,
+        }
+    }
+
+    fn wide(value: &str) -> Vec<u16> {
+        value.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn registry_error(key: &str, code: WIN32_ERROR) -> PlatformError {
+        PlatformError::Registry {
+            key: key.to_string(),
+            code: code.0,
+        }
+    }
+
+    fn open_key(key: &RegistryKeyRef) -> Result<Option<OwnedKey>, PlatformError> {
+        let path = wide(&key.path);
+        let mut handle = HKEY::default();
+        // SAFETY: `path` is NUL-terminated, `handle` is a valid out pointer and
+        // the predefined root handle remains valid for this call.
+        let code = unsafe {
+            RegOpenKeyExW(
+                hive_root(key.hive),
+                PCWSTR(path.as_ptr()),
+                None,
+                view_access(key.view),
+                &raw mut handle,
+            )
+        };
+        if code == ERROR_SUCCESS {
+            Ok(Some(OwnedKey(handle)))
+        } else if code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND {
+            Ok(None)
+        } else {
+            Err(registry_error(&key.path, code))
+        }
+    }
+
+    fn open_child(
+        parent: &OwnedKey,
+        name: &str,
+        key_label: &str,
+    ) -> Result<OwnedKey, PlatformError> {
+        let path = wide(name);
+        let mut handle = HKEY::default();
+        // SAFETY: `path` is NUL-terminated, `parent` is open for reading and
+        // `handle` is a valid out pointer.
+        let code = unsafe {
+            RegOpenKeyExW(
+                parent.0,
+                PCWSTR(path.as_ptr()),
+                None,
+                KEY_READ,
+                &raw mut handle,
+            )
+        };
+        if code == ERROR_SUCCESS {
+            Ok(OwnedKey(handle))
+        } else {
+            Err(registry_error(key_label, code))
+        }
+    }
+
+    fn enumerate_subkeys(key: &OwnedKey, key_label: &str) -> Result<Vec<String>, PlatformError> {
+        let mut names = Vec::new();
+        let mut buffer = [0u16; KEY_NAME_CHARS];
+        let mut index = 0u32;
+        loop {
+            let mut length = KEY_NAME_CHARS as u32;
+            // SAFETY: `buffer` is valid for `length` UTF-16 slots and every
+            // optional pointer is null.
+            let code = unsafe {
+                RegEnumKeyExW(
+                    key.0,
+                    index,
+                    Some(PWSTR(buffer.as_mut_ptr())),
+                    &mut length,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            };
+            if code == ERROR_SUCCESS {
+                names.push(String::from_utf16_lossy(&buffer[..length as usize]));
+                index += 1;
+            } else if code == ERROR_NO_MORE_ITEMS {
+                break;
+            } else {
+                return Err(registry_error(key_label, code));
+            }
+        }
+        Ok(names)
+    }
+
+    fn enumerate_value_names(
+        key: &OwnedKey,
+        key_label: &str,
+    ) -> Result<Vec<String>, PlatformError> {
+        let mut names = Vec::new();
+        let mut buffer = vec![0u16; 1024];
+        let mut index = 0u32;
+        while names.len() < MAX_VALUES_PER_KEY {
+            let mut length = buffer.len() as u32;
+            // SAFETY: `buffer` has `length` UTF-16 slots and the value data
+            // pointers are null because only the name is requested.
+            let code = unsafe {
+                RegEnumValueW(
+                    key.0,
+                    index,
+                    Some(PWSTR(buffer.as_mut_ptr())),
+                    &mut length,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            };
+            if code == ERROR_SUCCESS {
+                names.push(String::from_utf16_lossy(&buffer[..length as usize]));
+                index += 1;
+            } else if code == windows::Win32::Foundation::ERROR_MORE_DATA {
+                let required = length as usize + 1;
+                if required > MAX_VALUE_NAME_CHARS || required <= buffer.len() {
+                    break;
+                }
+                buffer.resize(required, 0);
+            } else if code == ERROR_NO_MORE_ITEMS {
+                break;
+            } else {
+                return Err(registry_error(key_label, code));
+            }
+        }
+        Ok(names)
+    }
+
+    fn read_string(key: &OwnedKey, name: &str) -> Option<String> {
+        let name = wide(name);
+        let mut value_type = REG_VALUE_TYPE(0);
+        let mut size = 0u32;
+        // SAFETY: `name` is NUL-terminated and the output pointers are valid; a
+        // null data pointer asks the API for the required size.
+        let code = unsafe {
+            RegQueryValueExW(
+                key.0,
+                PCWSTR(name.as_ptr()),
+                None,
+                Some(&raw mut value_type),
+                None,
+                Some(&raw mut size),
+            )
+        };
+        if code != ERROR_SUCCESS || size > MAX_VALUE_BYTES {
+            return None;
+        }
+        if size == 0 {
+            return Some(String::new());
+        }
+        let mut data = vec![0u8; size as usize];
+        let mut actual = size;
+        // SAFETY: `data` has `actual` writable bytes and the value name is
+        // NUL-terminated.
+        let code = unsafe {
+            RegQueryValueExW(
+                key.0,
+                PCWSTR(name.as_ptr()),
+                None,
+                Some(&raw mut value_type),
+                Some(data.as_mut_ptr()),
+                Some(&mut actual),
+            )
+        };
+        if code != ERROR_SUCCESS {
+            return None;
+        }
+        data.truncate((actual as usize).min(data.len()));
+        if value_type != REG_SZ && value_type != REG_EXPAND_SZ {
+            return None;
+        }
+        let units: Vec<u16> = data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .collect();
+        let end = units
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(units.len());
+        Some(String::from_utf16_lossy(&units[..end]))
+    }
+
+    fn collect_uninstall(terms: &[String], out: &mut Collector) -> Result<(), PlatformError> {
+        for (hive, view) in [
+            (RegistryHive::LocalMachine, RegistryView::Registry64),
+            (RegistryHive::LocalMachine, RegistryView::Registry32),
+            (RegistryHive::CurrentUser, RegistryView::Registry64),
+        ] {
+            let Some(root) = open_key(&RegistryKeyRef::new(hive, view, UNINSTALL_KEY_PATH))? else {
+                continue;
+            };
+            for name in enumerate_subkeys(&root, UNINSTALL_KEY_PATH)? {
+                let Some(child) = open_child(&root, &name, UNINSTALL_KEY_PATH).ok() else {
+                    continue;
+                };
+                let matched = matches_term(&name, terms)
+                    || [
+                        "DisplayName",
+                        "Publisher",
+                        "InstallLocation",
+                        "UninstallString",
+                    ]
+                    .iter()
+                    .filter_map(|value| read_string(&child, value))
+                    .any(|value| matches_term(&value, terms));
+                if matched {
+                    out.push_key(RegistryKeyRef::new(
+                        hive,
+                        view,
+                        format!(r"{UNINSTALL_KEY_PATH}\{name}"),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_services(terms: &[String], out: &mut Collector) -> Result<(), PlatformError> {
+        let path = r"SYSTEM\CurrentControlSet\Services";
+        let key = RegistryKeyRef::new(RegistryHive::LocalMachine, RegistryView::Registry64, path);
+        let Some(root) = open_key(&key)? else {
+            return Ok(());
+        };
+        for name in enumerate_subkeys(&root, path)? {
+            let Some(child) = open_child(&root, &name, path).ok() else {
+                continue;
+            };
+            let mut matched = matches_term(&name, terms)
+                || read_string(&child, "ImagePath")
+                    .is_some_and(|value| matches_term(&value, terms));
+            if !matched && let Ok(parameters) = open_child(&child, "Parameters", path) {
+                matched = read_string(&parameters, "ServiceDll")
+                    .is_some_and(|value| matches_term(&value, terms));
+            }
+            if matched {
+                out.push_key(RegistryKeyRef::new(
+                    RegistryHive::LocalMachine,
+                    RegistryView::Registry64,
+                    format!(r"{path}\{name}"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_startup(terms: &[String], out: &mut Collector) -> Result<(), PlatformError> {
+        for (hive, view) in [
+            (RegistryHive::CurrentUser, RegistryView::Registry64),
+            (RegistryHive::LocalMachine, RegistryView::Registry64),
+            (RegistryHive::LocalMachine, RegistryView::Registry32),
+        ] {
+            for key_name in ["Run", "RunOnce"] {
+                let path = format!(r"Software\Microsoft\Windows\CurrentVersion\{key_name}");
+                let key = RegistryKeyRef::new(hive, view, path.clone());
+                let Some(root) = open_key(&key)? else {
+                    continue;
+                };
+                for value_name in enumerate_value_names(&root, &path)? {
+                    if value_name.is_empty() {
+                        continue;
+                    }
+                    let matched = matches_term(&value_name, terms)
+                        || read_string(&root, &value_name)
+                            .is_some_and(|value| matches_term(&value, terms));
+                    if matched {
+                        out.push_value(key.clone(), value_name);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_applications(terms: &[String], out: &mut Collector) -> Result<(), PlatformError> {
+        let path = r"Software\Classes\Applications";
+        for (hive, view) in [
+            (RegistryHive::CurrentUser, RegistryView::Registry64),
+            (RegistryHive::LocalMachine, RegistryView::Registry64),
+            (RegistryHive::LocalMachine, RegistryView::Registry32),
+        ] {
+            let key = RegistryKeyRef::new(hive, view, path);
+            let Some(root) = open_key(&key)? else {
+                continue;
+            };
+            for name in enumerate_subkeys(&root, path)? {
+                let Some(child) = open_child(&root, &name, path).ok() else {
+                    continue;
+                };
+                let mut matched = matches_term(&name, terms)
+                    || read_string(&child, "").is_some_and(|value| matches_term(&value, terms));
+                if !matched
+                    && let Ok(shell) = open_child(&child, "shell", path)
+                    && let Ok(open) = open_child(&shell, "open", path)
+                    && let Ok(command) = open_child(&open, "command", path)
+                {
+                    matched =
+                        read_string(&command, "").is_some_and(|value| matches_term(&value, terms));
+                }
+                if matched {
+                    out.push_key(RegistryKeyRef::new(hive, view, format!(r"{path}\{name}")));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_file_classes(terms: &[String], out: &mut Collector) -> Result<(), PlatformError> {
+        for (hive, view) in [
+            (RegistryHive::CurrentUser, RegistryView::Registry64),
+            (RegistryHive::LocalMachine, RegistryView::Registry64),
+            (RegistryHive::LocalMachine, RegistryView::Registry32),
+        ] {
+            let root_path = r"Software\Classes";
+            let root_ref = RegistryKeyRef::new(hive, view, root_path);
+            let Some(root) = open_key(&root_ref)? else {
+                continue;
+            };
+            let names = enumerate_subkeys(&root, root_path)?;
+            let mut progids = Vec::new();
+            for name in names.into_iter().take(MAX_CLASS_KEYS) {
+                let lower = name.to_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "clsid"
+                        | "interface"
+                        | "appid"
+                        | "typelib"
+                        | "applications"
+                        | "wow6432node"
+                        | "policies"
+                ) {
+                    continue;
+                }
+                if name.starts_with('.') {
+                    if let Ok(key) = open_child(&root, &name, root_path)
+                        && let Some(progid) = read_string(&key, "")
+                    {
+                        let progid = progid.trim();
+                        if !progid.is_empty()
+                            && !progid.contains(['\\', '/', '\0'])
+                            && !progids
+                                .iter()
+                                .any(|existing: &String| existing.eq_ignore_ascii_case(progid))
+                        {
+                            progids.push(progid.to_string());
+                        }
+                    }
+                    continue;
+                }
+                if matches_term(&name, terms) {
+                    out.push_key(RegistryKeyRef::new(
+                        hive,
+                        view,
+                        format!(r"{root_path}\{name}"),
+                    ));
+                }
+            }
+            for progid in progids {
+                let class = RegistryKeyRef::new(hive, view, format!(r"{root_path}\{progid}"));
+                let Some(class_key) = open_key(&class)? else {
+                    continue;
+                };
+                let mut matched = matches_term(&progid, terms);
+                if !matched
+                    && let Ok(shell) = open_child(&class_key, "shell", root_path)
+                    && let Ok(open) = open_child(&shell, "open", root_path)
+                    && let Ok(command) = open_child(&open, "command", root_path)
+                {
+                    matched =
+                        read_string(&command, "").is_some_and(|value| matches_term(&value, terms));
+                }
+                if matched {
+                    out.push_key(class);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_com(terms: &[String], out: &mut Collector) -> Result<(), PlatformError> {
+        let mut inspected = 0usize;
+        for (hive, view) in [
+            (RegistryHive::CurrentUser, RegistryView::Registry64),
+            (RegistryHive::LocalMachine, RegistryView::Registry64),
+            (RegistryHive::LocalMachine, RegistryView::Registry32),
+        ] {
+            for kind in ["CLSID", "AppID"] {
+                let root_path = format!(r"Software\Classes\{kind}");
+                let root_ref = RegistryKeyRef::new(hive, view, root_path.clone());
+                let Some(root) = open_key(&root_ref)? else {
+                    continue;
+                };
+                for name in enumerate_subkeys(&root, &root_path)? {
+                    if inspected >= MAX_COM_KEYS {
+                        return Ok(());
+                    }
+                    inspected += 1;
+                    let Some(child) = open_child(&root, &name, &root_path).ok() else {
+                        continue;
+                    };
+                    let mut matched = matches_term(&name, terms)
+                        || read_string(&child, "").is_some_and(|value| matches_term(&value, terms))
+                        || read_string(&child, "LocalService")
+                            .is_some_and(|value| matches_term(&value, terms));
+                    if !matched {
+                        for server in ["InprocServer32", "LocalServer32"] {
+                            if let Ok(server_key) = open_child(&child, server, &root_path)
+                                && read_string(&server_key, "")
+                                    .is_some_and(|value| matches_term(&value, terms))
+                            {
+                                matched = true;
+                                break;
+                            }
+                        }
+                    }
+                    if matched {
+                        out.push_key(RegistryKeyRef::new(
+                            hive,
+                            view,
+                            format!(r"{root_path}\{name}"),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn normalizes_and_matches_terms_case_insensitively() {
+            let terms = normalize_terms(&[
+                "OldApp".to_string(),
+                "C:/Program Files/OldApp".to_string(),
+                "x".to_string(),
+            ]);
+            assert_eq!(
+                terms,
+                vec!["oldapp".to_string(), r"c:\program files\oldapp".to_string()]
+            );
+            assert!(matches_term(r"C:\Program Files\OldApp\service.exe", &terms));
+            assert!(!matches_term(r"C:\Program Files\Other\app.exe", &terms));
+        }
     }
 }
 

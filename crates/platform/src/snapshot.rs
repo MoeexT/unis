@@ -126,6 +126,19 @@ mod system {
                 .ok_or(PlatformError::SnapshotInvalidRoot)?;
             capture_registry_root(&root.key, &normalized, &mut snapshot, &mut state)?;
         }
+        for root in &plan.registry_values {
+            let key_entry =
+                RegistrySnapshotEntry::key(root.key.hive, root.key.view, root.key.path.clone());
+            let key_id = key_entry.id().ok_or(PlatformError::SnapshotInvalidRoot)?;
+            if snapshot.registry.contains_key(&key_id) {
+                continue;
+            }
+            let normalized = root
+                .key
+                .normalized_path()
+                .ok_or(PlatformError::SnapshotInvalidRoot)?;
+            capture_registry_root(&root.key, &normalized, &mut snapshot, &mut state)?;
+        }
         Ok(snapshot)
     }
 
@@ -500,6 +513,7 @@ mod tests {
                 .expect("valid root"),
             ],
             registry: Vec::new(),
+            registry_values: Vec::new(),
         }
     }
 
@@ -628,6 +642,7 @@ mod tests {
                 source: LeftoverSource::UninstallRegistryKey,
                 ownership: OwnershipEvidence::RegisteredUninstallEntry,
             }],
+            registry_values: Vec::new(),
         };
         let snapshot = WindowsSnapshotSource::new()
             .capture(&plan)

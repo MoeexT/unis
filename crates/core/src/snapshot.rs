@@ -46,6 +46,10 @@ impl RegistryKeyRef {
     pub fn key_id(&self) -> Option<String> {
         registry_key_id(self.hive, self.view, &self.path)
     }
+
+    pub fn value_id(&self, value_name: &str) -> Option<String> {
+        registry_value_id(self.hive, self.view, &self.path, value_name)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,6 +1,6 @@
 //! Pure leftover rules, snapshot planning and before/after evaluation.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -275,11 +275,13 @@ pub struct SnapshotPlan {
     pub paths: Vec<PathSnapshotRoot>,
     #[serde(default)]
     pub registry: Vec<RegistrySnapshotRoot>,
+    #[serde(default)]
+    pub registry_values: Vec<RegistryValueSnapshotRoot>,
 }
 
 impl SnapshotPlan {
     pub fn is_empty(&self) -> bool {
-        self.paths.is_empty() && self.registry.is_empty()
+        self.paths.is_empty() && self.registry.is_empty() && self.registry_values.is_empty()
     }
 }
 
@@ -313,6 +315,21 @@ pub struct RegistrySnapshotRoot {
     pub key: RegistryKeyRef,
     pub source: LeftoverSource,
     pub ownership: OwnershipEvidence,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegistryValueSnapshotRoot {
+    pub key: RegistryKeyRef,
+    pub name: String,
+    pub source: LeftoverSource,
+    pub ownership: OwnershipEvidence,
+}
+
+/// A registry key or value found by read-only discovery before plan capture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegistryScanCandidate {
+    pub key: RegistryKeyRef,
+    pub value_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -403,6 +420,9 @@ pub fn build_snapshot_plan(app: &InstalledApp, locations: &SystemLocations) -> S
     }
 
     add_name_match_roots(&mut plan, &app.name, locations);
+    add_name_match_shortcuts(&mut plan, &app.name, locations);
+    add_name_match_registry_roots(&mut plan, &app.name);
+    add_name_match_scheduled_task(&mut plan, &app.name, locations);
 
     plan
 }
@@ -420,6 +440,7 @@ pub fn build_name_scan_plan(name: &str, locations: &SystemLocations) -> Snapshot
     add_name_match_roots(&mut plan, name, locations);
     add_name_match_shortcuts(&mut plan, name, locations);
     add_name_match_registry_roots(&mut plan, name);
+    add_name_match_scheduled_task(&mut plan, name, locations);
     plan
 }
 
@@ -447,6 +468,9 @@ pub fn build_registry_scan_plan(
         OwnershipEvidence::NameMatch,
     );
     add_name_match_roots(&mut plan, key_name, locations);
+    add_name_match_shortcuts(&mut plan, key_name, locations);
+    add_name_match_registry_roots(&mut plan, key_name);
+    add_name_match_scheduled_task(&mut plan, key_name, locations);
     plan
 }
 
@@ -517,8 +541,85 @@ pub fn build_global_scan_plan(
         for root in name_plan.registry {
             add_registry_root(&mut plan, root.key, root.source, root.ownership);
         }
+        for root in name_plan.registry_values {
+            add_registry_value_root(&mut plan, root.key, root.name, root.source, root.ownership);
+        }
     }
     plan
+}
+
+/// Build the lowercase text terms used for bounded registry discovery.
+pub fn scan_search_terms(names: &[String], plan: &SnapshotPlan) -> Vec<String> {
+    let mut terms = BTreeSet::new();
+    for raw in names {
+        let name = raw.trim();
+        if name.is_empty() || is_global_scan_ignored_name(name) {
+            continue;
+        }
+        let tokens = name_tokens(name);
+        if tokens.is_empty() {
+            continue;
+        }
+        terms.insert(name.to_lowercase());
+        let compact = compact_name(name);
+        if compact.chars().count() >= 3 {
+            terms.insert(compact);
+        }
+        terms.extend(
+            tokens
+                .into_iter()
+                .filter(|token| token.chars().count() >= 3),
+        );
+    }
+    for root in &plan.paths {
+        let path = root.normalized_path.as_str().trim_end_matches('\\');
+        if path.len() > 3 {
+            terms.insert(path.to_string());
+        }
+    }
+    terms.into_iter().collect()
+}
+
+/// Add registry keys and startup values found by read-only discovery to a plan.
+pub fn extend_plan_with_discovered_registry(
+    plan: &mut SnapshotPlan,
+    candidates: &[RegistryScanCandidate],
+    ownership: OwnershipEvidence,
+) {
+    for candidate in candidates {
+        let Some(normalized) = candidate.key.normalized_path() else {
+            continue;
+        };
+        if let Some(value_name) = &candidate.value_name {
+            if !value_name.trim().is_empty() && is_startup_run_key(&normalized) {
+                add_registry_value_root(
+                    plan,
+                    candidate.key.clone(),
+                    value_name.clone(),
+                    LeftoverSource::StartupEntry,
+                    ownership,
+                );
+            }
+            continue;
+        }
+        if normalized.split('\\').count() < 2 || is_protected_registry_path(&normalized) {
+            continue;
+        }
+        let source = if is_service_key(&candidate.key, &normalized) {
+            LeftoverSource::Service
+        } else if is_com_key(&normalized) {
+            LeftoverSource::ComRegistryKey
+        } else if is_uninstall_key(&normalized) {
+            LeftoverSource::UninstallRegistryKey
+        } else if is_app_software_key(&normalized) {
+            LeftoverSource::SoftwareRegistryKey
+        } else if is_classes_key(&normalized) {
+            LeftoverSource::FileAssociation
+        } else {
+            continue;
+        };
+        add_registry_root(plan, candidate.key.clone(), source, ownership);
+    }
 }
 
 fn is_global_scan_ignored_name(name: &str) -> bool {
@@ -869,6 +970,10 @@ fn add_name_match_roots(plan: &mut SnapshotPlan, name: &str, locations: &SystemL
 }
 
 fn add_name_match_shortcuts(plan: &mut SnapshotPlan, name: &str, locations: &SystemLocations) {
+    let name = name.trim();
+    if !is_guessable_folder_name(name) {
+        return;
+    }
     let file_name = format!("{name}.lnk");
     let mut directories = Vec::new();
     for root in [
@@ -902,6 +1007,10 @@ fn add_name_match_shortcuts(plan: &mut SnapshotPlan, name: &str, locations: &Sys
 }
 
 fn add_name_match_registry_roots(plan: &mut SnapshotPlan, name: &str) {
+    let name = name.trim();
+    if !is_guessable_folder_name(name) {
+        return;
+    }
     for (hive, view) in [
         (RegistryHive::CurrentUser, RegistryView::Registry64),
         (RegistryHive::LocalMachine, RegistryView::Registry64),
@@ -909,7 +1018,80 @@ fn add_name_match_registry_roots(plan: &mut SnapshotPlan, name: &str) {
     ] {
         add_app_software_registry_root(plan, hive, view, name, OwnershipEvidence::NameMatch);
         add_uninstall_registry_root(plan, hive, view, name, OwnershipEvidence::NameMatch);
+        add_name_match_startup_values(plan, hive, view, name);
+        add_name_match_file_association(plan, hive, view, name);
     }
+    add_registry_root(
+        plan,
+        RegistryKeyRef::new(
+            RegistryHive::LocalMachine,
+            RegistryView::Registry64,
+            format!(r"SYSTEM\CurrentControlSet\Services\{name}"),
+        ),
+        LeftoverSource::Service,
+        OwnershipEvidence::NameMatch,
+    );
+}
+
+fn add_name_match_startup_values(
+    plan: &mut SnapshotPlan,
+    hive: RegistryHive,
+    view: RegistryView,
+    name: &str,
+) {
+    for key_name in ["Run", "RunOnce"] {
+        add_registry_value_root(
+            plan,
+            RegistryKeyRef::new(
+                hive,
+                view,
+                format!(r"Software\Microsoft\Windows\CurrentVersion\{key_name}"),
+            ),
+            name.to_string(),
+            LeftoverSource::StartupEntry,
+            OwnershipEvidence::NameMatch,
+        );
+    }
+}
+
+fn add_name_match_file_association(
+    plan: &mut SnapshotPlan,
+    hive: RegistryHive,
+    view: RegistryView,
+    name: &str,
+) {
+    let executable = if name.to_lowercase().ends_with(".exe") {
+        name.to_string()
+    } else {
+        format!("{name}.exe")
+    };
+    add_registry_root(
+        plan,
+        RegistryKeyRef::new(
+            hive,
+            view,
+            format!(r"Software\Classes\Applications\{executable}"),
+        ),
+        LeftoverSource::FileAssociation,
+        OwnershipEvidence::NameMatch,
+    );
+}
+
+fn add_name_match_scheduled_task(plan: &mut SnapshotPlan, name: &str, locations: &SystemLocations) {
+    let name = name.trim();
+    if !is_guessable_folder_name(name) {
+        return;
+    }
+    let Some(windows) = locations.windows_dir.as_ref() else {
+        return;
+    };
+    add_path_root(
+        plan,
+        windows.join("System32").join("Tasks").join(name),
+        LeftoverSource::ScheduledTask,
+        OwnershipEvidence::NameMatch,
+        locations,
+    );
 }
 
 fn add_app_software_registry_root(
@@ -994,6 +1176,23 @@ pub fn evaluate_leftover_plan(
         {
             candidates.push(LeftoverCandidate::registry_key(
                 root.key.clone(),
+                root.source,
+                root.ownership,
+            ));
+        }
+    }
+
+    for root in &plan.registry_values {
+        let Some(value_id) = root.key.value_id(&root.name) else {
+            continue;
+        };
+        if matches!(
+            after.registry.get(&value_id),
+            Some(RegistrySnapshotEntry::Value { .. })
+        ) {
+            candidates.push(LeftoverCandidate::registry_value(
+                root.key.clone(),
+                root.name.clone(),
                 root.source,
                 root.ownership,
             ));
@@ -1334,7 +1533,12 @@ pub(crate) fn backup_target_protection_reason(
     match target {
         LeftoverTarget::FileSystem(path) => {
             let normalized = NormalizedPath::parse(path).ok()?;
-            protected_filesystem_reason(&normalized, LeftoverSource::InstallLocation, locations)
+            let source = if is_scheduled_task_path(&normalized, locations) {
+                LeftoverSource::ScheduledTask
+            } else {
+                LeftoverSource::InstallLocation
+            };
+            protected_filesystem_reason(&normalized, source, locations)
         }
         LeftoverTarget::RegistryKey(key) => {
             let normalized = key.normalized_path()?;
@@ -1567,6 +1771,33 @@ fn add_registry_root(
     }
     plan.registry.push(RegistrySnapshotRoot {
         key,
+        source,
+        ownership,
+    });
+}
+
+fn add_registry_value_root(
+    plan: &mut SnapshotPlan,
+    key: RegistryKeyRef,
+    name: String,
+    source: LeftoverSource,
+    ownership: OwnershipEvidence,
+) {
+    if name.trim().is_empty() || name.contains('\0') || key.value_id(&name).is_none() {
+        return;
+    }
+    let Some(key_id) = key.key_id() else {
+        return;
+    };
+    if plan.registry_values.iter().any(|root| {
+        root.key.key_id().as_deref() == Some(key_id.as_str())
+            && root.name.eq_ignore_ascii_case(&name)
+    }) {
+        return;
+    }
+    plan.registry_values.push(RegistryValueSnapshotRoot {
+        key,
+        name,
         source,
         ownership,
     });
@@ -2089,7 +2320,6 @@ mod tests {
 
         let plan = build_snapshot_plan(&registry_app, &locations);
 
-        assert_eq!(plan.paths.len(), 3);
         assert!(plan.paths.iter().any(|root| {
             root.source == LeftoverSource::InstallLocation
                 && root.normalized_path.as_str() == r"c:\users\contoso\appdata\local\contoso"
@@ -2102,10 +2332,21 @@ mod tests {
                 .count(),
             1
         );
-        assert_eq!(plan.registry.len(), 1);
-        assert_eq!(
-            plan.registry[0].key.key_id().as_deref(),
-            Some("hklm:64:key:software\\microsoft\\windows\\currentversion\\uninstall\\contoso")
+        assert!(plan.registry.iter().any(|root| {
+            root.source == LeftoverSource::UninstallRegistryKey
+                && root.key.key_id().as_deref()
+                    == Some(
+                        "hklm:64:key:software\\microsoft\\windows\\currentversion\\uninstall\\contoso",
+                    )
+        }));
+        assert!(plan.paths.iter().any(|root| {
+            root.source == LeftoverSource::ScheduledTask
+                && root.path.as_path() == Path::new(r"C:\Windows\System32\Tasks\Contoso")
+        }));
+        assert!(
+            plan.registry_values
+                .iter()
+                .any(|root| root.source == LeftoverSource::StartupEntry && root.name == "Contoso")
         );
 
         let protected_install = app(
@@ -2133,14 +2374,22 @@ mod tests {
             "Contoso MSI",
         );
         let plan = build_snapshot_plan(&machine, &locations);
-        assert_eq!(plan.registry.len(), 2);
+        let msi_roots: Vec<_> = plan
+            .registry
+            .iter()
+            .filter(|root| {
+                root.source == LeftoverSource::UninstallRegistryKey
+                    && root.key.path.ends_with(product_code)
+            })
+            .collect();
+        assert_eq!(msi_roots.len(), 2);
         assert!(
-            plan.registry
+            msi_roots
                 .iter()
                 .any(|root| root.key.view == RegistryView::Registry64)
         );
         assert!(
-            plan.registry
+            msi_roots
                 .iter()
                 .any(|root| root.key.view == RegistryView::Registry32)
         );
@@ -2148,8 +2397,16 @@ mod tests {
         let mut user = machine.clone();
         user.install_scope = InstallScope::CurrentUser;
         let plan = build_snapshot_plan(&user, &locations);
-        assert_eq!(plan.registry.len(), 1);
-        assert_eq!(plan.registry[0].key.hive, RegistryHive::CurrentUser);
+        let msi_roots: Vec<_> = plan
+            .registry
+            .iter()
+            .filter(|root| {
+                root.source == LeftoverSource::UninstallRegistryKey
+                    && root.key.path.ends_with(product_code)
+            })
+            .collect();
+        assert_eq!(msi_roots.len(), 1);
+        assert_eq!(msi_roots[0].key.hive, RegistryHive::CurrentUser);
     }
 
     #[test]
@@ -2183,6 +2440,7 @@ mod tests {
                 source: LeftoverSource::UninstallRegistryKey,
                 ownership: OwnershipEvidence::RegisteredUninstallEntry,
             }],
+            registry_values: Vec::new(),
         };
 
         let mut before = UninstallSnapshot::default();
@@ -2254,6 +2512,7 @@ mod tests {
                 source: LeftoverSource::UninstallRegistryKey,
                 ownership: OwnershipEvidence::RegisteredUninstallEntry,
             }],
+            registry_values: Vec::new(),
         };
 
         let mut after = UninstallSnapshot::default();
@@ -2306,7 +2565,6 @@ mod tests {
     fn builds_name_and_registry_scan_plans_with_review_only_name_matches() {
         let locations = locations();
         let plan = build_name_scan_plan("Contoso", &locations);
-        assert_eq!(plan.registry.len(), 6);
         assert!(
             plan.registry
                 .iter()
@@ -2324,6 +2582,20 @@ mod tests {
                 && root.key.view == RegistryView::Registry32
                 && root.key.path == r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Contoso"
         }));
+        assert!(plan.registry.iter().any(|root| {
+            root.source == LeftoverSource::Service
+                && root.key.path == r"SYSTEM\CurrentControlSet\Services\Contoso"
+        }));
+        assert!(plan.registry.iter().any(|root| {
+            root.source == LeftoverSource::FileAssociation
+                && root.key.path == r"Software\Classes\Applications\Contoso.exe"
+        }));
+        assert_eq!(plan.registry_values.len(), 6);
+        assert!(plan.registry_values.iter().all(|root| {
+            root.source == LeftoverSource::StartupEntry
+                && root.name == "Contoso"
+                && root.ownership == OwnershipEvidence::NameMatch
+        }));
         assert!(
             plan.paths
                 .iter()
@@ -2338,6 +2610,10 @@ mod tests {
                     == Path::new(
                         r"C:\Users\Contoso\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Contoso.lnk",
                     )
+        }));
+        assert!(plan.paths.iter().any(|root| {
+            root.source == LeftoverSource::ScheduledTask
+                && root.path.as_path() == Path::new(r"C:\Windows\System32\Tasks\Contoso")
         }));
         assert!(
             plan.paths
@@ -2354,7 +2630,6 @@ mod tests {
             "Contoso",
             &locations,
         );
-        assert_eq!(registry_plan.registry.len(), 2);
         assert!(registry_plan.registry.iter().any(|root| {
             root.key.path == r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Contoso"
                 && root.ownership == OwnershipEvidence::RegisteredUninstallEntry
@@ -2364,6 +2639,7 @@ mod tests {
                 && root.source == LeftoverSource::SoftwareRegistryKey
                 && root.ownership == OwnershipEvidence::NameMatch
         }));
+        assert_eq!(registry_plan.registry_values.len(), 6);
 
         let mut after = UninstallSnapshot::default();
         after.files.insert(
@@ -2401,6 +2677,203 @@ mod tests {
                 .iter()
                 .all(|item| item.reason == LeftoverReason::NameMatchRequiresReview)
         );
+    }
+
+    #[test]
+    fn evaluates_startup_services_associations_and_scheduled_tasks_as_review() {
+        let locations = locations();
+        let plan = build_name_scan_plan("Contoso", &locations);
+        let mut after = UninstallSnapshot::default();
+
+        let task_path = r"C:\Windows\System32\Tasks\Contoso";
+        after.files.insert(
+            NormalizedPath::parse_str(task_path).expect("task path"),
+            file_entry(task_path, false),
+        );
+        let service = RegistrySnapshotEntry::key(
+            RegistryHive::LocalMachine,
+            RegistryView::Registry64,
+            r"SYSTEM\CurrentControlSet\Services\Contoso",
+        );
+        after
+            .registry
+            .insert(service.id().expect("service id"), service);
+        let association = RegistrySnapshotEntry::key(
+            RegistryHive::LocalMachine,
+            RegistryView::Registry64,
+            r"Software\Classes\Applications\Contoso.exe",
+        );
+        after
+            .registry
+            .insert(association.id().expect("association id"), association);
+        let run_path = r"Software\Microsoft\Windows\CurrentVersion\Run";
+        let run_key = RegistrySnapshotEntry::key(
+            RegistryHive::CurrentUser,
+            RegistryView::Registry64,
+            run_path,
+        );
+        after
+            .registry
+            .insert(run_key.id().expect("run key id"), run_key);
+        let run_value = RegistrySnapshotEntry::value(
+            RegistryHive::CurrentUser,
+            RegistryView::Registry64,
+            run_path,
+            "Contoso",
+            1,
+            vec![0, 0],
+        );
+        after
+            .registry
+            .insert(run_value.id().expect("run value id"), run_value);
+
+        let report = evaluate_leftover_plan(
+            "scan:contoso",
+            "Contoso",
+            &plan,
+            &locations,
+            None,
+            &after,
+            &[],
+        );
+        let item = |predicate: &dyn Fn(&LeftoverTarget) -> bool| {
+            report
+                .items
+                .iter()
+                .find(|item| predicate(&item.candidate.target))
+                .expect("classified leftover")
+        };
+        let task = item(
+            &|target| matches!(target, LeftoverTarget::FileSystem(path) if path == Path::new(task_path)),
+        );
+        assert_eq!(task.candidate.source, LeftoverSource::ScheduledTask);
+        let service_item = item(
+            &|target| matches!(target, LeftoverTarget::RegistryKey(key) if key.path.ends_with(r"\Services\Contoso")),
+        );
+        assert_eq!(service_item.candidate.source, LeftoverSource::Service);
+        let association_item = item(
+            &|target| matches!(target, LeftoverTarget::RegistryKey(key) if key.path.ends_with(r"\Contoso.exe")),
+        );
+        assert_eq!(
+            association_item.candidate.source,
+            LeftoverSource::FileAssociation
+        );
+        let startup = item(
+            &|target| matches!(target, LeftoverTarget::RegistryValue { name, .. } if name == "Contoso"),
+        );
+        assert_eq!(startup.candidate.source, LeftoverSource::StartupEntry);
+        assert!(
+            [task, service_item, association_item, startup]
+                .iter()
+                .all(|item| item.classification == LeftoverClass::NeedsReview
+                    && item.reason == LeftoverReason::NameMatchRequiresReview)
+        );
+    }
+
+    #[test]
+    fn extends_plan_from_discovery_candidates_with_source_mapping() {
+        let mut plan = SnapshotPlan::default();
+        let run_key = RegistryKeyRef::new(
+            RegistryHive::CurrentUser,
+            RegistryView::Registry64,
+            r"Software\Microsoft\Windows\CurrentVersion\Run",
+        );
+        let candidates = vec![
+            RegistryScanCandidate {
+                key: RegistryKeyRef::new(
+                    RegistryHive::LocalMachine,
+                    RegistryView::Registry64,
+                    r"SYSTEM\CurrentControlSet\Services\ContosoAgent",
+                ),
+                value_name: None,
+            },
+            RegistryScanCandidate {
+                key: RegistryKeyRef::new(
+                    RegistryHive::LocalMachine,
+                    RegistryView::Registry64,
+                    r"Software\Classes\CLSID\{01234567-0000-0000-0000-000000000000}",
+                ),
+                value_name: None,
+            },
+            RegistryScanCandidate {
+                key: RegistryKeyRef::new(
+                    RegistryHive::CurrentUser,
+                    RegistryView::Registry64,
+                    r"Software\Classes\Contoso.Document",
+                ),
+                value_name: None,
+            },
+            RegistryScanCandidate {
+                key: run_key.clone(),
+                value_name: Some("ContosoAgent".to_string()),
+            },
+            RegistryScanCandidate {
+                key: RegistryKeyRef::new(
+                    RegistryHive::LocalMachine,
+                    RegistryView::Registry64,
+                    r"Software\Classes\CLSID",
+                ),
+                value_name: None,
+            },
+            RegistryScanCandidate {
+                key: RegistryKeyRef::new(
+                    RegistryHive::CurrentUser,
+                    RegistryView::Registry64,
+                    r"Software\Contoso",
+                ),
+                value_name: Some("Ignored".to_string()),
+            },
+        ];
+
+        extend_plan_with_discovered_registry(&mut plan, &candidates, OwnershipEvidence::NameMatch);
+
+        assert_eq!(plan.registry.len(), 3);
+        assert!(plan.registry.iter().any(|root| {
+            root.source == LeftoverSource::Service && root.ownership == OwnershipEvidence::NameMatch
+        }));
+        assert!(plan.registry.iter().any(|root| {
+            root.source == LeftoverSource::ComRegistryKey && root.key.path.contains(r"\CLSID\{")
+        }));
+        assert!(
+            plan.registry
+                .iter()
+                .any(|root| root.source == LeftoverSource::FileAssociation)
+        );
+        assert_eq!(plan.registry_values.len(), 1);
+        assert_eq!(plan.registry_values[0].name, "ContosoAgent");
+        assert_eq!(plan.registry_values[0].source, LeftoverSource::StartupEntry);
+    }
+
+    #[test]
+    fn search_terms_ignore_generic_names_and_include_candidate_paths() {
+        let mut plan = SnapshotPlan::default();
+        plan.paths.push(
+            PathSnapshotRoot::new(
+                r"C:\Program Files\OldApp",
+                LeftoverSource::InstallLocation,
+                OwnershipEvidence::NameMatch,
+            )
+            .expect("valid root"),
+        );
+
+        let terms = scan_search_terms(
+            &[
+                "OldApp".to_string(),
+                "App".to_string(),
+                "{12345678-1234-1234-1234-123456789ABC}".to_string(),
+            ],
+            &plan,
+        );
+
+        assert!(terms.contains(&"oldapp".to_string()));
+        assert!(terms.contains(&r"c:\program files\oldapp".to_string()));
+        assert!(!terms.contains(&"app".to_string()));
+        assert!(!terms.iter().any(|term| term.contains("12345678")));
+
+        let spaced = scan_search_terms(&["My App".to_string()], &SnapshotPlan::default());
+        assert!(spaced.contains(&"my app".to_string()));
+        assert!(spaced.contains(&"myapp".to_string()));
+        assert!(!spaced.contains(&"my".to_string()));
     }
 
     #[test]
