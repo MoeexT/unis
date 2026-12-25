@@ -145,6 +145,7 @@ pub struct InventoryView {
     actions: Arc<dyn AppActions>,
     search: Entity<InputState>,
     table: Entity<TableState<AppTable>>,
+    column_resize: Option<LiveColumnResize>,
     snapshot: Option<Arc<[InstalledApp]>>,
     icons: Arc<BTreeMap<String, Arc<RenderImage>>>,
     filter: AppFilter,
@@ -202,6 +203,17 @@ enum CleanupState {
 struct LeftoverScanCache {
     global: Option<LeftoverPreviewSession>,
     targets: BTreeMap<String, LeftoverPreviewSession>,
+}
+
+/// One divider drag, from the widths before the press to the live paired
+/// layout. The table component changes one column per pointer move; the view
+/// pairs that movement with the neighbor on the right until the drag ends.
+#[derive(Clone, Copy)]
+struct LiveColumnResize {
+    index: usize,
+    baseline_display: ColumnWidths,
+    baseline_preferred: ColumnWidths,
+    last_display: ColumnWidths,
 }
 
 const MAX_CACHED_TARGET_SCANS: usize = 32;
@@ -474,6 +486,12 @@ impl InventoryView {
                 _ => {}
             },
         );
+        let table_resize_observation = cx.observe(
+            &table,
+            |this: &mut Self, table: Entity<TableState<AppTable>>, cx: &mut Context<Self>| {
+                this.reconcile_live_column_resize(&table, cx);
+            },
+        );
         let appearance_subscription = cx.observe_window_appearance(window, |this, window, cx| {
             if this.settings.theme == ThemePreference::System {
                 apply_theme_preference(ThemePreference::System, Some(window), cx);
@@ -496,6 +514,7 @@ impl InventoryView {
             actions,
             search,
             table,
+            column_resize: None,
             snapshot: None,
             icons: Arc::new(BTreeMap::new()),
             filter: AppFilter::new(),
@@ -521,6 +540,7 @@ impl InventoryView {
             _subscriptions: vec![
                 search_subscription,
                 table_subscription,
+                table_resize_observation,
                 appearance_subscription,
                 bounds_subscription,
             ],
@@ -807,32 +827,116 @@ impl InventoryView {
         let Some(reported) = column_widths_from_pixels(widths) else {
             return;
         };
+        let live = self.column_resize.take();
+        let (current_display, current_preferred) = {
+            let delegate = self.table.read(cx).delegate();
+            (delegate.display_column_widths(), delegate.column_widths)
+        };
+        if live.is_some() {
+            // A live drag already applied the paired layout; the event only
+            // closes the gesture, so persist what the view already displays.
+            self.settings.column_widths = current_preferred;
+            self.note_settings_changed(cx);
+            return;
+        }
+        if reported == current_display {
+            return;
+        }
+        let previous = self.settings.column_widths;
         let updated = self
             .table
             .read(cx)
             .delegate()
             .preferred_widths_after_resize(reported);
-        if updated == self.settings.column_widths {
-            return;
-        }
         self.settings.column_widths = updated;
         self.table.update(cx, |table, cx| {
             table.delegate_mut().set_column_widths(updated);
-            let rounded = widths
-                .iter()
-                .zip(reported.to_array())
-                .any(|(width, normalized)| pixel_to_width(*width) != normalized);
-            // A fitted table must rebuild its columns after a resize so the new
-            // preference is laid out within the window again.
-            let refit = table.delegate().display_column_widths() != reported;
-            if rounded || refit {
-                table.refresh(cx);
-            }
+            // The component reported only the column left of the divider;
+            // rebuilding applies the splitter result to both sides.
+            table.refresh(cx);
         });
-        self.note_settings_changed(cx);
+        if updated != previous {
+            self.note_settings_changed(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// Keeps a divider drag paired while the pointer is still down.
+    ///
+    /// The table component's resize handle changes only the column on the
+    /// left of the divider and reports it on release. Re-deriving both sides
+    /// from the gesture baseline on every live change makes the boundary and
+    /// the column on its right follow the pointer immediately.
+    fn reconcile_live_column_resize(
+        &mut self,
+        table_entity: &Entity<TableState<AppTable>>,
+        cx: &mut Context<Self>,
+    ) {
+        let (before_display, before_preferred, available, live) = {
+            let table = table_entity.read(cx);
+            let delegate = table.delegate();
+            let mut live = [0_u16; COLUMNS.len()];
+            for (index, slot) in live.iter_mut().enumerate() {
+                let Some(width) = table.col_width(index) else {
+                    return;
+                };
+                *slot = pixel_to_width(width);
+            }
+            (
+                delegate.display_column_widths(),
+                delegate.column_widths,
+                delegate.available_width,
+                ColumnWidths::from_array(live),
+            )
+        };
+        let before_values = before_display.to_array();
+        let live_values = live.to_array();
+        let mut changed = None;
+        for index in 0..COLUMNS.len() {
+            if before_values[index] == live_values[index] {
+                continue;
+            }
+            if changed.is_some() {
+                // More than one column moving is not the component's
+                // single-column resize; leave it alone.
+                self.column_resize = None;
+                return;
+            }
+            changed = Some(index);
+        }
+        let Some(index) = changed else {
+            return;
+        };
+
+        let (baseline_display, baseline_preferred) = match self.column_resize {
+            Some(state) if state.index == index && state.last_display == before_display => {
+                (state.baseline_display, state.baseline_preferred)
+            }
+            _ => (before_display, before_preferred),
+        };
+        let delta = i32::from(live_values[index]) - i32::from(baseline_display.to_array()[index]);
+        let after_display = split_column_resize(baseline_display, index, delta, available);
+        let after_preferred = if baseline_display == baseline_preferred {
+            after_display.clamped()
+        } else {
+            preferences_for_fitted_display(after_display, baseline_preferred, available)
+        };
+        self.column_resize = Some(LiveColumnResize {
+            index,
+            baseline_display,
+            baseline_preferred,
+            last_display: after_display,
+        });
+        self.settings.column_widths = after_preferred;
+        table_entity.update(cx, |table, cx| {
+            table.delegate_mut().set_column_widths(after_preferred);
+            table.refresh(cx);
+        });
     }
 
     fn reset_column_widths(&mut self, cx: &mut Context<Self>) {
+        self.column_resize = None;
         let defaults = ColumnWidths::default();
         if self.settings.column_widths == defaults {
             return;
@@ -5723,6 +5827,160 @@ fn fit_column_widths(preferred: ColumnWidths, available: f32) -> ColumnWidths {
     ColumnWidths::from_array(result)
 }
 
+fn split_column_resize(
+    before: ColumnWidths,
+    index: usize,
+    delta: i32,
+    available: Option<Pixels>,
+) -> ColumnWidths {
+    let mut after = before.to_array().map(i32::from);
+    let available = available.map(|width| f32::from(width).floor() as i32);
+    let limits = COLUMN_LIMITS.map(|(minimum, maximum)| (i32::from(minimum), i32::from(maximum)));
+
+    if index + 1 >= after.len() {
+        let (minimum, maximum) = limits[index];
+        let mut width = (after[index] + delta).clamp(minimum, maximum);
+        if let Some(limit) = available {
+            let others: i32 = after
+                .iter()
+                .enumerate()
+                .filter(|(position, _)| *position != index)
+                .map(|(_, value)| *value)
+                .sum();
+            width = width.min((limit - others).max(minimum));
+        }
+        after[index] = width;
+        return ColumnWidths::from_array(after.map(|value| value as u16)).clamped();
+    }
+
+    let (left, right) = (index, index + 1);
+    if delta > 0 {
+        let movement = delta
+            .min(limits[left].1 - after[left])
+            .min(after[right] - limits[right].0);
+        after[left] += movement;
+        after[right] -= movement;
+    } else if delta < 0 {
+        let amount = -delta;
+        let movement = amount
+            .min(after[left] - limits[left].0)
+            .min(limits[right].1 - after[right]);
+        after[left] -= movement;
+        after[right] += movement;
+    }
+    ColumnWidths::from_array(after.map(|value| value as u16)).clamped()
+}
+
+fn preferences_for_fitted_display(
+    after: ColumnWidths,
+    old_preferred: ColumnWidths,
+    available: Option<Pixels>,
+) -> ColumnWidths {
+    let Some(available) = available else {
+        return after.clamped();
+    };
+    let limit = f32::from(available).floor() as i32;
+    let after_values = after.to_array().map(i32::from);
+    let after_sum: i32 = after_values.iter().sum();
+    if after_sum != limit {
+        return after.clamped();
+    }
+    let minimums = COLUMN_LIMITS.map(|(minimum, _)| i32::from(minimum));
+    let maximums = COLUMN_LIMITS.map(|(_, maximum)| i32::from(maximum));
+    let minimum_sum: i32 = minimums.iter().sum();
+    let spare = limit - minimum_sum;
+    if spare <= 0 {
+        return after.clamped();
+    }
+    let old_values = old_preferred.to_array().map(i32::from);
+    let old_total: i32 = old_values
+        .iter()
+        .zip(minimums)
+        .map(|(value, minimum)| (value - minimum).max(0))
+        .sum();
+    if old_total <= 0 {
+        return after.clamped();
+    }
+    let target: [i32; 5] = std::array::from_fn(|index| {
+        let extra =
+            (after_values[index] - minimums[index]).clamp(0, maximums[index] - minimums[index]);
+        let scaled =
+            (i64::from(extra) * i64::from(old_total) + i64::from(spare) / 2) / i64::from(spare);
+        scaled.clamp(0, i64::from(maximums[index] - minimums[index])) as i32
+    });
+    search_fitted_preferences(&target, &minimums, &maximums, after, available)
+        .map(|extras| {
+            ColumnWidths::from_array(std::array::from_fn(|index| {
+                (minimums[index] + extras[index]) as u16
+            }))
+        })
+        .unwrap_or_else(|| after.clamped())
+        .clamped()
+}
+
+fn search_fitted_preferences(
+    target: &[i32; 5],
+    minimums: &[i32; 5],
+    maximums: &[i32; 5],
+    expected: ColumnWidths,
+    available: Pixels,
+) -> Option<[i32; 5]> {
+    struct Search {
+        target: [i32; 5],
+        minimums: [i32; 5],
+        maximums: [i32; 5],
+        expected: ColumnWidths,
+        available: Pixels,
+        target_total: i32,
+        best: Option<((i32, i32), [i32; 5])>,
+    }
+
+    impl Search {
+        fn visit(&mut self, index: usize, extras: &mut [i32; 5]) {
+            if index == extras.len() {
+                let values = std::array::from_fn(|position| {
+                    (self.minimums[position] + extras[position]) as u16
+                });
+                let candidate = ColumnWidths::from_array(values);
+                if fit_column_widths(candidate, f32::from(self.available)) != self.expected {
+                    return;
+                }
+                let distance: i32 = extras
+                    .iter()
+                    .zip(self.target)
+                    .map(|(value, target)| (value - target).abs())
+                    .sum();
+                let total: i32 = extras.iter().sum();
+                let score = (distance, (total - self.target_total).abs());
+                if self.best.as_ref().is_none_or(|(best, _)| score < *best) {
+                    self.best = Some((score, *extras));
+                }
+                return;
+            }
+            let capacity = self.maximums[index] - self.minimums[index];
+            let lower = (self.target[index] - 2).max(0);
+            let upper = (self.target[index] + 2).min(capacity);
+            for value in lower..=upper {
+                extras[index] = value;
+                self.visit(index + 1, extras);
+            }
+        }
+    }
+
+    let mut search = Search {
+        target: *target,
+        minimums: *minimums,
+        maximums: *maximums,
+        expected,
+        available,
+        target_total: target.iter().sum(),
+        best: None,
+    };
+    let mut extras = [0_i32; 5];
+    search.visit(0, &mut extras);
+    search.best.map(|(_, extras)| extras)
+}
+
 fn render_busy_modal(title: &str, message: &str, tokens: &theme::Tokens) -> AnyElement {
     v_flex()
         .w_full()
@@ -6562,31 +6820,44 @@ impl AppTable {
 
     /// Turns the widths reported after a resize into saved preferences.
     ///
-    /// A narrow window lays out fitted widths, so the table reports fitted
-    /// widths for every column. Only the column the user resized differs from
-    /// the previous fitted layout; its change is applied to the preference so
-    /// the other columns keep their widths for when the window grows again.
+    /// The table component reports a live resize by changing only the column
+    /// on the left of the divider. The divider is treated as a splitter: its
+    /// movement also trades width with the column on the right, using spare
+    /// window space only after that neighbor reaches its minimum width.
+    /// Other columns keep their displayed widths, including in a fitted
+    /// layout where preferences are scaled back into a visible width budget.
     fn preferred_widths_after_resize(&self, reported: ColumnWidths) -> ColumnWidths {
         let preferred = self.column_widths.clamped();
-        let Some(available) = self.available_width else {
-            return reported;
-        };
-        let fitted = fit_column_widths(preferred, f32::from(available));
-        if fitted == preferred {
-            return reported;
+        let before = self.display_column_widths();
+        if reported == before {
+            return preferred;
         }
-        let before = fitted.to_array();
-        let after = reported.to_array();
-        let mut next = preferred.to_array();
-        for (index, slot) in next.iter_mut().enumerate() {
-            if before[index] == after[index] {
+        let before_values = before.to_array();
+        let reported_values = reported.to_array();
+        let mut changed = None;
+        for index in 0..COLUMNS.len() {
+            if before_values[index] == reported_values[index] {
                 continue;
             }
-            let (minimum, maximum) = COLUMN_LIMITS[index];
-            let width = i32::from(*slot) + i32::from(after[index]) - i32::from(before[index]);
-            *slot = width.clamp(i32::from(minimum), i32::from(maximum)) as u16;
+            if changed.is_some() {
+                // A report that moves several columns is not a drag; keep the
+                // whole reported layout instead of guessing a divider.
+                return reported.clamped();
+            }
+            changed = Some(index);
         }
-        ColumnWidths::from_array(next).clamped()
+        let Some(index) = changed else {
+            return preferred;
+        };
+        let delta = i32::from(reported_values[index]) - i32::from(before_values[index]);
+        let after = split_column_resize(before, index, delta, self.available_width);
+        if after == before {
+            return preferred;
+        }
+        if before == preferred {
+            return after.clamped();
+        }
+        preferences_for_fitted_display(after, preferred, self.available_width)
     }
 
     fn set_icons(&mut self, icons: Arc<BTreeMap<String, Arc<RenderImage>>>) {
@@ -6715,7 +6986,6 @@ impl TableDelegate for AppTable {
                 .width(self.column_width(3))
                 .min_width(metrics::COL_SIZE_MIN)
                 .max_width(metrics::COL_SIZE_MAX)
-                .text_right()
                 .sort(sort),
             _ => Column::new("install_date", strings.col_install_date.clone())
                 .width(self.column_width(4))
@@ -6792,11 +7062,6 @@ impl TableDelegate for AppTable {
                     ))
                 })
                 .into_any_element(),
-            3 => div()
-                .w_full()
-                .text_right()
-                .child(self.cell_text(row, col).unwrap_or_default())
-                .into_any_element(),
             _ => div()
                 .w_full()
                 .truncate()
@@ -6855,8 +7120,8 @@ mod tests {
     use gpui_kit::px;
     use unis_core::{
         AppSource, ColumnWidths, INSTALL_DATE_COLUMN_MIN_WIDTH, InstallScope, InstalledApp,
-        NAME_COLUMN_MAX_WIDTH, NAME_COLUMN_MIN_WIDTH, PUBLISHER_COLUMN_MIN_WIDTH,
-        SIZE_COLUMN_MIN_WIDTH, VERSION_COLUMN_MIN_WIDTH,
+        NAME_COLUMN_MIN_WIDTH, PUBLISHER_COLUMN_MIN_WIDTH, SIZE_COLUMN_MIN_WIDTH,
+        VERSION_COLUMN_MIN_WIDTH,
     };
 
     use super::{AppFilter, AppSortKey, AppTable, Locale, SortDirection, fit_column_widths};
@@ -6939,33 +7204,60 @@ mod tests {
     }
 
     #[test]
-    fn resizing_a_fitted_column_keeps_the_other_preferences() {
+    fn column_resize_trades_width_with_the_right_neighbor() {
+        let mut table = AppTable::new(Locale::En);
+        table.set_column_widths(ColumnWidths::default());
+        table.set_available_width(Some(px(936.)));
+
+        let reported = ColumnWidths::from_array([300, 180, 100, 92, 112]);
+        let updated = table.preferred_widths_after_resize(reported);
+        assert_eq!(updated.to_array(), [300, 140, 100, 92, 112]);
+        table.set_column_widths(updated);
+
+        // Size asks for 30, but Install date can only give up 24 before
+        // reaching its minimum, so the divider stops there.
+        let reported = ColumnWidths::from_array([300, 140, 100, 122, 112]);
+        let updated = table.preferred_widths_after_resize(reported);
+        assert_eq!(updated.to_array(), [300, 140, 100, 116, 88]);
+        table.set_column_widths(updated);
+
+        // Dragging further does not grow Size into unused window space.
+        let reported = ColumnWidths::from_array([300, 140, 100, 180, 88]);
+        assert_eq!(table.preferred_widths_after_resize(reported), updated);
+
+        // Moving back trades the width back to Install date.
+        let reported = ColumnWidths::from_array([300, 140, 100, 104, 88]);
+        let updated = table.preferred_widths_after_resize(reported);
+        assert_eq!(updated.to_array(), [300, 140, 100, 104, 100]);
+        table.set_column_widths(updated);
+
+        // The rightmost column has no neighbor and may use spare width.
+        let reported = ColumnWidths::from_array([300, 140, 100, 104, 120]);
+        let updated = table.preferred_widths_after_resize(reported);
+        assert_eq!(updated.to_array(), [300, 140, 100, 104, 120]);
+    }
+
+    #[test]
+    fn fitted_column_resize_preserves_unrelated_columns() {
         let mut table = AppTable::new(Locale::En);
         let preferred = ColumnWidths::default();
         table.set_column_widths(preferred);
-        let reported = ColumnWidths::from_array([300, 180, 100, 92, 112]);
-        assert_eq!(table.preferred_widths_after_resize(reported), reported);
-
         table.set_available_width(Some(px(588.)));
         let fitted = table.display_column_widths();
         assert_eq!(fitted.to_array(), [198, 130, 83, 80, 97]);
 
-        // Dragging the fitted name column 30px wider adds 30px to its
-        // preference; the shrunk widths of the other columns are not saved.
         let reported = ColumnWidths::from_array([228, 130, 83, 80, 97]);
         let updated = table.preferred_widths_after_resize(reported);
-        assert_eq!(updated.to_array(), [290, 180, 100, 92, 112]);
         table.set_column_widths(updated);
         let refitted = table.display_column_widths();
+        assert_eq!(refitted.to_array(), [228, 100, 83, 80, 97]);
         assert_eq!(sum_widths(refitted), 588);
-        assert!(refitted.name > fitted.name);
+        assert!(updated.name > preferred.name);
 
-        // Overshooting the widest allowed column clamps the preference.
-        let mut reported = table.display_column_widths();
-        reported.name = 600;
-        let updated = table.preferred_widths_after_resize(reported);
-        assert_eq!(updated.name, NAME_COLUMN_MAX_WIDTH);
-        assert_eq!(&updated.to_array()[1..], &[180, 100, 92, 112]);
+        // Publisher is at its minimum, and the fitted table has no spare
+        // width, so the divider cannot push Name wider.
+        let reported = ColumnWidths::from_array([248, 100, 83, 80, 97]);
+        assert_eq!(table.preferred_widths_after_resize(reported), updated);
 
         // A report that matches the fitted layout leaves preferences alone.
         let current = table.display_column_widths();
@@ -6974,13 +7266,12 @@ mod tests {
             table.column_widths
         );
 
-        // A wider window brings the preferred widths back.
+        // Widening restores the saved preferences, led by the widened column.
         table.set_available_width(Some(px(900.)));
-        assert_eq!(table.column_width(0), px(290.));
-        assert_eq!(
-            table.display_column_widths().to_array(),
-            [290, 180, 100, 92, 112]
-        );
+        let restored = table.display_column_widths();
+        assert!(restored.name > preferred.name);
+        assert_eq!(restored.publisher, unis_core::PUBLISHER_COLUMN_MIN_WIDTH);
+        assert_eq!(sum_widths(restored), sum_widths(updated));
     }
 
     fn test_app(id: &str, name: &str) -> InstalledApp {
@@ -7015,8 +7306,11 @@ mod headless_tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use gpui_kit::component::{ActiveTheme as _, table::TableDelegate as _};
-    use gpui_kit::test::TestWindowExt as _;
-    use gpui_kit::{Focusable as _, Pixels, ScrollDelta, TestAppContext, point, px, size};
+    use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
+    use gpui_kit::{
+        Focusable as _, MouseButton, Pixels, ScrollDelta, TestAppContext, TextAlign, point, px,
+        size,
+    };
     use parking_lot::Mutex;
     use unis_app::{
         AppIcon, CleanupCancellation, CleanupMode, CleanupOutcome, CleanupPhase, CleanupProgress,
@@ -7036,9 +7330,10 @@ mod headless_tests {
     use crate::theme::metrics;
 
     use super::{
-        CancelEffect, CleanupState, IconSource, InventorySource, InventoryView, LeftoverRescan,
-        Locale, Modal, NoopIconSource, NoticeTone, ScanRetry, SettingsBackend, TaskOutcome,
-        TaskOutcomeAction, TaskStage, bind_keys, cleanup_cancelled_message, texture_from_icon,
+        AppTable, CancelEffect, CleanupState, IconSource, InventorySource, InventoryView,
+        LeftoverRescan, Locale, Modal, NoopIconSource, NoticeTone, ScanRetry, SettingsBackend,
+        TaskOutcome, TaskOutcomeAction, TaskStage, bind_keys, cleanup_cancelled_message,
+        texture_from_icon,
     };
 
     struct FakeSource {
@@ -12453,5 +12748,442 @@ mod headless_tests {
             assert!(view.detached_review.is_some());
             assert!(view.modal.is_none());
         });
+    }
+
+    #[gpui_kit::test]
+    fn installed_list_headers_and_values_stay_left_aligned(cx: &mut TestAppContext) {
+        let table = AppTable::new(Locale::En);
+        cx.update(|cx| {
+            let columns: Vec<_> = (0..table.columns_count(cx))
+                .map(|column| table.column(column, cx))
+                .collect();
+            assert_eq!(columns.len(), 5);
+            assert_eq!(columns[3].key.as_ref(), "size");
+            for column in columns {
+                assert_eq!(
+                    column.align,
+                    TextAlign::Left,
+                    "{} must keep its header and values anchored at the left edge",
+                    column.key
+                );
+            }
+        });
+    }
+
+    #[gpui_kit::test]
+    fn dragging_column_dividers_adjusts_both_adjacent_columns(cx: &mut TestAppContext) {
+        let backend = Arc::new(MemorySettingsBackend::default());
+        let (view, cx) = open_view_with_settings(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            Arc::new(FakeActions::new()),
+            Locale::En,
+            backend,
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        let handle = cx.windows()[0];
+        cx.simulate_window_resize(handle, size(px(1248.), px(799.)));
+        cx.update(|window, cx| window.render_frame(cx));
+
+        let widths = |view: &gpui_kit::Entity<InventoryView>,
+                      cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |view, cx| {
+                std::array::from_fn(|column| view.table.read(cx).col_width(column).unwrap())
+            })
+        };
+        let headers = |cx: &mut gpui_kit::VisualTestContext| -> [gpui_kit::Bounds<Pixels>; 5] {
+            cx.update(|window, _| {
+                std::array::from_fn(|column| window.find(("col-header", column)).bounds())
+            })
+        };
+        let drag_edge =
+            |cx: &mut gpui_kit::VisualTestContext, edge: gpui_kit::Bounds<Pixels>, delta: f32| {
+                cx.update(|window, cx| {
+                    window.drag(
+                        point(edge.origin.x + edge.size.width, edge.origin.y + px(10.)),
+                        point(
+                            edge.origin.x + edge.size.width + px(delta),
+                            edge.origin.y + px(10.),
+                        ),
+                        cx,
+                    );
+                });
+                cx.run_until_parked();
+                cx.update(|window, cx| window.render_frame(cx));
+            };
+
+        let before = widths(&view, cx);
+        assert_eq!(before, [px(260.), px(180.), px(100.), px(92.), px(112.)]);
+
+        let first_headers = headers(cx);
+        drag_edge(cx, first_headers[2], 30.);
+        let after_version_size = widths(&view, cx);
+        assert_eq!(
+            after_version_size,
+            [px(260.), px(180.), px(120.), px(72.), px(112.)]
+        );
+
+        let second_headers = headers(cx);
+        drag_edge(cx, second_headers[3], 30.);
+        let after_size_date = widths(&view, cx);
+        assert_eq!(
+            after_size_date,
+            [px(260.), px(180.), px(120.), px(96.), px(88.)]
+        );
+        assert_ne!(after_size_date[4], after_version_size[4]);
+
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.settings.column_widths.to_array(),
+                [260, 180, 120, 96, 88]
+            );
+        });
+
+        cx.update(|window, cx| {
+            window.click("language-toggle", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert_eq!(view.locale, Locale::ZhCn));
+        cx.update(|window, cx| window.render_frame(cx));
+        assert_eq!(widths(&view, cx), after_size_date);
+    }
+
+    #[gpui_kit::test]
+    fn divider_drag_moves_both_columns_before_release(cx: &mut TestAppContext) {
+        let backend = Arc::new(MemorySettingsBackend::default());
+        let (view, cx) = open_view_with_settings(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            Arc::new(FakeActions::new()),
+            Locale::En,
+            backend,
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        let handle = cx.windows()[0];
+        cx.simulate_window_resize(handle, size(px(1248.), px(799.)));
+        cx.update(|window, cx| window.render_frame(cx));
+
+        let widths = |view: &gpui_kit::Entity<InventoryView>,
+                      cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |view, cx| {
+                std::array::from_fn(|column| view.table.read(cx).col_width(column).unwrap())
+            })
+        };
+        let edge = |cx: &mut gpui_kit::VisualTestContext, column: usize| {
+            cx.update(|window, _| window.find(("col-header", column)).bounds())
+        };
+        let drag = |cx: &mut gpui_kit::VisualTestContext,
+                    boundary: Pixels,
+                    y: Pixels,
+                    start_x: Pixels,
+                    to_x: Pixels| {
+            cx.update(|window, cx| {
+                window.pointer_move(point(start_x, y), None, cx);
+                window.pointer_down(point(start_x, y), MouseButton::Left, cx);
+                let middle = start_x + (to_x - start_x) / 2.;
+                window.pointer_move(point(middle, y), Some(MouseButton::Left), cx);
+                window.pointer_move(point(to_x, y), Some(MouseButton::Left), cx);
+            });
+            boundary
+        };
+
+        assert_eq!(
+            widths(&view, cx),
+            [px(260.), px(180.), px(100.), px(92.), px(112.)]
+        );
+        let size_header = edge(cx, 3);
+        let size_boundary = size_header.origin.x + size_header.size.width;
+        let y = size_header.origin.y + px(10.);
+        drag(cx, size_boundary, y, size_boundary, size_boundary + px(30.));
+        assert_eq!(
+            widths(&view, cx),
+            [px(260.), px(180.), px(100.), px(116.), px(88.)],
+            "Size and Install date follow the pointer while the button is held"
+        );
+        cx.update(|window, cx| {
+            window.pointer_move(
+                point(size_boundary + px(5.), y),
+                Some(MouseButton::Left),
+                cx,
+            );
+        });
+        assert_eq!(
+            widths(&view, cx),
+            [px(260.), px(180.), px(100.), px(97.), px(107.)],
+            "moving back restores both columns before release"
+        );
+        cx.update(|window, cx| {
+            window.pointer_up(point(size_boundary + px(5.), y), MouseButton::Left, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.settings.column_widths.to_array(),
+                [260, 180, 100, 97, 107]
+            );
+        });
+
+        view.update(cx, |view, cx| view.reset_column_widths(cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        let version_header = edge(cx, 2);
+        let version_boundary = version_header.origin.x + version_header.size.width;
+        let y = version_header.origin.y + px(10.);
+        drag(
+            cx,
+            version_boundary,
+            y,
+            version_boundary,
+            version_boundary + px(20.),
+        );
+        assert_eq!(
+            widths(&view, cx),
+            [px(260.), px(180.), px(120.), px(72.), px(112.)],
+            "Version and Size follow the pointer while the button is held"
+        );
+        cx.update(|window, cx| {
+            window.pointer_up(point(version_boundary + px(20.), y), MouseButton::Left, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.settings.column_widths.to_array(),
+                [260, 180, 120, 72, 112]
+            );
+        });
+
+        for offset in [px(-3.), px(0.), px(3.)] {
+            view.update(cx, |view, cx| view.reset_column_widths(cx));
+            cx.run_until_parked();
+            cx.update(|window, cx| window.render_frame(cx));
+            let header = edge(cx, 3);
+            let start_x = header.origin.x + header.size.width + offset;
+            let y = header.origin.y + px(10.);
+            cx.update(|window, cx| {
+                window.pointer_move(point(start_x, y), None, cx);
+                window.pointer_down(point(start_x, y), MouseButton::Left, cx);
+                window.pointer_move(point(start_x - px(5.), y), Some(MouseButton::Left), cx);
+                window.pointer_move(point(start_x - px(10.), y), Some(MouseButton::Left), cx);
+            });
+            assert_eq!(
+                widths(&view, cx),
+                [px(260.), px(180.), px(100.), px(82.), px(122.)],
+                "dragging left at offset {offset:?} shrinks Size and grows Install date live"
+            );
+            cx.update(|window, cx| {
+                window.pointer_up(point(start_x - px(10.), y), MouseButton::Left, cx);
+            });
+            cx.run_until_parked();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn divider_drag_stops_when_the_neighbor_reaches_its_minimum(cx: &mut TestAppContext) {
+        let backend = Arc::new(MemorySettingsBackend::default());
+        let (view, cx) = open_view_with_settings(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            Arc::new(FakeActions::new()),
+            Locale::En,
+            backend,
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        let handle = cx.windows()[0];
+        cx.simulate_window_resize(handle, size(px(1248.), px(799.)));
+        cx.update(|window, cx| window.render_frame(cx));
+
+        let widths = |cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |view, cx| {
+                std::array::from_fn(|column| view.table.read(cx).col_width(column).unwrap())
+            })
+        };
+        let drag_right = |cx: &mut gpui_kit::VisualTestContext, column: usize, distance: f32| {
+            let header = cx.update(|window, _| window.find(("col-header", column)).bounds());
+            let boundary = header.origin.x + header.size.width;
+            let y = header.origin.y + px(10.);
+            cx.update(|window, cx| {
+                window.pointer_move(point(boundary, y), None, cx);
+                window.pointer_down(point(boundary, y), MouseButton::Left, cx);
+                let target = boundary + px(distance);
+                window.pointer_move(
+                    point(boundary + px(distance / 2.), y),
+                    Some(MouseButton::Left),
+                    cx,
+                );
+                window.pointer_move(point(target, y), Some(MouseButton::Left), cx);
+            });
+            point(boundary + px(distance), y)
+        };
+
+        let end = drag_right(cx, 3, 100.);
+        assert_eq!(
+            widths(cx),
+            [px(260.), px(180.), px(100.), px(116.), px(88.)],
+            "Size stops at 116 when Install date reaches its 88px minimum"
+        );
+        cx.update(|window, cx| window.pointer_up(end, MouseButton::Left, cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.settings.column_widths.to_array(),
+                [260, 180, 100, 116, 88]
+            );
+        });
+
+        let end = drag_right(cx, 3, 40.);
+        assert_eq!(
+            widths(cx),
+            [px(260.), px(180.), px(100.), px(116.), px(88.)],
+            "dragging past the minimum does not grow Size into unused width"
+        );
+        cx.update(|window, cx| window.pointer_up(end, MouseButton::Left, cx));
+        cx.run_until_parked();
+
+        view.update(cx, |view, cx| view.reset_column_widths(cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        let end = drag_right(cx, 2, 100.);
+        assert_eq!(
+            widths(cx),
+            [px(260.), px(180.), px(120.), px(72.), px(112.)],
+            "Version stops at 120 when Size reaches its 72px minimum"
+        );
+        cx.update(|window, cx| window.pointer_up(end, MouseButton::Left, cx));
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn column_resize_keeps_unrelated_columns_across_locales_and_scales(cx: &mut TestAppContext) {
+        let backend = Arc::new(MemorySettingsBackend::default());
+        let (view, cx) = open_view_with_settings(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            Arc::new(FakeActions::new()),
+            Locale::En,
+            backend,
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        let handle = cx.windows()[0];
+
+        for locale_round in 0..2 {
+            if locale_round == 1 {
+                cx.update(|window, cx| {
+                    window.click("language-toggle", cx);
+                    window.render_frame(cx);
+                });
+                cx.run_until_parked();
+                view.read_with(cx, |view, _| assert_eq!(view.locale, Locale::ZhCn));
+            }
+            for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+                cx.simulate_window_scale_factor_change(handle, scale);
+                cx.simulate_window_resize(handle, size(px(900.), px(560.)));
+                cx.update(|_, cx| {
+                    view.update(cx, |view, cx| view.reset_column_widths(cx));
+                });
+                cx.run_until_parked();
+                cx.update(|window, cx| window.render_frame(cx));
+
+                let widths = |cx: &mut gpui_kit::VisualTestContext| {
+                    view.read_with(cx, |view, cx| {
+                        std::array::from_fn(|column| view.table.read(cx).col_width(column).unwrap())
+                    })
+                };
+                let before = widths(cx);
+                assert_eq!(
+                    before,
+                    [px(198.), px(130.), px(83.), px(80.), px(97.)],
+                    "fitted widths at {scale} in round {locale_round}"
+                );
+
+                let edge = cx.update(|window, _| window.find(("col-header", 0_usize)).bounds());
+                cx.update(|window, cx| {
+                    window.drag(
+                        point(edge.origin.x + edge.size.width, edge.origin.y + px(10.)),
+                        point(
+                            edge.origin.x + edge.size.width + px(20.),
+                            edge.origin.y + px(10.),
+                        ),
+                        cx,
+                    );
+                });
+                cx.run_until_parked();
+                cx.update(|window, cx| window.render_frame(cx));
+                let after = widths(cx);
+                assert_eq!(
+                    after,
+                    [px(218.), px(110.), px(83.), px(80.), px(97.)],
+                    "resized widths at {scale} in round {locale_round}"
+                );
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn fitted_divider_drag_pairs_both_sides_at_every_scale(cx: &mut TestAppContext) {
+        let backend = Arc::new(MemorySettingsBackend::default());
+        let (view, cx) = open_view_with_settings(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            Arc::new(FakeActions::new()),
+            Locale::En,
+            backend,
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        let handle = cx.windows()[0];
+
+        let widths = |cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |view, cx| {
+                std::array::from_fn(|column| view.table.read(cx).col_width(column).unwrap())
+            })
+        };
+
+        for (index, scale) in [1.0_f32, 1.25, 1.5, 2.0].into_iter().enumerate() {
+            cx.simulate_window_scale_factor_change(handle, scale);
+            cx.simulate_window_resize(handle, size(px(900.), px(560.)));
+            cx.update(|_, cx| {
+                view.update(cx, |view, cx| view.reset_column_widths(cx));
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| window.render_frame(cx));
+            assert_eq!(
+                widths(cx),
+                [px(198.), px(130.), px(83.), px(80.), px(97.)],
+                "fitted widths at {scale}"
+            );
+
+            let header = cx.update(|window, _| window.find(("col-header", 0_usize)).bounds());
+            let offset = if index % 2 == 0 { px(-3.) } else { px(3.) };
+            let from_x = header.origin.x + header.size.width + offset;
+            let y = header.origin.y + px(10.);
+            cx.update(|window, cx| {
+                window.pointer_move(point(from_x, y), None, cx);
+                window.pointer_down(point(from_x, y), MouseButton::Left, cx);
+                window.pointer_move(point(from_x + px(10.), y), Some(MouseButton::Left), cx);
+                window.pointer_move(point(from_x + px(20.), y), Some(MouseButton::Left), cx);
+            });
+            assert_eq!(
+                widths(cx),
+                [px(218.), px(110.), px(83.), px(80.), px(97.)],
+                "fitted Name and Publisher follow the pointer at {scale}"
+            );
+            cx.update(|window, cx| {
+                window.pointer_up(point(from_x + px(20.), y), MouseButton::Left, cx);
+            });
+            cx.run_until_parked();
+            assert_eq!(
+                widths(cx),
+                [px(218.), px(110.), px(83.), px(80.), px(97.)],
+                "fitted widths stay paired after release at {scale}"
+            );
+            view.read_with(cx, |view, _| {
+                assert_ne!(view.settings.column_widths, ColumnWidths::default());
+            });
+        }
     }
 }
