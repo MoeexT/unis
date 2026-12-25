@@ -579,6 +579,30 @@ pub fn build_global_scan_plan(
 
 /// Build the lowercase text terms used for bounded registry discovery.
 pub fn scan_search_terms(names: &[String], plan: &SnapshotPlan) -> Vec<String> {
+    let mut terms = name_search_terms(names, true);
+    for root in &plan.paths {
+        let path = root.normalized_path.as_str().trim_end_matches('\\');
+        if path.len() > 3 {
+            terms.insert(path.to_string());
+        }
+    }
+    terms.into_iter().collect()
+}
+
+/// Build registry discovery terms for a global scan.
+///
+/// A global scan receives many unrelated folder names at once. Splitting those
+/// names into short tokens makes vendor words such as "microsoft" behave like a
+/// substring filter across every COM registration, service, and file class.
+/// Adding every planned path for every name likewise multiplies the term list
+/// past the bounded registry search cap and crowds out the names themselves.
+/// Global discovery therefore searches by the full discovered name and its
+/// compact form, while exact-name scans keep token expansion and paths.
+pub fn scan_global_search_terms(names: &[String]) -> Vec<String> {
+    name_search_terms(names, false).into_iter().collect()
+}
+
+fn name_search_terms(names: &[String], include_tokens: bool) -> BTreeSet<String> {
     let mut terms = BTreeSet::new();
     for raw in names {
         let name = raw.trim();
@@ -594,19 +618,15 @@ pub fn scan_search_terms(names: &[String], plan: &SnapshotPlan) -> Vec<String> {
         if compact.chars().count() >= 3 {
             terms.insert(compact);
         }
-        terms.extend(
-            tokens
-                .into_iter()
-                .filter(|token| token.chars().count() >= 3),
-        );
-    }
-    for root in &plan.paths {
-        let path = root.normalized_path.as_str().trim_end_matches('\\');
-        if path.len() > 3 {
-            terms.insert(path.to_string());
+        if include_tokens {
+            terms.extend(
+                tokens
+                    .into_iter()
+                    .filter(|token| token.chars().count() >= 3),
+            );
         }
     }
-    terms.into_iter().collect()
+    terms
 }
 
 /// Add registry keys and startup values found by read-only discovery to a plan.
@@ -3339,6 +3359,42 @@ mod tests {
             plan.registry
                 .iter()
                 .all(|root| !root.key.path.ends_with(r"\Contoso"))
+        );
+    }
+
+    #[test]
+    fn global_registry_terms_do_not_split_vendor_names_into_broad_tokens() {
+        let locations = locations();
+        let names = vec!["Microsoft SDKs".to_string(), "Contoso Editor".to_string()];
+        let plan = build_global_scan_plan(&[], &names, &locations);
+
+        let terms = scan_global_search_terms(&names);
+
+        assert!(terms.iter().any(|term| term == "microsoft sdks"));
+        assert!(terms.iter().any(|term| term == "contosoeditor"));
+        assert!(
+            terms
+                .iter()
+                .all(|term| !matches!(term.as_str(), "microsoft" | "sdks" | "contoso" | "editor")),
+            "global scan must not search the registry for isolated vendor or product tokens: {terms:?}"
+        );
+        assert!(
+            !plan.paths.is_empty()
+                && terms
+                    .iter()
+                    .all(|term| !term.contains('\\') && !term.contains('/')),
+            "global scan terms must stay name-derived instead of adding every planned path: {terms:?}"
+        );
+
+        let manual = scan_search_terms(&names, &plan);
+        assert!(manual.iter().any(|term| term == "microsoft"));
+        assert!(manual.iter().any(|term| term == "contoso"));
+        assert!(
+            plan.paths.iter().any(|root| {
+                let path = root.normalized_path.as_str().trim_end_matches('\\');
+                manual.iter().any(|term| term == path)
+            }),
+            "exact-name discovery keeps planned path terms"
         );
     }
 

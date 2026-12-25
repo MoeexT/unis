@@ -3133,6 +3133,10 @@ impl InventoryView {
     ) -> Option<AnyElement> {
         let modal = self.modal.as_ref()?;
         let tokens = theme::tokens(cx);
+        let tall_leftover_preview = matches!(
+            modal,
+            Modal::Leftovers { view, .. } if !view.read(cx).session().preview().is_empty()
+        );
         let (width, card): (Pixels, AnyElement) = match modal {
             Modal::Settings => (px(560.), self.render_settings_modal(strings, &tokens, cx)),
             Modal::ScanInput {
@@ -3239,6 +3243,7 @@ impl InventoryView {
                         .test_support()
                         .w(width)
                         .max_w(relative(0.94))
+                        .when(tall_leftover_preview, |this| this.h(relative(0.88)))
                         .max_h(relative(0.92))
                         .min_h_0()
                         .overflow_hidden()
@@ -3848,7 +3853,7 @@ impl InventoryView {
         tokens: &theme::Tokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let summary = view.read(cx).session().summary();
+        let summary = view.read(cx).summary();
         let mut alerts = Vec::new();
         if matches!(rescan, LeftoverRescan::Global) {
             alerts.push(
@@ -11371,6 +11376,20 @@ mod headless_tests {
         });
         cx.run_until_parked();
         cx.update(|window, cx| window.render_frame(cx));
+        let (initial_range, total_rows) = view.read_with(cx, |view, cx| match &view.modal {
+            Some(Modal::Leftovers { view: preview, .. }) => {
+                let preview = preview.read(cx);
+                (
+                    preview.visible_row_range(),
+                    preview.session().preview().items.len() + 1,
+                )
+            }
+            _ => panic!("expected the global review"),
+        });
+        assert!(
+            !initial_range.is_empty() && initial_range.end - initial_range.start < 32,
+            "only the visible rows are built for a long review: {initial_range:?}"
+        );
         cx.update(|window, cx| {
             let card = window.find("modal-card").bounds();
             let body = window.find("leftover-modal-body").bounds();
@@ -11387,17 +11406,39 @@ mod headless_tests {
             );
             assert!(row0.size.height > px(0.), "first result row is rendered");
             window.scroll(
-                "leftover-preview",
+                "leftover-preview-list-frame",
                 ScrollDelta::Pixels(point(px(0.), px(-800.))),
                 cx,
             );
             window.render_frame(cx);
         });
+        let (scrolled_range, first_visible) = view.read_with(cx, |view, cx| match &view.modal {
+            Some(Modal::Leftovers { view: preview, .. }) => {
+                let preview = preview.read(cx);
+                assert!(
+                    preview.scroll_top() > px(0.),
+                    "the virtual list scrolls through long results"
+                );
+                (
+                    preview.visible_row_range(),
+                    preview.first_visible_item().expect("visible item"),
+                )
+            }
+            _ => panic!("expected the global review"),
+        });
+        assert!(
+            scrolled_range.start > initial_range.start,
+            "scrolling advances the rendered window: {initial_range:?} -> {scrolled_range:?}"
+        );
+        assert!(first_visible > 0);
+        assert!(scrolled_range.end < total_rows);
         cx.update(|window, _| {
-            let row0_after = window.find("leftover-row-0").bounds();
+            assert!(window.try_find("leftover-row-0").is_none());
             assert!(
-                row0_after.origin.y < px(250.),
-                "scrolling moves the first row upward: {row0_after:?}"
+                window
+                    .try_find(format!("leftover-row-{first_visible}"))
+                    .is_some(),
+                "the rows scrolled into view are rendered"
             );
         });
         view.read_with(cx, |view, _| {
@@ -11808,24 +11849,40 @@ mod headless_tests {
             window.click("leftover-item-0", cx);
             window.render_frame(cx);
             window.scroll(
-                "leftover-preview",
+                "leftover-preview-list-frame",
                 ScrollDelta::Pixels(point(px(0.), px(-800.))),
                 cx,
             );
             window.render_frame(cx);
         });
-        let scrolled =
-            cx.update(|window, _| window.find("leftover-row-0").bounds().origin.y < px(250.));
+        let (review_id, saved_scroll, saved_range, saved_first_item) =
+            view.read_with(cx, |view, cx| match &view.modal {
+                Some(Modal::Leftovers { view: preview, .. }) => {
+                    let review_id = preview.entity_id();
+                    let preview = preview.read(cx);
+                    assert_eq!(preview.session().summary().selected_count, 1);
+                    (
+                        review_id,
+                        preview.scroll_top(),
+                        preview.visible_row_range(),
+                        preview.first_visible_item().expect("visible item"),
+                    )
+                }
+                _ => panic!("expected the global review"),
+            });
         assert!(
-            scrolled,
+            saved_scroll > px(0.),
             "the review should be scrolled before it is hidden"
         );
-        let review_id = view.read_with(cx, |view, cx| match &view.modal {
-            Some(Modal::Leftovers { view: preview, .. }) => {
-                assert_eq!(preview.read(cx).session().summary().selected_count, 1);
-                preview.entity_id()
-            }
-            _ => panic!("expected the global review"),
+        assert!(saved_range.start > 0, "the first rows scrolled out of view");
+        assert!(saved_first_item > 0);
+        cx.update(|window, _| {
+            assert!(window.try_find("leftover-row-0").is_none());
+            assert!(
+                window
+                    .try_find(format!("leftover-item-{saved_first_item}"))
+                    .is_some()
+            );
         });
 
         close_leftover_preview(cx);
@@ -11835,7 +11892,9 @@ mod headless_tests {
             assert!(!view.tasks.has_bar());
             let review = view.detached_review.as_ref().expect("detached review");
             assert_eq!(review.view.entity_id(), review_id);
-            assert_eq!(review.view.read(cx).session().summary().selected_count, 1);
+            let preview = review.view.read(cx);
+            assert_eq!(preview.session().summary().selected_count, 1);
+            assert_eq!(preview.scroll_top(), saved_scroll);
         });
         cx.update(|window, _| {
             assert!(window.try_find("review-strip").is_some());
@@ -11849,13 +11908,20 @@ mod headless_tests {
         view.read_with(cx, |view, cx| match &view.modal {
             Some(Modal::Leftovers { view: preview, .. }) => {
                 assert_eq!(preview.entity_id(), review_id);
-                assert_eq!(preview.read(cx).session().summary().selected_count, 1);
+                let preview = preview.read(cx);
+                assert_eq!(preview.session().summary().selected_count, 1);
+                assert_eq!(preview.scroll_top(), saved_scroll);
+                assert_eq!(preview.visible_row_range(), saved_range);
+                assert_eq!(preview.first_visible_item(), Some(saved_first_item));
             }
             _ => panic!("expected the same review to resume"),
         });
         cx.update(|window, _| {
+            assert!(window.try_find("leftover-row-0").is_none());
             assert!(
-                window.find("leftover-row-0").bounds().origin.y < px(250.),
+                window
+                    .try_find(format!("leftover-item-{saved_first_item}"))
+                    .is_some(),
                 "resuming a review keeps its scroll position"
             );
         });
@@ -11873,6 +11939,177 @@ mod headless_tests {
         });
         view.read_with(cx, |view, _| assert!(view.detached_review.is_none()));
         cx.update(|window, _| assert!(window.try_find("review-strip").is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn large_global_review_stays_virtualized_and_reopens_from_view_last_results(
+        cx: &mut TestAppContext,
+    ) {
+        const ITEM_COUNT: usize = 7_700;
+        let actions = Arc::new(FakeActions::new());
+        let report = LeftoverReport {
+            app_id: unis_core::GLOBAL_SCAN_APP_ID.to_string(),
+            app_name: unis_core::GLOBAL_SCAN_APP_NAME.to_string(),
+            items: (0..ITEM_COUNT)
+                .map(|index| ClassifiedLeftover {
+                    candidate: LeftoverCandidate {
+                        target: LeftoverTarget::RegistryKey(RegistryKeyRef::new(
+                            RegistryHive::CurrentUser,
+                            RegistryView::Registry64,
+                            format!(r"Software\Contoso\Leftovers\Item{index:05}"),
+                        )),
+                        source: LeftoverSource::SoftwareRegistryKey,
+                        ownership: OwnershipEvidence::NameMatch,
+                        path_facts: Some(PathFacts::default()),
+                    },
+                    classification: LeftoverClass::NeedsReview,
+                    reason: LeftoverReason::NameMatchRequiresReview,
+                    observed_size_bytes: None,
+                })
+                .collect(),
+            diff: None,
+        };
+        actions.set_scan_result(Ok(LeftoverPreviewSession::from_report(&report)));
+        let (view, cx) = open_view_with_actions(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            actions.clone(),
+            Locale::En,
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        let handle = cx.windows()[0];
+        cx.simulate_window_resize(handle, size(px(900.), px(560.)));
+
+        open_scan_from_toolbar(cx);
+        cx.update(|window, cx| {
+            window.click("scan-global", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+
+        let (review_id, first_range) = view.read_with(cx, |view, cx| match &view.modal {
+            Some(Modal::Leftovers { view: preview, .. }) => {
+                let review_id = preview.entity_id();
+                let preview = preview.read(cx);
+                assert_eq!(preview.counts().needs_review, ITEM_COUNT);
+                assert_eq!(preview.summary().selected_count, 0);
+                (review_id, preview.visible_row_range())
+            }
+            _ => panic!("expected the global review"),
+        });
+        assert_eq!(first_range.start, 0);
+        assert!(
+            first_range.end - first_range.start < 32,
+            "a large review builds only a bounded window of rows: {first_range:?}"
+        );
+        cx.update(|window, _| {
+            assert!(window.try_find("leftover-row-0").is_some());
+            assert!(window.try_find("leftover-row-5000").is_none());
+        });
+
+        cx.update(|window, cx| {
+            window.click("leftover-item-0", cx);
+            window.render_frame(cx);
+            window.scroll(
+                "leftover-preview-list-frame",
+                ScrollDelta::Pixels(point(px(0.), px(-5_000.))),
+                cx,
+            );
+            window.render_frame(cx);
+        });
+        let (scrolled_range, visible_item) = view.read_with(cx, |view, cx| match &view.modal {
+            Some(Modal::Leftovers { view: preview, .. }) => {
+                let preview = preview.read(cx);
+                assert!(preview.scroll_top() > px(4_500.));
+                assert_eq!(preview.summary().selected_count, 1);
+                let items = preview.visible_items();
+                assert!(items.len() >= 2, "several rows fit in the viewport");
+                (preview.visible_row_range(), items[items.len() / 2])
+            }
+            _ => panic!("expected the global review"),
+        });
+        assert!(visible_item > 0);
+        assert!(scrolled_range.start > first_range.start);
+        cx.update(|window, cx| {
+            assert!(window.try_find("leftover-row-0").is_none());
+            window.click(format!("leftover-item-{visible_item}"), cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, cx| match &view.modal {
+            Some(Modal::Leftovers { view: preview, .. }) => {
+                assert_eq!(preview.read(cx).summary().selected_count, 2);
+            }
+            _ => panic!("expected the global review"),
+        });
+
+        cx.update(|window, cx| {
+            window.scroll(
+                "leftover-preview-list-frame",
+                ScrollDelta::Pixels(point(px(0.), px(-1_000_000.))),
+                cx,
+            );
+            window.render_frame(cx);
+        });
+        let (last_range, last_scroll) = view.read_with(cx, |view, cx| match &view.modal {
+            Some(Modal::Leftovers { view: preview, .. }) => {
+                let preview = preview.read(cx);
+                (preview.visible_row_range(), preview.scroll_top())
+            }
+            _ => panic!("expected the global review"),
+        });
+        assert_eq!(last_range.end, ITEM_COUNT + 1);
+        assert!(last_range.end - last_range.start < 32);
+        cx.update(|window, _| {
+            assert!(
+                window
+                    .try_find(format!("leftover-item-{}", ITEM_COUNT - 1))
+                    .is_some()
+            );
+        });
+
+        close_leftover_preview(cx);
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|window, _| {
+            assert!(window.try_find("review-strip").is_some());
+        });
+
+        open_scan_from_toolbar(cx);
+        cx.update(|window, _| {
+            assert_eq!(
+                window.find("scan-global").label(),
+                Some("View last results")
+            );
+        });
+        cx.update(|window, cx| {
+            window.click("scan-global", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        assert_eq!(
+            scan_global_calls(&actions),
+            1,
+            "reopening the cached global result must not scan again"
+        );
+
+        view.read_with(cx, |view, cx| match &view.modal {
+            Some(Modal::Leftovers { view: preview, .. }) => {
+                assert_eq!(preview.entity_id(), review_id);
+                let preview = preview.read(cx);
+                assert_eq!(preview.summary().selected_count, 2);
+                assert_eq!(preview.scroll_top(), last_scroll);
+                assert_eq!(preview.visible_row_range(), last_range);
+            }
+            _ => panic!("expected the cached review to reopen"),
+        });
+        cx.update(|window, _| {
+            assert!(window.try_find("leftover-row-0").is_none());
+            assert!(
+                window
+                    .try_find(format!("leftover-item-{}", ITEM_COUNT - 1))
+                    .is_some()
+            );
+        });
     }
 
     #[gpui_kit::test]

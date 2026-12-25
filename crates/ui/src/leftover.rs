@@ -1,14 +1,17 @@
 //! Grouped leftover preview with classification-aware selection.
 
+use std::ops::Range;
+use std::rc::Rc;
+
 use gpui_kit::assets::IconName;
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, InteractiveElementExt as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, VirtualListScrollHandle,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex,
     scroll::ScrollableElement as _,
-    v_flex,
+    v_flex, v_virtual_list,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -23,12 +26,35 @@ use crate::format::format_size_bytes;
 use crate::i18n::{Locale, Strings};
 use crate::theme::{self, metrics};
 
+const GROUP_ROW_HEIGHT: f32 = 72.;
+const ITEM_ROW_HEIGHT: f32 = 84.;
+
+#[derive(Clone, Copy)]
+enum PreviewRow {
+    Group { class: LeftoverClass, count: usize },
+    Item { index: usize, last_in_group: bool },
+}
+
+impl PreviewRow {
+    fn height(self) -> Pixels {
+        px(match self {
+            Self::Group { .. } => GROUP_ROW_HEIGHT,
+            Self::Item { .. } => ITEM_ROW_HEIGHT,
+        })
+    }
+}
+
 /// Preview pane for the leftovers of one uninstalled application.
 pub struct LeftoverPreviewView {
     session: LeftoverPreviewSession,
     locale: Locale,
     embedded: bool,
-    scroll_handle: ScrollHandle,
+    scroll_handle: VirtualListScrollHandle,
+    rows: Rc<Vec<PreviewRow>>,
+    row_sizes: Rc<Vec<Size<Pixels>>>,
+    visible_rows: Range<usize>,
+    counts: LeftoverCounts,
+    summary: LeftoverSelectionSummary,
 }
 
 impl LeftoverPreviewView {
@@ -37,11 +63,19 @@ impl LeftoverPreviewView {
     }
 
     pub fn from_session(session: LeftoverPreviewSession, locale: Locale) -> Self {
+        let (rows, row_sizes) = preview_rows(session.preview());
+        let counts = session.preview().counts();
+        let summary = session.summary();
         Self {
             session,
             locale,
             embedded: false,
-            scroll_handle: ScrollHandle::default(),
+            scroll_handle: VirtualListScrollHandle::new(),
+            rows,
+            row_sizes,
+            visible_rows: 0..0,
+            counts,
+            summary,
         }
     }
 
@@ -58,7 +92,59 @@ impl LeftoverPreviewView {
     /// Replace the displayed scan result while keeping the current locale and layout mode.
     pub fn replace_session(&mut self, session: LeftoverPreviewSession, cx: &mut Context<Self>) {
         self.session = session;
+        let (rows, row_sizes) = preview_rows(self.session.preview());
+        self.rows = rows;
+        self.row_sizes = row_sizes;
+        self.refresh_summary();
         cx.notify();
+    }
+
+    fn refresh_summary(&mut self) {
+        self.counts = self.session.preview().counts();
+        self.summary = self.session.summary();
+    }
+
+    /// Cached selection totals for renderers that show the review header and actions.
+    pub fn summary(&self) -> LeftoverSelectionSummary {
+        self.summary
+    }
+
+    pub fn counts(&self) -> LeftoverCounts {
+        self.counts
+    }
+
+    #[cfg(test)]
+    pub(crate) fn visible_row_range(&self) -> Range<usize> {
+        self.visible_rows.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn first_visible_item(&self) -> Option<usize> {
+        self.rows
+            .get(self.visible_rows.clone())?
+            .iter()
+            .find_map(|row| match row {
+                PreviewRow::Item { index, .. } => Some(*index),
+                PreviewRow::Group { .. } => None,
+            })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn visible_items(&self) -> Vec<usize> {
+        let Some(rows) = self.rows.get(self.visible_rows.clone()) else {
+            return Vec::new();
+        };
+        rows.iter()
+            .filter_map(|row| match row {
+                PreviewRow::Item { index, .. } => Some(*index),
+                PreviewRow::Group { .. } => None,
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scroll_top(&self) -> Pixels {
+        -self.scroll_handle.offset().y
     }
 
     pub fn locale(&self) -> Locale {
@@ -79,16 +165,19 @@ impl LeftoverPreviewView {
         }
         let key = item.key();
         let _ = self.session.set_selected(&key, selected);
+        self.refresh_summary();
         cx.notify();
     }
 
     fn reset_selection(&mut self, cx: &mut Context<Self>) {
         self.session.reset_selection();
+        self.refresh_summary();
         cx.notify();
     }
 
     fn clear_selection(&mut self, cx: &mut Context<Self>) {
         self.session.clear_selection();
+        self.refresh_summary();
         cx.notify();
     }
 
@@ -110,6 +199,7 @@ impl LeftoverPreviewView {
         h_flex()
             .id("leftover-selection-bar")
             .test_support()
+            .flex_none()
             .flex_wrap()
             .items_center()
             .justify_between()
@@ -148,39 +238,33 @@ impl LeftoverPreviewView {
             )
     }
 
-    fn render_group(
+    fn render_group_header(
         &self,
         class: LeftoverClass,
+        count: usize,
         strings: &'static Strings,
         tokens: &theme::Tokens,
-        mono_font: &SharedString,
-        cx: &mut Context<Self>,
     ) -> AnyElement {
-        let preview = self.session.preview();
-        let items: Vec<(usize, LeftoverPreviewItem)> = preview
-            .items
-            .iter()
-            .cloned()
-            .enumerate()
-            .filter(|(_, item)| item.classification == class)
-            .collect();
         let (label, hint, icon, color) = class_presentation(class, strings, tokens);
-        let rows: Vec<AnyElement> = items
-            .iter()
-            .map(|(index, item)| self.render_item(*index, item, strings, tokens, mono_font, cx))
-            .collect();
 
         v_flex()
             .id(format!("leftover-group-{}", class_slug(class)))
             .test_support()
-            .rounded(metrics::RADIUS_MD)
-            .border_1()
-            .border_color(tokens.border)
+            .w_full()
+            .h(px(GROUP_ROW_HEIGHT))
+            .flex_none()
             .overflow_hidden()
+            .rounded_t(metrics::RADIUS_MD)
+            .border_l_1()
+            .border_r_1()
+            .border_t_1()
+            .border_color(tokens.border)
             .bg(tokens.surface)
             .child(
                 v_flex()
-                    .flex_shrink_0()
+                    .w_full()
+                    .h_full()
+                    .justify_center()
                     .gap(metrics::SPACE_1)
                     .px(metrics::SPACE_3)
                     .py(metrics::SPACE_2)
@@ -202,7 +286,7 @@ impl LeftoverPreviewView {
                                     .child(label.to_string()),
                             )
                             .child(pill(
-                                items.len().to_string(),
+                                count.to_string(),
                                 tokens.background,
                                 tokens.text_muted,
                             )),
@@ -214,7 +298,6 @@ impl LeftoverPreviewView {
                             .child(hint.to_string()),
                     ),
             )
-            .children(rows)
             .into_any_element()
     }
 
@@ -222,6 +305,7 @@ impl LeftoverPreviewView {
         &self,
         index: usize,
         item: &LeftoverPreviewItem,
+        last_in_group: bool,
         strings: &'static Strings,
         tokens: &theme::Tokens,
         mono_font: &SharedString,
@@ -248,12 +332,22 @@ impl LeftoverPreviewView {
         h_flex()
             .id(format!("leftover-row-{index}"))
             .test_support()
+            .w_full()
+            .h(px(ITEM_ROW_HEIGHT))
+            .flex_none()
+            .overflow_hidden()
             .items_start()
             .gap(metrics::SPACE_3)
             .px(metrics::SPACE_3)
             .py(metrics::SPACE_2)
+            .border_l_1()
+            .border_r_1()
             .border_t_1()
             .border_color(tokens.border)
+            .bg(tokens.surface)
+            .when(last_in_group, |this| {
+                this.border_b_1().rounded_b(metrics::RADIUS_MD)
+            })
             .child(
                 Checkbox::new(format!("leftover-item-{index}"))
                     .small()
@@ -335,9 +429,10 @@ impl LeftoverPreviewView {
         let tokens = theme::tokens(cx);
         let mono_font = cx.theme().mono_font_family.clone();
         let preview = self.session.preview();
-        let counts = preview.counts();
-        let summary = self.session.summary();
+        let counts = self.counts;
+        let summary = self.summary;
         let empty = preview.is_empty();
+        let preview_entity = cx.entity();
         let heading = Strings::fill(&strings.leftover_heading, &[("app", &preview.app_name)]);
         let summary_text = Strings::fill(
             &strings.leftover_summary,
@@ -347,15 +442,9 @@ impl LeftoverPreviewView {
                 ("protected", &counts.protected.to_string()),
             ],
         );
-        let mut groups = Vec::new();
-        for class in LeftoverClass::ALL {
-            if counts.get(class) > 0 {
-                groups.push(self.render_group(class, strings, &tokens, &mono_font, cx));
-            }
-        }
         let selection_bar = self.render_selection_bar(&summary, counts, strings, cx);
 
-        let mut header = v_flex().gap(metrics::SPACE_1);
+        let mut header = v_flex().flex_none().gap(metrics::SPACE_1);
         if !self.embedded {
             header = header.child(
                 div()
@@ -391,6 +480,56 @@ impl LeftoverPreviewView {
             )
         });
 
+        let rows = self.rows.clone();
+        let row_sizes = self.row_sizes.clone();
+        let list = (!empty).then(|| {
+            div()
+                .id("leftover-preview-list-frame")
+                .test_support()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(
+                    v_virtual_list(
+                        preview_entity,
+                        "leftover-preview-list",
+                        row_sizes,
+                        move |this, range, _window, cx| {
+                            this.visible_rows = range.clone();
+                            range
+                                .filter_map(|row_index| {
+                                    let row = *rows.get(row_index)?;
+                                    Some(match row {
+                                        PreviewRow::Group { class, count } => {
+                                            this.render_group_header(class, count, strings, &tokens)
+                                        }
+                                        PreviewRow::Item {
+                                            index,
+                                            last_in_group,
+                                        } => {
+                                            let item = this.session.preview().items.get(index)?;
+                                            this.render_item(
+                                                index,
+                                                item,
+                                                last_in_group,
+                                                strings,
+                                                &tokens,
+                                                &mono_font,
+                                                cx,
+                                            )
+                                        }
+                                    })
+                                })
+                                .collect::<Vec<AnyElement>>()
+                        },
+                    )
+                    .track_scroll(&self.scroll_handle)
+                    .size_full(),
+                )
+                .vertical_scrollbar(&self.scroll_handle)
+        });
+
         v_flex()
             .id("leftover-preview")
             .test_support()
@@ -398,40 +537,13 @@ impl LeftoverPreviewView {
             .flex_1()
             .min_h_0()
             .max_h_full()
-            .child(
-                v_flex()
-                    .id("leftover-preview-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .child(
-                        div()
-                            .id("leftover-preview-scroll-area")
-                            .relative()
-                            .size_full()
-                            .flex()
-                            .flex_col()
-                            .track_scroll(&self.scroll_handle)
-                            .overflow_y_scroll()
-                            .lock_scroll_axis()
-                            .child(
-                                v_flex()
-                                    .id("leftover-preview-scroll-content")
-                                    .flex_none()
-                                    .h_auto()
-                                    .min_h_full()
-                                    .w_full()
-                                    .gap(metrics::SPACE_3)
-                                    .child(header)
-                                    .when(!empty, |this| this.child(selection_bar))
-                                    .when(empty, |this| {
-                                        this.child(self.render_empty(strings, &tokens))
-                                    })
-                                    .children(groups),
-                            )
-                            .vertical_scrollbar(&self.scroll_handle),
-                    ),
-            )
+            .gap(metrics::SPACE_3)
+            .child(header)
+            .when(!empty, |this| this.child(selection_bar))
+            .when(empty, |this| {
+                this.child(self.render_empty(strings, &tokens))
+            })
+            .when_some(list, |this, list| this.child(list))
     }
 }
 
@@ -447,6 +559,40 @@ fn class_slug(class: LeftoverClass) -> &'static str {
         LeftoverClass::NeedsReview => "review",
         LeftoverClass::Protected => "protected",
     }
+}
+
+fn preview_rows(
+    preview: &unis_core::LeftoverPreview,
+) -> (Rc<Vec<PreviewRow>>, Rc<Vec<Size<Pixels>>>) {
+    let mut rows = Vec::new();
+    for class in LeftoverClass::ALL {
+        let items: Vec<usize> = preview
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.classification == class)
+            .map(|(index, _)| index)
+            .collect();
+        if items.is_empty() {
+            continue;
+        }
+        rows.push(PreviewRow::Group {
+            class,
+            count: items.len(),
+        });
+        let last_position = items.len() - 1;
+        rows.extend(
+            items
+                .into_iter()
+                .enumerate()
+                .map(|(position, index)| PreviewRow::Item {
+                    index,
+                    last_in_group: position == last_position,
+                }),
+        );
+    }
+    let sizes = rows.iter().map(|row| size(px(1.), row.height())).collect();
+    (Rc::new(rows), Rc::new(sizes))
 }
 
 fn class_presentation(

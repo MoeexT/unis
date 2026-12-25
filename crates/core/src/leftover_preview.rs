@@ -201,6 +201,38 @@ impl LeftoverSelection {
         *self = Self::for_preview(preview);
     }
 
+    /// Re-apply explicit choices from an earlier preview to items that still exist.
+    ///
+    /// Items present in the earlier preview keep their exact selected state,
+    /// including cleared choices. Items that were not in the earlier preview
+    /// keep the default for their classification.
+    pub fn preserve_from(
+        &mut self,
+        preview: &LeftoverPreview,
+        previous_preview: &LeftoverPreview,
+        previous_selection: &LeftoverSelection,
+    ) {
+        let previous_keys: BTreeSet<String> = previous_preview
+            .items
+            .iter()
+            .map(LeftoverPreviewItem::key)
+            .collect();
+        self.selected = preview
+            .items
+            .iter()
+            .filter(|item| item.is_selectable())
+            .filter_map(|item| {
+                let key = item.key();
+                let selected = if previous_keys.contains(&key) {
+                    previous_selection.is_selected(&key)
+                } else {
+                    item.classification == LeftoverClass::SafeToClean
+                };
+                selected.then_some(key)
+            })
+            .collect();
+    }
+
     pub fn clear(&mut self) {
         self.selected.clear();
     }
@@ -593,6 +625,99 @@ mod tests {
         let summary = selection.summary(&preview);
         assert_eq!(summary.selected_count, 3);
         assert_eq!(summary.selected_bytes, 550);
+    }
+
+    #[test]
+    fn preserving_selection_keeps_cleared_choices_and_defaults_new_items() {
+        let previous = LeftoverPreview::from_report(&report(vec![
+            fs_item(
+                r"C:\Program Files\Contoso\keep",
+                LeftoverClass::SafeToClean,
+                LeftoverSource::InstallLocation,
+                LeftoverReason::RegisteredInstallLocation,
+                Some(1024),
+            ),
+            fs_item(
+                r"C:\Program Files\Contoso\cleared",
+                LeftoverClass::SafeToClean,
+                LeftoverSource::InstallLocation,
+                LeftoverReason::RegisteredInstallLocation,
+                Some(1024),
+            ),
+            fs_item(
+                r"C:\Users\Contoso\AppData\Local\Contoso",
+                LeftoverClass::NeedsReview,
+                LeftoverSource::ApplicationData,
+                LeftoverReason::NameMatchRequiresReview,
+                Some(512),
+            ),
+            fs_item(
+                r"C:\Program Files\Contoso\link",
+                LeftoverClass::Protected,
+                LeftoverSource::InstallLocation,
+                LeftoverReason::ReparsePoint,
+                Some(64),
+            ),
+        ]));
+        let keep = r"fs:c:\program files\contoso\keep".to_string();
+        let cleared = r"fs:c:\program files\contoso\cleared".to_string();
+        let review = r"fs:c:\users\contoso\appdata\local\contoso".to_string();
+        let protected = r"fs:c:\program files\contoso\link".to_string();
+        let mut previous_selection = LeftoverSelection::for_preview(&previous);
+        previous_selection
+            .set(&previous, &cleared, false)
+            .expect("clear safe item");
+        previous_selection
+            .set(&previous, &review, true)
+            .expect("select review item");
+
+        let new_safe = r"fs:c:\programdata\contoso".to_string();
+        let refreshed = LeftoverPreview::from_report(&report(vec![
+            fs_item(
+                r"C:\Program Files\Contoso\keep",
+                LeftoverClass::SafeToClean,
+                LeftoverSource::InstallLocation,
+                LeftoverReason::RegisteredInstallLocation,
+                Some(1024),
+            ),
+            fs_item(
+                r"C:\Program Files\Contoso\cleared",
+                LeftoverClass::SafeToClean,
+                LeftoverSource::InstallLocation,
+                LeftoverReason::RegisteredInstallLocation,
+                Some(1024),
+            ),
+            fs_item(
+                r"C:\Users\Contoso\AppData\Local\Contoso",
+                LeftoverClass::NeedsReview,
+                LeftoverSource::ApplicationData,
+                LeftoverReason::NameMatchRequiresReview,
+                Some(512),
+            ),
+            fs_item(
+                r"C:\ProgramData\Contoso",
+                LeftoverClass::SafeToClean,
+                LeftoverSource::ApplicationData,
+                LeftoverReason::OwnedApplicationData,
+                Some(256),
+            ),
+            fs_item(
+                r"C:\Program Files\Contoso\link",
+                LeftoverClass::Protected,
+                LeftoverSource::InstallLocation,
+                LeftoverReason::ReparsePoint,
+                Some(64),
+            ),
+        ]));
+        let mut selection = LeftoverSelection::for_preview(&refreshed);
+        selection.preserve_from(&refreshed, &previous, &previous_selection);
+
+        assert!(selection.is_selected(&keep));
+        assert!(!selection.is_selected(&cleared));
+        assert!(selection.is_selected(&review));
+        assert!(selection.is_selected(&new_safe));
+        assert!(!selection.is_selected(&protected));
+        assert_eq!(selection.selected_count(), 3);
     }
 
     #[test]

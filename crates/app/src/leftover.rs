@@ -10,7 +10,7 @@ use unis_core::{
     build_global_scan_plan, build_name_scan_plan, build_registry_scan_plan, build_snapshot_plan,
     evaluate_leftover_plan, evaluate_leftover_snapshots, extend_plan_with_discovered_registry,
     extend_plan_with_discovered_registry_checked, global_scan_roots, parse_registry_app_id,
-    scan_search_terms, select_global_scan_names,
+    scan_global_search_terms, scan_search_terms, select_global_scan_names,
 };
 use unis_platform::{
     LeftoverDiscoveryObserver, LeftoverLocationDiscovery, PlatformError, RegistryDiscoveryProgress,
@@ -156,20 +156,8 @@ impl LeftoverPreviewSession {
     /// Re-apply the user's choices to a refreshed scan. Items that are gone keep
     /// nothing selected; items new to the refreshed scan keep their defaults.
     pub fn preserve_selection_from(&mut self, previous: &Self) {
-        let choices: Vec<(String, bool)> = self
-            .preview
-            .items
-            .iter()
-            .filter(|item| item.is_selectable() && previous.preview.item(&item.key()).is_some())
-            .map(|item| {
-                let key = item.key();
-                let selected = previous.selection.is_selected(&key);
-                (key, selected)
-            })
-            .collect();
-        for (key, selected) in choices {
-            let _ = self.set_selected(&key, selected);
-        }
+        self.selection
+            .preserve_from(&self.preview, &previous.preview, &previous.selection);
     }
 }
 
@@ -303,6 +291,12 @@ impl<'a> ScanReporter<'a> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RegistrySearchScope {
+    ExactName,
+    Global,
+}
+
 struct DiscoveryObserverAdapter<'a> {
     observer: &'a mut dyn LeftoverScanObserver,
     phase_index: usize,
@@ -371,8 +365,12 @@ fn extend_plan_with_registry_discovery_observed(
     reporter: &mut ScanReporter<'_>,
     phase_index: usize,
     phase_count: usize,
+    scope: RegistrySearchScope,
 ) -> Result<(), AppError> {
-    let terms = scan_search_terms(names, plan);
+    let terms = match scope {
+        RegistrySearchScope::ExactName => scan_search_terms(names, plan),
+        RegistrySearchScope::Global => scan_global_search_terms(names),
+    };
     let total_sections = if terms.is_empty() { 1 } else { 6 };
     reporter.begin_phase(
         LeftoverScanPhase::SearchingRegistry,
@@ -637,6 +635,7 @@ pub fn scan_leftovers_observed_with(
         &mut reporter,
         0,
         3,
+        RegistrySearchScope::ExactName,
     )?;
     let snapshot = capture_plan_observed(&plan, snapshotter, &mut reporter, 1, 3)?;
     let report = evaluate_observed(&mut reporter, 2, 3, || {
@@ -822,6 +821,7 @@ pub fn scan_leftovers_by_target_observed_with(
         &mut reporter,
         0,
         3,
+        RegistrySearchScope::ExactName,
     )?;
     let snapshot = capture_plan_observed(&plan, snapshotter, &mut reporter, 1, 3)?;
     let report = evaluate_observed(&mut reporter, 2, 3, || {
@@ -929,6 +929,7 @@ pub fn scan_global_leftovers_observed_with(
         &mut reporter,
         1,
         4,
+        RegistrySearchScope::Global,
     )?;
     let snapshot = capture_plan_observed(&plan, snapshotter, &mut reporter, 2, 4)?;
     let report = evaluate_observed(&mut reporter, 3, 4, || {
@@ -1812,6 +1813,34 @@ mod tests {
     }
 
     #[test]
+    fn global_registry_discovery_uses_full_orphan_names_instead_of_vendor_tokens() {
+        let discovery = FakeDiscovery {
+            directories: HashMap::from([(
+                PathBuf::from(r"C:\Program Files"),
+                vec!["Microsoft SDKs".to_string(), "OldApp".to_string()],
+            )]),
+            registry_keys: HashMap::new(),
+            candidates: Vec::new(),
+            terms: Mutex::new(Vec::new()),
+            fail: false,
+        };
+        let snapshotter = FakeSnapshotter::with_snapshot(UninstallSnapshot::default());
+
+        scan_global_leftovers_with(&[], &locations(), &discovery, &snapshotter)
+            .expect("global scan");
+
+        let terms = discovery.terms.lock().clone();
+        assert!(terms.iter().any(|term| term == "microsoft sdks"));
+        assert!(terms.iter().any(|term| term == "oldapp"));
+        assert!(
+            terms
+                .iter()
+                .all(|term| !matches!(term.as_str(), "microsoft" | "sdks")),
+            "global discovery must not flood registry matches with vendor tokens: {terms:?}"
+        );
+    }
+
+    #[test]
     fn global_scan_covers_services_startup_associations_com_tasks_and_uninstall_keys() {
         let locations = locations();
         let uninstall_root = RegistryKeyRef::new(
@@ -1946,9 +1975,8 @@ mod tests {
         assert!(terms.contains(&"oldapp".to_string()));
         assert!(terms.contains(&"legacytool".to_string()));
         assert!(
-            terms
-                .iter()
-                .any(|term| term.contains(r"c:\program files\oldapp"))
+            terms.iter().all(|term| !term.contains(r"c:\")),
+            "global discovery searches by discovered names, not every planned path: {terms:?}"
         );
         assert!(!terms.contains(&"contoso".to_string()));
     }
