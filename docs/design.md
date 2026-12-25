@@ -18,7 +18,7 @@ Initial rules, expanded as the interface evolves. References: Argus's `docs/desi
 
 ## Layout and components
 
-- Main window: top toolbar (search, filter, refresh), program list, optional right/bottom details, status bar (count, scan result, backup usage).
+- Main window: top toolbar (search, filter, scan leftovers, backups, refresh), program list, optional right/bottom details, status bar (count, scan result, backup usage).
 - Buttons, inputs, selects, switches, checkboxes, dialogs, tables, and tooltips all come from `unis-ui::components`; pages do not reimplement them.
 - Long lists virtualize; columns can be resized and preferences remembered; sortable headers use enums rather than string branching.
 - List column widths: when the window is too narrow for preferred widths, each column keeps its minimum width first, then remaining space above the minimum sum is distributed proportionally to preferred extras so nothing is clipped horizontally; widening restores preferred widths. Dragging a column edge in a narrow window saves only that column's delta, not temporary shrinkage of other columns.
@@ -33,6 +33,7 @@ Initial rules, expanded as the interface evolves. References: Argus's `docs/desi
 - The search box auto-focuses; IME input works and composition does not trigger shortcuts.
 - Uninstall and cleanup progress can be cancelled; after cancellation, state what step was reached and never pretend changes were rolled back.
 - Leftover items that no longer exist before cleanup are skipped; when all targets are gone, report nothing to clean without creating an empty backup or error.
+- **Scan leftovers** asks for an app name or registry identifier, supports submitting with Enter, and explains that name-derived candidates always need review.
 - Focus stays inside an open dialog and returns to the triggering control after close.
 - The title-bar settings button opens settings; while the settings dialog is open, focus stays inside it, and Esc or "Done" closes it back to the search box.
 

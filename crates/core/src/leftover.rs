@@ -405,30 +405,17 @@ pub fn build_snapshot_plan(app: &InstalledApp, locations: &SystemLocations) -> S
 
 /// Build a best-effort plan for an application that is no longer listed as installed.
 ///
-/// Every candidate is a name match and therefore requires explicit review; no
-/// registry keys are guessed from a display name.
+/// Every candidate is a name match and therefore requires explicit review.
 pub fn build_name_scan_plan(name: &str, locations: &SystemLocations) -> SnapshotPlan {
     let mut plan = SnapshotPlan::default();
     let name = name.trim();
     if !is_guessable_folder_name(name) {
         return plan;
     }
-    for base in [
-        locations.program_files.as_ref(),
-        locations.program_files_x86.as_ref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        add_path_root(
-            &mut plan,
-            base.join(name),
-            LeftoverSource::InstallLocation,
-            OwnershipEvidence::NameMatch,
-            locations,
-        );
-    }
+    add_name_match_install_roots(&mut plan, name, locations);
     add_name_match_roots(&mut plan, name, locations);
+    add_name_match_shortcuts(&mut plan, name, locations);
+    add_name_match_registry_roots(&mut plan, name);
     plan
 }
 
@@ -448,8 +435,42 @@ pub fn build_registry_scan_plan(
         key_name,
         OwnershipEvidence::RegisteredUninstallEntry,
     );
+    add_app_software_registry_root(
+        &mut plan,
+        hive,
+        view,
+        key_name,
+        OwnershipEvidence::NameMatch,
+    );
     add_name_match_roots(&mut plan, key_name, locations);
     plan
+}
+
+fn add_name_match_install_roots(plan: &mut SnapshotPlan, name: &str, locations: &SystemLocations) {
+    for base in [
+        locations.program_files.as_ref(),
+        locations.program_files_x86.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        add_path_root(
+            plan,
+            base.join(name),
+            LeftoverSource::InstallLocation,
+            OwnershipEvidence::NameMatch,
+            locations,
+        );
+    }
+    if let Some(base) = &locations.local_app_data {
+        add_path_root(
+            plan,
+            base.join("Programs").join(name),
+            LeftoverSource::InstallLocation,
+            OwnershipEvidence::NameMatch,
+            locations,
+        );
+    }
 }
 
 fn add_name_match_roots(plan: &mut SnapshotPlan, name: &str, locations: &SystemLocations) {
@@ -473,6 +494,68 @@ fn add_name_match_roots(plan: &mut SnapshotPlan, name: &str, locations: &SystemL
             locations,
         );
     }
+}
+
+fn add_name_match_shortcuts(plan: &mut SnapshotPlan, name: &str, locations: &SystemLocations) {
+    let file_name = format!("{name}.lnk");
+    let mut directories = Vec::new();
+    for root in [
+        locations.start_menu.as_ref(),
+        locations.common_start_menu.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        directories.push(root.to_path_buf());
+        directories.push(root.join("Programs"));
+    }
+    for root in [
+        locations.desktop.as_ref(),
+        locations.public_desktop.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        directories.push(root.to_path_buf());
+    }
+    for directory in directories {
+        add_path_root(
+            plan,
+            directory.join(&file_name),
+            LeftoverSource::Shortcut,
+            OwnershipEvidence::NameMatch,
+            locations,
+        );
+    }
+}
+
+fn add_name_match_registry_roots(plan: &mut SnapshotPlan, name: &str) {
+    for (hive, view) in [
+        (RegistryHive::CurrentUser, RegistryView::Registry64),
+        (RegistryHive::LocalMachine, RegistryView::Registry64),
+        (RegistryHive::LocalMachine, RegistryView::Registry32),
+    ] {
+        add_app_software_registry_root(plan, hive, view, name, OwnershipEvidence::NameMatch);
+        add_uninstall_registry_root(plan, hive, view, name, OwnershipEvidence::NameMatch);
+    }
+}
+
+fn add_app_software_registry_root(
+    plan: &mut SnapshotPlan,
+    hive: RegistryHive,
+    view: RegistryView,
+    key_name: &str,
+    ownership: OwnershipEvidence,
+) {
+    if !is_guessable_folder_name(key_name) {
+        return;
+    }
+    add_registry_root(
+        plan,
+        RegistryKeyRef::new(hive, view, format!(r"Software\{key_name}")),
+        LeftoverSource::SoftwareRegistryKey,
+        ownership,
+    );
 }
 
 /// Combine snapshot observations and caller-supplied candidates into a report.
@@ -1086,7 +1169,20 @@ fn add_uninstall_registry_root(
     {
         return;
     }
-    let key = RegistryKeyRef::new(hive, view, format!("{UNINSTALL_REGISTRY_PATH}\\{key_name}"));
+    add_registry_root(
+        plan,
+        RegistryKeyRef::new(hive, view, format!("{UNINSTALL_REGISTRY_PATH}\\{key_name}")),
+        LeftoverSource::UninstallRegistryKey,
+        ownership,
+    );
+}
+
+fn add_registry_root(
+    plan: &mut SnapshotPlan,
+    key: RegistryKeyRef,
+    source: LeftoverSource,
+    ownership: OwnershipEvidence,
+) {
     let Some(key_id) = key.key_id() else {
         return;
     };
@@ -1099,7 +1195,7 @@ fn add_uninstall_registry_root(
     }
     plan.registry.push(RegistrySnapshotRoot {
         key,
-        source: LeftoverSource::UninstallRegistryKey,
+        source,
         ownership,
     });
 }
@@ -1838,12 +1934,39 @@ mod tests {
     fn builds_name_and_registry_scan_plans_with_review_only_name_matches() {
         let locations = locations();
         let plan = build_name_scan_plan("Contoso", &locations);
-        assert!(plan.registry.is_empty());
+        assert_eq!(plan.registry.len(), 6);
+        assert!(
+            plan.registry
+                .iter()
+                .all(|root| root.ownership == OwnershipEvidence::NameMatch)
+        );
+        assert!(plan.registry.iter().any(|root| {
+            root.source == LeftoverSource::SoftwareRegistryKey
+                && root.key.hive == RegistryHive::CurrentUser
+                && root.key.view == RegistryView::Registry64
+                && root.key.path == r"Software\Contoso"
+        }));
+        assert!(plan.registry.iter().any(|root| {
+            root.source == LeftoverSource::UninstallRegistryKey
+                && root.key.hive == RegistryHive::LocalMachine
+                && root.key.view == RegistryView::Registry32
+                && root.key.path == r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Contoso"
+        }));
         assert!(
             plan.paths
                 .iter()
                 .any(|root| root.path.as_path() == Path::new(r"C:\Program Files\Contoso"))
         );
+        assert!(plan.paths.iter().any(|root| {
+            root.path.as_path() == Path::new(r"C:\Users\Contoso\AppData\Local\Programs\Contoso")
+        }));
+        assert!(plan.paths.iter().any(|root| {
+            root.source == LeftoverSource::Shortcut
+                && root.path.as_path()
+                    == Path::new(
+                        r"C:\Users\Contoso\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Contoso.lnk",
+                    )
+        }));
         assert!(
             plan.paths
                 .iter()
@@ -1859,17 +1982,30 @@ mod tests {
             "Contoso",
             &locations,
         );
-        assert_eq!(registry_plan.registry.len(), 1);
-        assert_eq!(
-            registry_plan.registry[0].key.path,
-            r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Contoso"
-        );
+        assert_eq!(registry_plan.registry.len(), 2);
+        assert!(registry_plan.registry.iter().any(|root| {
+            root.key.path == r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Contoso"
+                && root.ownership == OwnershipEvidence::RegisteredUninstallEntry
+        }));
+        assert!(registry_plan.registry.iter().any(|root| {
+            root.key.path == r"Software\Contoso"
+                && root.source == LeftoverSource::SoftwareRegistryKey
+                && root.ownership == OwnershipEvidence::NameMatch
+        }));
 
         let mut after = UninstallSnapshot::default();
         after.files.insert(
             NormalizedPath::parse_str(r"C:\Program Files\Contoso").expect("path"),
             file_entry(r"C:\Program Files\Contoso", false),
         );
+        let software_key = RegistrySnapshotEntry::key(
+            RegistryHive::CurrentUser,
+            RegistryView::Registry64,
+            r"Software\Contoso",
+        );
+        after
+            .registry
+            .insert(software_key.id().expect("id"), software_key);
         let report = evaluate_leftover_plan(
             "scan:contoso",
             "Contoso",
@@ -1880,11 +2016,18 @@ mod tests {
             &[],
         );
         assert_eq!(report.app_id, "scan:contoso");
-        assert_eq!(report.items.len(), 1);
-        assert_eq!(report.items[0].classification, LeftoverClass::NeedsReview);
-        assert_eq!(
-            report.items[0].reason,
-            LeftoverReason::NameMatchRequiresReview
+        assert_eq!(report.items.len(), 2);
+        assert!(
+            report
+                .items
+                .iter()
+                .all(|item| item.classification == LeftoverClass::NeedsReview)
+        );
+        assert!(
+            report
+                .items
+                .iter()
+                .all(|item| item.reason == LeftoverReason::NameMatchRequiresReview)
         );
     }
 }

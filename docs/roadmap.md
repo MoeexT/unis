@@ -25,6 +25,7 @@ Only work with an agreed direction is listed. Rejected requests are in [wont-do.
 ## M2 Leftover scan and backup
 
 - [x] Leftover rules and before/after uninstall snapshots
+- [x] Scan leftover files, shortcuts, and registry keys of already-uninstalled apps
 - [x] Leftover preview and classification
 - [x] Occupancy detection (Restart Manager)
 - [x] Quarantine backup, manifests, and restore

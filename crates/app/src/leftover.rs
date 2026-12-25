@@ -752,23 +752,37 @@ mod tests {
         snapshot
             .registry
             .insert(registry_entry.id().expect("id"), registry_entry);
+        let software_entry = RegistrySnapshotEntry::key(
+            RegistryHive::CurrentUser,
+            RegistryView::Registry64,
+            r"Software\Contoso",
+        );
+        snapshot
+            .registry
+            .insert(software_entry.id().expect("id"), software_entry);
         let snapshotter = FakeSnapshotter::with_snapshot(snapshot);
 
         let name_session =
             scan_leftovers_by_target_with("Contoso", &locations, &snapshotter).expect("name scan");
         assert_eq!(name_session.preview().app_id, "scan:contoso");
-        assert_eq!(name_session.preview().items.len(), 2);
+        assert_eq!(name_session.preview().items.len(), 4);
         assert_eq!(name_session.summary().total_safe, 0);
-        assert_eq!(name_session.summary().total_review, 2);
+        assert_eq!(name_session.summary().total_review, 4);
         assert_eq!(name_session.summary().selected_count, 0);
+        assert!(name_session.preview().items.iter().any(|item| {
+            matches!(
+                &item.target,
+                LeftoverTarget::RegistryKey(key) if key.path == r"Software\Contoso"
+            ) && item.classification == LeftoverClass::NeedsReview
+        }));
 
         let id_session =
             scan_leftovers_by_target_with("registry:hkcu:64:Contoso", &locations, &snapshotter)
                 .expect("registry scan");
         assert_eq!(id_session.preview().app_id, "registry:hkcu:64:Contoso");
-        assert_eq!(id_session.preview().items.len(), 2);
+        assert_eq!(id_session.preview().items.len(), 3);
         assert_eq!(id_session.summary().total_safe, 1);
-        assert_eq!(id_session.summary().total_review, 1);
+        assert_eq!(id_session.summary().total_review, 2);
         assert_eq!(id_session.summary().selected_count, 1);
     }
 

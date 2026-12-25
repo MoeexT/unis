@@ -24,6 +24,7 @@ Leftover cleanup may only target the following sources, and every item must come
 - Directories under `%ProgramFiles%`, `%ProgramFiles(x86)%`, `%ProgramData%`, `%LOCALAPPDATA%`, `%APPDATA%` belonging to the app
 - Start Menu and Desktop shortcuts pointing to the app's executable
 - The app's uninstall key, software keys, and file-association/COM keys that clearly point to its install paths
+- Software and uninstall registry keys named after an already-uninstalled app, plus matching Start Menu and Desktop shortcut candidates; these are always marked "needs review"
 - Services/startup entries/scheduled tasks created by the app itself (identify and clean only; no management pages)
 
 The following paths and operations are **always rejected**, and tests must cover them:
@@ -47,6 +48,7 @@ The following paths and operations are **always rejected**, and tests must cover
 - CLI `scan` selects only "safe to clean" items by default; `--include-review` explicitly selects "needs review" items; non-interactive cleanup needs `--yes`, interactive terminals accept typed confirmation, and rejection/cancellation returns exit code `1602`; `scan --dry-run` modifies no files or registry.
 - CLI `restore` validates the manifest, payload, target boundaries, and conflicts before any modification; when targets already exist without `--overwrite`, nothing is changed and exit code `183` is returned; `--dry-run` only outputs targets and conflicts.
 - Previews group items as "safe to clean / needs review / protected"; safe items are selected by default, needs-review items are not, and protected items cannot be selected.
+- Scanning an already-uninstalled app may derive file, shortcut, and registry candidates from the supplied name or registry id; every name-derived candidate remains "needs review" and requires explicit user selection before cleanup.
 
 ## Uninstall execution
 

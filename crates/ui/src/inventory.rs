@@ -202,6 +202,10 @@ struct BackupListState {
 
 enum Modal {
     Settings,
+    ScanInput {
+        input: Entity<InputState>,
+        error: Option<String>,
+    },
     UninstallConfirm {
         app: Box<InstalledApp>,
         mode: UninstallMode,
@@ -685,6 +689,12 @@ impl InventoryView {
         if let Some(Modal::Leftovers { view, .. }) = &self.modal {
             view.update(cx, |view, cx| view.set_locale(locale, cx));
         }
+        if let Some(Modal::ScanInput { input, .. }) = &self.modal {
+            let placeholder = locale.strings().scan_target_placeholder.clone();
+            input.update(cx, |input, cx| {
+                input.set_placeholder(placeholder, window, cx);
+            });
+        }
         cx.notify();
     }
 
@@ -865,6 +875,98 @@ impl InventoryView {
         self.modal = Some(Modal::Settings);
         self.modal_focus.focus(window, cx);
         cx.notify();
+    }
+
+    fn open_scan_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let strings = self.locale.strings();
+        let placeholder = strings.scan_target_placeholder.clone();
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        let subscription = cx.subscribe_in(
+            &input,
+            window,
+            |this: &mut Self, _input, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_scan_dialog(cx);
+                }
+            },
+        );
+        self._subscriptions.push(subscription);
+        self.modal = Some(Modal::ScanInput {
+            input: input.clone(),
+            error: None,
+        });
+        self.modal_focus.focus(window, cx);
+        input.update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    fn submit_scan_dialog(&mut self, cx: &mut Context<Self>) {
+        let Some(Modal::ScanInput { input, error }) = &mut self.modal else {
+            return;
+        };
+        let target = input.read(cx).value().trim().to_string();
+        if target.is_empty() {
+            *error = Some(self.locale.strings().scan_empty_error.clone());
+            cx.notify();
+            return;
+        }
+        let strings = self.locale.strings();
+        self.modal = Some(Modal::Busy {
+            title: strings.scan_running_title.clone(),
+            message: strings.scan_running_body.clone(),
+        });
+        let actions = self.actions.clone();
+        let task = cx.background_executor().spawn(async move {
+            let result = actions.scan_uninstalled_leftovers(&target);
+            (target, result)
+        });
+        self._flow_task = Some(cx.spawn(async move |this, cx| {
+            let (target, result) = task.await;
+            let _ = this.update(cx, |view, cx| {
+                view.finish_manual_leftover_scan(target, result, cx);
+            });
+        }));
+        cx.notify();
+    }
+
+    fn finish_manual_leftover_scan(
+        &mut self,
+        app_name: String,
+        result: Result<LeftoverPreviewSession, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let strings = self.locale.strings();
+        match result {
+            Ok(session) => self.show_leftover_preview(app_name, session, false, cx),
+            Err(error) => {
+                self.modal = Some(Modal::Notice {
+                    tone: NoticeTone::Warning,
+                    title: strings.scan_failed_title.clone(),
+                    body: Strings::fill(&strings.scan_failed_body, &[("detail", &error)]),
+                    show_backups: false,
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    fn show_leftover_preview(
+        &mut self,
+        app_name: String,
+        session: LeftoverPreviewSession,
+        reboot_required: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let locale = self.locale;
+        let view = cx.new(|_| LeftoverPreviewView::from_session(session, locale).embedded());
+        let subscription = cx.observe(&view, |_, _, cx| cx.notify());
+        self._subscriptions.push(subscription);
+        self.modal = Some(Modal::Leftovers {
+            view,
+            app_name,
+            reboot_required,
+            cleanup: CleanupState::Idle,
+        });
     }
 
     fn open_uninstall_dialog(
@@ -1145,17 +1247,7 @@ impl InventoryView {
         let strings = self.locale.strings();
         match scan {
             Ok(session) => {
-                let locale = self.locale;
-                let view =
-                    cx.new(|_| LeftoverPreviewView::from_session(session, locale).embedded());
-                let subscription = cx.observe(&view, |_, _, cx| cx.notify());
-                self._subscriptions.push(subscription);
-                self.modal = Some(Modal::Leftovers {
-                    view,
-                    app_name: app.name,
-                    reboot_required,
-                    cleanup: CleanupState::Idle,
-                });
+                self.show_leftover_preview(app.name, session, reboot_required, cx);
             }
             Err(error) => {
                 self.modal = Some(Modal::Notice {
@@ -1668,6 +1760,18 @@ impl InventoryView {
                     })),
             )
             .child(div().flex_1())
+            .child(
+                Button::new("scan-uninstalled")
+                    .outline()
+                    .small()
+                    .icon(IconName::Sparkles)
+                    .label(strings.scan_uninstalled.clone())
+                    .tooltip(strings.scan_uninstalled_tooltip.clone())
+                    .accessibility_label(strings.scan_uninstalled_tooltip.clone())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_scan_dialog(window, cx);
+                    })),
+            )
             .child(
                 Button::new("open-backups")
                     .outline()
@@ -2296,6 +2400,10 @@ impl InventoryView {
         let tokens = theme::tokens(cx);
         let (width, card): (Pixels, AnyElement) = match modal {
             Modal::Settings => (px(560.), self.render_settings_modal(strings, &tokens, cx)),
+            Modal::ScanInput { input, error } => (
+                px(500.),
+                self.render_scan_modal(input, error.as_deref(), strings, &tokens, cx),
+            ),
             Modal::UninstallConfirm { app, mode, plan } => (
                 px(520.),
                 self.render_uninstall_confirm(app, *mode, plan.as_ref(), strings, &tokens, cx),
@@ -2585,6 +2693,95 @@ impl InventoryView {
         modal_frame(
             strings.settings.clone(),
             IconName::Settings,
+            tokens.accent,
+            tokens,
+            true,
+            strings.close.clone(),
+            scroll_body(body.into_any_element(), tokens),
+            footer,
+            cx,
+        )
+    }
+
+    fn render_scan_modal(
+        &self,
+        input: &Entity<InputState>,
+        error: Option<&str>,
+        strings: &'static Strings,
+        tokens: &theme::Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut body =
+            v_flex()
+                .w_full()
+                .gap(metrics::SPACE_4)
+                .child(
+                    div()
+                        .text_size(metrics::FONT_SM)
+                        .text_color(tokens.text_muted)
+                        .child(strings.scan_dialog_body.clone()),
+                )
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap(metrics::SPACE_1)
+                        .child(
+                            div()
+                                .text_size(metrics::FONT_SM)
+                                .font_semibold()
+                                .child(strings.scan_target_label.clone()),
+                        )
+                        .child(div().id("scan-target-input").test_support().w_full().child(
+                            Input::new(input).aria_label(strings.scan_target_label.clone()),
+                        )),
+                );
+        if let Some(error) = error {
+            body = body.child(
+                h_flex()
+                    .id("scan-dialog-error")
+                    .test_support()
+                    .items_start()
+                    .gap(metrics::SPACE_2)
+                    .rounded(metrics::RADIUS_MD)
+                    .border_1()
+                    .border_color(tokens.danger)
+                    .px(metrics::SPACE_3)
+                    .py(metrics::SPACE_2)
+                    .child(
+                        Icon::new(IconName::CircleAlert)
+                            .with_size(metrics::ICON_SM)
+                            .text_color(tokens.danger),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(metrics::FONT_SM)
+                            .text_color(tokens.danger)
+                            .child(error.to_string()),
+                    ),
+            );
+        }
+        let footer = h_flex()
+            .gap(metrics::SPACE_2)
+            .child(
+                Button::new("scan-dialog-cancel")
+                    .outline()
+                    .small()
+                    .label(strings.uninstall_cancel.clone())
+                    .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx))),
+            )
+            .child(
+                Button::new("scan-dialog-start")
+                    .primary()
+                    .small()
+                    .icon(IconName::Sparkles)
+                    .label(strings.scan_start.clone())
+                    .on_click(cx.listener(|this, _, _, cx| this.submit_scan_dialog(cx))),
+            )
+            .into_any_element();
+        modal_frame(
+            strings.scan_dialog_title.clone(),
+            IconName::Sparkles,
             tokens.accent,
             tokens,
             true,
@@ -5145,6 +5342,10 @@ mod headless_tests {
             self.state.lock().execute = result;
         }
 
+        fn set_scan_result(&self, result: Result<LeftoverPreviewSession, String>) {
+            self.state.lock().scan = result;
+        }
+
         fn set_clean_result(&self, result: Result<BackupManifest, String>) {
             self.state.lock().clean = result.map(|manifest| CleanupOutcome::Completed {
                 manifest,
@@ -5254,6 +5455,15 @@ mod headless_tests {
                     "standalone"
                 }
             ));
+            state.scan.clone()
+        }
+
+        fn scan_uninstalled_leftovers(
+            &self,
+            target: &str,
+        ) -> Result<LeftoverPreviewSession, String> {
+            let mut state = self.state.lock();
+            state.calls.push(format!("scan_target:{target}"));
             state.scan.clone()
         }
 
@@ -6597,6 +6807,99 @@ mod headless_tests {
                 .iter()
                 .any(|call| call.starts_with("execute:"))
         );
+    }
+
+    #[gpui_kit::test]
+    fn scans_uninstalled_leftovers_from_toolbar_dialog(cx: &mut TestAppContext) {
+        let actions = Arc::new(FakeActions::new());
+        let (view, cx) = open_view_with_actions(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            actions.clone(),
+            Locale::En,
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+
+        cx.update(|window, cx| {
+            window.click("scan-uninstalled", cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, _| {
+            assert!(matches!(view.modal, Some(Modal::ScanInput { .. })));
+        });
+        cx.update(|window, _| {
+            assert!(window.try_find("scan-target-input").is_some());
+            assert!(window.try_find("scan-dialog-start").is_some());
+        });
+
+        cx.simulate_keystrokes("enter");
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|window, _| {
+            assert!(window.try_find("scan-dialog-error").is_some());
+        });
+        assert!(
+            !actions
+                .calls()
+                .iter()
+                .any(|call| call.starts_with("scan_target:"))
+        );
+
+        cx.simulate_input("Contoso");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, cx| match &view.modal {
+            Some(Modal::Leftovers {
+                view: preview,
+                app_name,
+                reboot_required,
+                cleanup,
+            }) => {
+                assert_eq!(app_name, "Contoso");
+                assert!(!reboot_required);
+                assert!(matches!(cleanup, CleanupState::Idle));
+                assert_eq!(preview.read(cx).session().summary().selected_count, 2);
+            }
+            _ => panic!("expected manual leftover preview"),
+        });
+        assert_eq!(
+            actions
+                .calls()
+                .iter()
+                .filter(|call| call.starts_with("scan_target:"))
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec!["scan_target:Contoso".to_string()]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn manual_leftover_scan_failure_shows_notice(cx: &mut TestAppContext) {
+        let actions = Arc::new(FakeActions::new());
+        actions.set_scan_result(Err("Contoso registry access failed".to_string()));
+        let (view, cx) =
+            open_view_with_actions(cx, FakeSource::ok(fixture_apps()), actions, Locale::En);
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|window, cx| {
+            window.click("scan-uninstalled", cx);
+            window.render_frame(cx);
+        });
+        cx.simulate_input("Contoso");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, _| match &view.modal {
+            Some(Modal::Notice {
+                tone, title, body, ..
+            }) => {
+                assert_eq!(*tone, NoticeTone::Warning);
+                assert_eq!(title, "Couldn't scan for leftovers");
+                assert!(body.contains("Contoso registry access failed"), "{body}");
+            }
+            _ => panic!("expected scan failure notice"),
+        });
     }
 
     #[gpui_kit::test]
