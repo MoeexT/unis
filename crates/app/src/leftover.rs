@@ -1,5 +1,7 @@
 //! Application-level snapshot capture and leftover evaluation.
 
+use std::fmt;
+
 use unis_core::{
     GLOBAL_SCAN_APP_ID, GLOBAL_SCAN_APP_NAME, InstalledApp, LeftoverCandidate, LeftoverPreview,
     LeftoverReport, LeftoverSelection, LeftoverSelectionError, LeftoverSelectionSummary,
@@ -10,11 +12,78 @@ use unis_core::{
     global_scan_roots, parse_registry_app_id, scan_search_terms, select_global_scan_names,
 };
 use unis_platform::{
-    LeftoverLocationDiscovery, SnapshotSource, WindowsLeftoverLocationDiscovery,
-    WindowsSnapshotSource, current_system_locations,
+    LeftoverDiscoveryObserver, LeftoverLocationDiscovery, PlatformError, RegistryDiscoveryProgress,
+    SnapshotObserver, SnapshotPhase, SnapshotProgress, SnapshotSource,
+    WindowsLeftoverLocationDiscovery, WindowsSnapshotSource, current_system_locations,
 };
 
 use crate::AppError;
+
+/// Stage reported while a leftover scan runs off the UI thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeftoverScanPhase {
+    Discovering,
+    SearchingRegistry,
+    ScanningFiles,
+    ScanningRegistry,
+    Evaluating,
+}
+
+impl fmt::Display for LeftoverScanPhase {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let label = match self {
+            Self::Discovering => "discovery",
+            Self::SearchingRegistry => "registry matching",
+            Self::ScanningFiles => "file scanning",
+            Self::ScanningRegistry => "registry scanning",
+            Self::Evaluating => "result evaluation",
+        };
+        formatter.write_str(label)
+    }
+}
+
+/// Progress reported while a leftover scan runs off the UI thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftoverScanProgress {
+    pub phase: LeftoverScanPhase,
+    pub phase_index: usize,
+    pub phase_count: usize,
+    pub completed_units: usize,
+    pub total_units: usize,
+    pub entries_examined: usize,
+    pub candidates_found: usize,
+    pub current_location: Option<String>,
+}
+
+impl Default for LeftoverScanProgress {
+    fn default() -> Self {
+        Self {
+            phase: LeftoverScanPhase::Discovering,
+            phase_index: 0,
+            phase_count: 1,
+            completed_units: 0,
+            total_units: 0,
+            entries_examined: 0,
+            candidates_found: 0,
+            current_location: None,
+        }
+    }
+}
+
+/// Observer polled and notified while a leftover scan runs.
+pub trait LeftoverScanObserver {
+    fn progress(&mut self, _progress: LeftoverScanProgress) {}
+
+    fn should_cancel(&self) -> bool {
+        false
+    }
+}
+
+/// Observer used by callers that do not need progress or cancellation.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoopLeftoverScanObserver;
+
+impl LeftoverScanObserver for NoopLeftoverScanObserver {}
 
 /// The plan, resolved locations and baseline captured before an uninstall.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,6 +200,284 @@ fn extend_plan_with_registry_discovery(
     Ok(())
 }
 
+fn map_scan_platform_error(error: PlatformError, phase: LeftoverScanPhase) -> AppError {
+    match error {
+        PlatformError::ScanCancelled => AppError::ScanCancelled { phase },
+        other => AppError::Platform(other),
+    }
+}
+
+fn snapshot_scan_phase(phase: SnapshotPhase) -> LeftoverScanPhase {
+    match phase {
+        SnapshotPhase::Filesystem => LeftoverScanPhase::ScanningFiles,
+        SnapshotPhase::Registry => LeftoverScanPhase::ScanningRegistry,
+    }
+}
+
+struct ScanReporter<'a> {
+    observer: &'a mut dyn LeftoverScanObserver,
+    phase: LeftoverScanPhase,
+    phase_index: usize,
+    phase_count: usize,
+    completed_units: usize,
+    total_units: usize,
+    entries_examined: usize,
+    candidates_found: usize,
+    current_location: Option<String>,
+}
+
+impl<'a> ScanReporter<'a> {
+    fn new(observer: &'a mut dyn LeftoverScanObserver) -> Self {
+        Self {
+            observer,
+            phase: LeftoverScanPhase::Discovering,
+            phase_index: 0,
+            phase_count: 1,
+            completed_units: 0,
+            total_units: 0,
+            entries_examined: 0,
+            candidates_found: 0,
+            current_location: None,
+        }
+    }
+
+    fn check_cancel(&self) -> Result<(), AppError> {
+        if self.observer.should_cancel() {
+            Err(AppError::ScanCancelled { phase: self.phase })
+        } else {
+            Ok(())
+        }
+    }
+
+    fn emit(&mut self) {
+        self.observer.progress(LeftoverScanProgress {
+            phase: self.phase,
+            phase_index: self.phase_index,
+            phase_count: self.phase_count,
+            completed_units: self.completed_units,
+            total_units: self.total_units,
+            entries_examined: self.entries_examined,
+            candidates_found: self.candidates_found,
+            current_location: self.current_location.clone(),
+        });
+    }
+
+    fn begin_phase(
+        &mut self,
+        phase: LeftoverScanPhase,
+        phase_index: usize,
+        phase_count: usize,
+        total_units: usize,
+        current_location: Option<String>,
+    ) -> Result<(), AppError> {
+        self.phase = phase;
+        self.phase_index = phase_index;
+        self.phase_count = phase_count;
+        self.completed_units = 0;
+        self.total_units = total_units.max(1);
+        self.current_location = current_location;
+        self.emit();
+        self.check_cancel()
+    }
+
+    fn set_location(&mut self, location: Option<String>) -> Result<(), AppError> {
+        self.current_location = location;
+        self.emit();
+        self.check_cancel()
+    }
+
+    fn advance(&mut self, units: usize) -> Result<(), AppError> {
+        self.completed_units = self
+            .completed_units
+            .saturating_add(units)
+            .min(self.total_units);
+        self.emit();
+        self.check_cancel()
+    }
+
+    fn complete_phase(&mut self) {
+        self.completed_units = self.total_units.max(1);
+        self.total_units = self.total_units.max(1);
+        self.emit();
+    }
+}
+
+struct DiscoveryObserverAdapter<'a> {
+    observer: &'a mut dyn LeftoverScanObserver,
+    phase_index: usize,
+    phase_count: usize,
+    candidates_found: usize,
+}
+
+impl LeftoverDiscoveryObserver for DiscoveryObserverAdapter<'_> {
+    fn registry_progress(&mut self, progress: RegistryDiscoveryProgress) {
+        self.candidates_found = self.candidates_found.max(progress.candidates_found);
+        self.observer.progress(LeftoverScanProgress {
+            phase: LeftoverScanPhase::SearchingRegistry,
+            phase_index: self.phase_index,
+            phase_count: self.phase_count,
+            completed_units: progress.completed_sections,
+            total_units: progress.total_sections.max(1),
+            entries_examined: 0,
+            candidates_found: self.candidates_found,
+            current_location: None,
+        });
+    }
+
+    fn should_cancel(&self) -> bool {
+        self.observer.should_cancel()
+    }
+}
+
+struct SnapshotObserverAdapter<'a> {
+    observer: &'a mut dyn LeftoverScanObserver,
+    phase_index: usize,
+    phase_count: usize,
+    candidates_found: usize,
+    phase: SnapshotPhase,
+    file_entries: usize,
+    registry_entries: usize,
+}
+
+impl SnapshotObserver for SnapshotObserverAdapter<'_> {
+    fn progress(&mut self, progress: SnapshotProgress) {
+        self.phase = progress.phase;
+        self.file_entries = progress.file_entries;
+        self.registry_entries = progress.registry_entries;
+        self.observer.progress(LeftoverScanProgress {
+            phase: snapshot_scan_phase(progress.phase),
+            phase_index: self.phase_index,
+            phase_count: self.phase_count,
+            completed_units: progress.completed_roots,
+            total_units: progress.total_roots.max(1),
+            entries_examined: progress
+                .file_entries
+                .saturating_add(progress.registry_entries),
+            candidates_found: self.candidates_found,
+            current_location: progress.current_location,
+        });
+    }
+
+    fn should_cancel(&self) -> bool {
+        self.observer.should_cancel()
+    }
+}
+
+fn extend_plan_with_registry_discovery_observed(
+    plan: &mut SnapshotPlan,
+    names: &[String],
+    discovery: &(impl LeftoverLocationDiscovery + ?Sized),
+    reporter: &mut ScanReporter<'_>,
+    phase_index: usize,
+    phase_count: usize,
+) -> Result<(), AppError> {
+    let terms = scan_search_terms(names, plan);
+    let total_sections = if terms.is_empty() { 1 } else { 6 };
+    reporter.begin_phase(
+        LeftoverScanPhase::SearchingRegistry,
+        phase_index,
+        phase_count,
+        total_sections,
+        None,
+    )?;
+    if terms.is_empty() {
+        reporter.complete_phase();
+        return reporter.check_cancel();
+    }
+    let current_phase = reporter.phase;
+    let (result, observed_candidates) = {
+        let mut adapter = DiscoveryObserverAdapter {
+            observer: &mut *reporter.observer,
+            phase_index,
+            phase_count,
+            candidates_found: reporter.candidates_found,
+        };
+        let result = discovery.registry_candidates_observed(&terms, &mut adapter);
+        (result, adapter.candidates_found)
+    };
+    match result {
+        Ok(candidates) => {
+            reporter.candidates_found = observed_candidates.max(candidates.len());
+            reporter.check_cancel()?;
+            extend_plan_with_discovered_registry(plan, &candidates, OwnershipEvidence::NameMatch);
+            reporter.complete_phase();
+            reporter.check_cancel()
+        }
+        Err(error) => Err(map_scan_platform_error(error, current_phase)),
+    }
+}
+
+fn capture_plan_observed(
+    plan: &SnapshotPlan,
+    snapshotter: &(impl SnapshotSource + ?Sized),
+    reporter: &mut ScanReporter<'_>,
+    phase_index: usize,
+    phase_count: usize,
+) -> Result<UninstallSnapshot, AppError> {
+    let total_roots = plan.paths.len() + plan.registry.len() + plan.registry_values.len();
+    reporter.begin_phase(
+        LeftoverScanPhase::ScanningFiles,
+        phase_index,
+        phase_count,
+        total_roots,
+        None,
+    )?;
+    if total_roots == 0 {
+        reporter.complete_phase();
+        reporter.check_cancel()?;
+        return Ok(UninstallSnapshot::default());
+    }
+    let candidates_found = reporter.candidates_found;
+    let (result, phase, file_entries, registry_entries) = {
+        let mut adapter = SnapshotObserverAdapter {
+            observer: &mut *reporter.observer,
+            phase_index,
+            phase_count,
+            candidates_found,
+            phase: SnapshotPhase::Filesystem,
+            file_entries: 0,
+            registry_entries: 0,
+        };
+        let result = snapshotter.capture_observed(plan, &mut adapter);
+        (
+            result,
+            adapter.phase,
+            adapter.file_entries,
+            adapter.registry_entries,
+        )
+    };
+    reporter.phase = snapshot_scan_phase(phase);
+    reporter.entries_examined = file_entries.saturating_add(registry_entries);
+    match result {
+        Ok(snapshot) => {
+            reporter.complete_phase();
+            reporter.check_cancel()?;
+            Ok(snapshot)
+        }
+        Err(error) => Err(map_scan_platform_error(error, reporter.phase)),
+    }
+}
+
+fn evaluate_observed<T>(
+    reporter: &mut ScanReporter<'_>,
+    phase_index: usize,
+    phase_count: usize,
+    evaluate: impl FnOnce() -> T,
+) -> Result<T, AppError> {
+    reporter.begin_phase(
+        LeftoverScanPhase::Evaluating,
+        phase_index,
+        phase_count,
+        1,
+        None,
+    )?;
+    reporter.check_cancel()?;
+    let value = evaluate();
+    reporter.complete_phase();
+    reporter.check_cancel()?;
+    Ok(value)
+}
+
 /// Capture the pre-uninstall baseline using the real Windows snapshotter.
 pub fn capture_leftover_session(app: &InstalledApp) -> Result<LeftoverSnapshotSession, AppError> {
     let locations = current_system_locations();
@@ -224,12 +571,22 @@ pub fn evaluate_captured_leftovers(
 
 /// Scan the current leftover state of an installed application.
 pub fn scan_leftovers(app: &InstalledApp) -> Result<LeftoverPreviewSession, AppError> {
+    let mut observer = NoopLeftoverScanObserver;
+    scan_leftovers_observed(app, &mut observer)
+}
+
+/// Scan an installed application while reporting progress and honouring cancellation.
+pub fn scan_leftovers_observed(
+    app: &InstalledApp,
+    observer: &mut dyn LeftoverScanObserver,
+) -> Result<LeftoverPreviewSession, AppError> {
     let locations = current_system_locations();
-    scan_leftovers_with_discovery(
+    scan_leftovers_observed_with(
         app,
         &locations,
         &WindowsLeftoverLocationDiscovery::new(),
         &WindowsSnapshotSource::new(),
+        observer,
     )
 }
 
@@ -252,10 +609,33 @@ pub fn scan_leftovers_with_discovery(
     discovery: &(impl LeftoverLocationDiscovery + ?Sized),
     snapshotter: &(impl SnapshotSource + ?Sized),
 ) -> Result<LeftoverPreviewSession, AppError> {
+    let mut observer = NoopLeftoverScanObserver;
+    scan_leftovers_observed_with(app, locations, discovery, snapshotter, &mut observer)
+}
+
+/// Scan an installed application with injected leftovers discovery while
+/// reporting progress and honouring cancellation.
+pub fn scan_leftovers_observed_with(
+    app: &InstalledApp,
+    locations: &SystemLocations,
+    discovery: &(impl LeftoverLocationDiscovery + ?Sized),
+    snapshotter: &(impl SnapshotSource + ?Sized),
+    observer: &mut dyn LeftoverScanObserver,
+) -> Result<LeftoverPreviewSession, AppError> {
+    let mut reporter = ScanReporter::new(observer);
     let mut plan = build_snapshot_plan(app, locations);
-    extend_plan_with_registry_discovery(&mut plan, std::slice::from_ref(&app.name), discovery)?;
-    let snapshot = snapshotter.capture(&plan)?;
-    let report = evaluate_leftover_plan(&app.id, &app.name, &plan, locations, None, &snapshot, &[]);
+    extend_plan_with_registry_discovery_observed(
+        &mut plan,
+        std::slice::from_ref(&app.name),
+        discovery,
+        &mut reporter,
+        0,
+        3,
+    )?;
+    let snapshot = capture_plan_observed(&plan, snapshotter, &mut reporter, 1, 3)?;
+    let report = evaluate_observed(&mut reporter, 2, 3, || {
+        evaluate_leftover_plan(&app.id, &app.name, &plan, locations, None, &snapshot, &[])
+    })?;
     Ok(LeftoverPreviewSession::from_report(&report))
 }
 
@@ -288,11 +668,46 @@ pub fn scan_leftovers_after_uninstall(
     app: &InstalledApp,
     before: Option<&LeftoverSnapshotSession>,
 ) -> Result<LeftoverPreviewSession, AppError> {
+    let mut observer = NoopLeftoverScanObserver;
+    scan_leftovers_after_uninstall_observed(app, before, &mut observer)
+}
+
+/// Scan leftovers after an uninstall while reporting progress and honouring
+/// cancellation.
+pub fn scan_leftovers_after_uninstall_observed(
+    app: &InstalledApp,
+    before: Option<&LeftoverSnapshotSession>,
+    observer: &mut dyn LeftoverScanObserver,
+) -> Result<LeftoverPreviewSession, AppError> {
+    let locations = current_system_locations();
+    scan_leftovers_after_uninstall_observed_with(
+        app,
+        before,
+        &locations,
+        &WindowsLeftoverLocationDiscovery::new(),
+        &WindowsSnapshotSource::new(),
+        observer,
+    )
+}
+
+/// Scan leftovers after an uninstall with injected collaborators while
+/// reporting progress and honouring cancellation.
+pub fn scan_leftovers_after_uninstall_observed_with(
+    app: &InstalledApp,
+    before: Option<&LeftoverSnapshotSession>,
+    locations: &SystemLocations,
+    discovery: &(impl LeftoverLocationDiscovery + ?Sized),
+    snapshotter: &(impl SnapshotSource + ?Sized),
+    observer: &mut dyn LeftoverScanObserver,
+) -> Result<LeftoverPreviewSession, AppError> {
     let Some(before) = before else {
-        return scan_leftovers(app);
+        return scan_leftovers_observed_with(app, locations, discovery, snapshotter, observer);
     };
-    let after = capture_after_snapshot_with(before, &WindowsSnapshotSource::new())?;
-    let report = compare_leftover_snapshots(app, before, &after, &[]);
+    let mut reporter = ScanReporter::new(observer);
+    let after = capture_plan_observed(&before.plan, snapshotter, &mut reporter, 0, 2)?;
+    let report = evaluate_observed(&mut reporter, 1, 2, || {
+        compare_leftover_snapshots(app, before, &after, &[])
+    })?;
     Ok(LeftoverPreviewSession::from_report(&report))
 }
 
@@ -319,13 +734,41 @@ pub fn scan_leftovers_after_uninstall_with(
 /// A registry application id restores the uninstall key candidate; any other
 /// target is treated as a folder name, so every result needs explicit review.
 pub fn scan_leftovers_by_target(target: &str) -> Result<LeftoverPreviewSession, AppError> {
+    let mut observer = NoopLeftoverScanObserver;
+    scan_leftovers_by_target_observed(target, &mut observer)
+}
+
+/// Scan a former application target while reporting progress and honouring
+/// cancellation.
+pub fn scan_leftovers_by_target_observed(
+    target: &str,
+    observer: &mut dyn LeftoverScanObserver,
+) -> Result<LeftoverPreviewSession, AppError> {
     let locations = current_system_locations();
-    scan_leftovers_by_target_with_discovery(
+    scan_leftovers_by_target_observed_with(
         target,
         &locations,
         &WindowsLeftoverLocationDiscovery::new(),
         &WindowsSnapshotSource::new(),
+        observer,
     )
+}
+
+fn target_scan_plan(target: &str, locations: &SystemLocations) -> (String, String, SnapshotPlan) {
+    let trimmed = target.trim();
+    if let Some((hive, view, key)) = parse_registry_app_id(trimmed) {
+        (
+            trimmed.to_string(),
+            key.clone(),
+            build_registry_scan_plan(hive, view, &key, locations),
+        )
+    } else {
+        (
+            format!("scan:{}", trimmed.to_lowercase()),
+            trimmed.to_string(),
+            build_name_scan_plan(trimmed, locations),
+        )
+    }
 }
 
 /// Scan a former application target using injected locations and snapshotter.
@@ -334,18 +777,7 @@ pub fn scan_leftovers_by_target_with(
     locations: &SystemLocations,
     snapshotter: &(impl SnapshotSource + ?Sized),
 ) -> Result<LeftoverPreviewSession, AppError> {
-    let trimmed = target.trim();
-    let (app_id, app_name, plan) = if let Some((hive, view, key)) = parse_registry_app_id(trimmed) {
-        let plan = build_registry_scan_plan(hive, view, &key, locations);
-        (trimmed.to_string(), key, plan)
-    } else {
-        let plan = build_name_scan_plan(trimmed, locations);
-        (
-            format!("scan:{}", trimmed.to_lowercase()),
-            trimmed.to_string(),
-            plan,
-        )
-    };
+    let (app_id, app_name, plan) = target_scan_plan(target, locations);
     let snapshot = if plan.is_empty() {
         UninstallSnapshot::default()
     } else {
@@ -362,39 +794,56 @@ pub fn scan_leftovers_by_target_with_discovery(
     discovery: &(impl LeftoverLocationDiscovery + ?Sized),
     snapshotter: &(impl SnapshotSource + ?Sized),
 ) -> Result<LeftoverPreviewSession, AppError> {
-    let trimmed = target.trim();
-    let (app_id, app_name, mut plan) =
-        if let Some((hive, view, key)) = parse_registry_app_id(trimmed) {
-            let plan = build_registry_scan_plan(hive, view, &key, locations);
-            (trimmed.to_string(), key, plan)
-        } else {
-            let plan = build_name_scan_plan(trimmed, locations);
-            (
-                format!("scan:{}", trimmed.to_lowercase()),
-                trimmed.to_string(),
-                plan,
-            )
-        };
-    extend_plan_with_registry_discovery(&mut plan, std::slice::from_ref(&app_name), discovery)?;
-    let snapshot = if plan.is_empty() {
-        UninstallSnapshot::default()
-    } else {
-        snapshotter.capture(&plan)?
-    };
-    let report = evaluate_leftover_plan(&app_id, &app_name, &plan, locations, None, &snapshot, &[]);
+    let mut observer = NoopLeftoverScanObserver;
+    scan_leftovers_by_target_observed_with(target, locations, discovery, snapshotter, &mut observer)
+}
+
+/// Scan a former application target with injected discovery while reporting
+/// progress and honouring cancellation.
+pub fn scan_leftovers_by_target_observed_with(
+    target: &str,
+    locations: &SystemLocations,
+    discovery: &(impl LeftoverLocationDiscovery + ?Sized),
+    snapshotter: &(impl SnapshotSource + ?Sized),
+    observer: &mut dyn LeftoverScanObserver,
+) -> Result<LeftoverPreviewSession, AppError> {
+    let mut reporter = ScanReporter::new(observer);
+    let (app_id, app_name, mut plan) = target_scan_plan(target, locations);
+    extend_plan_with_registry_discovery_observed(
+        &mut plan,
+        std::slice::from_ref(&app_name),
+        discovery,
+        &mut reporter,
+        0,
+        3,
+    )?;
+    let snapshot = capture_plan_observed(&plan, snapshotter, &mut reporter, 1, 3)?;
+    let report = evaluate_observed(&mut reporter, 2, 3, || {
+        evaluate_leftover_plan(&app_id, &app_name, &plan, locations, None, &snapshot, &[])
+    })?;
     Ok(LeftoverPreviewSession::from_report(&report))
 }
 
 /// Scan allowed install and app data locations on this PC for leftovers of
 /// applications that are no longer installed.
 pub fn scan_global_leftovers() -> Result<LeftoverPreviewSession, AppError> {
+    let mut observer = NoopLeftoverScanObserver;
+    scan_global_leftovers_observed(&mut observer)
+}
+
+/// Scan allowed install and app data locations on this PC while reporting
+/// progress and honouring cancellation.
+pub fn scan_global_leftovers_observed(
+    observer: &mut dyn LeftoverScanObserver,
+) -> Result<LeftoverPreviewSession, AppError> {
     let installed = crate::list_installed()?;
     let locations = current_system_locations();
-    scan_global_leftovers_with(
+    scan_global_leftovers_observed_with(
         &installed,
         &locations,
         &WindowsLeftoverLocationDiscovery::new(),
         &WindowsSnapshotSource::new(),
+        observer,
     )
 }
 
@@ -406,35 +855,87 @@ pub fn scan_global_leftovers_with(
     discovery: &(impl LeftoverLocationDiscovery + ?Sized),
     snapshotter: &(impl SnapshotSource + ?Sized),
 ) -> Result<LeftoverPreviewSession, AppError> {
-    let mut discovered = Vec::new();
-    for root in global_scan_roots(locations) {
-        discovered.extend(discovery.child_directories(&root)?);
-    }
-    for (hive, view) in [
+    let mut observer = NoopLeftoverScanObserver;
+    scan_global_leftovers_observed_with(installed, locations, discovery, snapshotter, &mut observer)
+}
+
+/// Run a global leftover scan with injected collaborators while reporting
+/// progress and honouring cancellation.
+pub fn scan_global_leftovers_observed_with(
+    installed: &[InstalledApp],
+    locations: &SystemLocations,
+    discovery: &(impl LeftoverLocationDiscovery + ?Sized),
+    snapshotter: &(impl SnapshotSource + ?Sized),
+    observer: &mut dyn LeftoverScanObserver,
+) -> Result<LeftoverPreviewSession, AppError> {
+    let mut reporter = ScanReporter::new(observer);
+    let roots = global_scan_roots(locations);
+    let registry_views = [
         (RegistryHive::LocalMachine, RegistryView::Registry64),
         (RegistryHive::LocalMachine, RegistryView::Registry32),
         (RegistryHive::CurrentUser, RegistryView::Registry64),
-    ] {
+    ];
+    let total_locations = roots.len() + registry_views.len();
+    reporter.begin_phase(LeftoverScanPhase::Discovering, 0, 4, total_locations, None)?;
+    let mut discovered = Vec::new();
+    for root in roots {
+        reporter.set_location(Some(root.to_string_lossy().into_owned()))?;
+        let current_phase = reporter.phase;
+        let result = {
+            let mut adapter = DiscoveryObserverAdapter {
+                observer: &mut *reporter.observer,
+                phase_index: 0,
+                phase_count: 4,
+                candidates_found: 0,
+            };
+            discovery.child_directories_observed(&root, &mut adapter)
+        };
+        let directories = result.map_err(|error| map_scan_platform_error(error, current_phase))?;
+        discovered.extend(directories);
+        reporter.advance(1)?;
+    }
+    for (hive, view) in registry_views {
         let key = RegistryKeyRef::new(hive, view, UNINSTALL_REGISTRY_PATH);
-        discovered.extend(discovery.registry_subkey_names(&key)?);
+        reporter.set_location(Some(key.path.clone()))?;
+        let current_phase = reporter.phase;
+        let result = {
+            let mut adapter = DiscoveryObserverAdapter {
+                observer: &mut *reporter.observer,
+                phase_index: 0,
+                phase_count: 4,
+                candidates_found: 0,
+            };
+            discovery.registry_subkey_names_observed(&key, &mut adapter)
+        };
+        let names = result.map_err(|error| map_scan_platform_error(error, current_phase))?;
+        discovered.extend(names);
+        reporter.advance(1)?;
     }
     let names = select_global_scan_names(installed, &discovered);
+    reporter.candidates_found = names.len();
+    reporter.complete_phase();
+    reporter.check_cancel()?;
     let mut plan = build_global_scan_plan(installed, &discovered, locations);
-    extend_plan_with_registry_discovery(&mut plan, &names, discovery)?;
-    let snapshot = if plan.is_empty() {
-        UninstallSnapshot::default()
-    } else {
-        snapshotter.capture(&plan)?
-    };
-    let report = evaluate_leftover_plan(
-        GLOBAL_SCAN_APP_ID,
-        GLOBAL_SCAN_APP_NAME,
-        &plan,
-        locations,
-        None,
-        &snapshot,
-        &[],
-    );
+    extend_plan_with_registry_discovery_observed(
+        &mut plan,
+        &names,
+        discovery,
+        &mut reporter,
+        1,
+        4,
+    )?;
+    let snapshot = capture_plan_observed(&plan, snapshotter, &mut reporter, 2, 4)?;
+    let report = evaluate_observed(&mut reporter, 3, 4, || {
+        evaluate_leftover_plan(
+            GLOBAL_SCAN_APP_ID,
+            GLOBAL_SCAN_APP_NAME,
+            &plan,
+            locations,
+            None,
+            &snapshot,
+            &[],
+        )
+    })?;
     Ok(LeftoverPreviewSession::from_report(&report))
 }
 
@@ -450,9 +951,61 @@ mod tests {
         LeftoverSource, LeftoverTarget, NormalizedPath, OwnershipEvidence, PathFacts, RegistryHive,
         RegistryScanCandidate, RegistrySnapshotEntry, RegistryView, SnapshotTimestamp,
     };
-    use unis_platform::{LeftoverLocationDiscovery, PlatformError, SnapshotSource};
+    use unis_platform::{
+        LeftoverLocationDiscovery, PlatformError, SnapshotObserver, SnapshotPhase,
+        SnapshotProgress, SnapshotSource,
+    };
 
     use super::*;
+
+    struct RecordingScanObserver {
+        progress: Vec<LeftoverScanProgress>,
+        cancel_after: Option<usize>,
+    }
+
+    impl RecordingScanObserver {
+        fn new() -> Self {
+            Self {
+                progress: Vec::new(),
+                cancel_after: None,
+            }
+        }
+    }
+
+    impl LeftoverScanObserver for RecordingScanObserver {
+        fn progress(&mut self, progress: LeftoverScanProgress) {
+            self.progress.push(progress);
+        }
+
+        fn should_cancel(&self) -> bool {
+            self.cancel_after
+                .is_some_and(|limit| self.progress.len() >= limit)
+        }
+    }
+
+    struct CancellingSnapshotter;
+
+    impl SnapshotSource for CancellingSnapshotter {
+        fn capture(&self, _plan: &SnapshotPlan) -> Result<UninstallSnapshot, PlatformError> {
+            Err(PlatformError::ScanCancelled)
+        }
+
+        fn capture_observed(
+            &self,
+            _plan: &SnapshotPlan,
+            observer: &mut dyn SnapshotObserver,
+        ) -> Result<UninstallSnapshot, PlatformError> {
+            observer.progress(SnapshotProgress {
+                phase: SnapshotPhase::Registry,
+                completed_roots: 0,
+                total_roots: 1,
+                file_entries: 0,
+                registry_entries: 0,
+                current_location: None,
+            });
+            Err(PlatformError::ScanCancelled)
+        }
+    }
 
     struct FakeSnapshotter {
         result: Result<UninstallSnapshot, PlatformError>,
@@ -1500,6 +2053,139 @@ mod tests {
         assert!(matches!(
             error,
             AppError::Platform(PlatformError::LeftoverDiscoveryIo)
+        ));
+    }
+
+    #[test]
+    fn observed_global_scan_reports_ordered_phase_progress() {
+        let discovery = FakeDiscovery {
+            directories: HashMap::from([(
+                PathBuf::from(r"C:\Program Files"),
+                vec!["OldApp".to_string()],
+            )]),
+            registry_keys: HashMap::new(),
+            candidates: Vec::new(),
+            terms: Mutex::new(Vec::new()),
+            fail: false,
+        };
+        let snapshotter = FakeSnapshotter::with_snapshot(UninstallSnapshot::default());
+        let mut observer = RecordingScanObserver::new();
+
+        scan_global_leftovers_observed_with(
+            &[],
+            &locations(),
+            &discovery,
+            &snapshotter,
+            &mut observer,
+        )
+        .expect("observed global scan");
+
+        let phases: Vec<_> = observer.progress.iter().map(|item| item.phase).collect();
+        assert_eq!(phases.first(), Some(&LeftoverScanPhase::Discovering));
+        assert!(phases.contains(&LeftoverScanPhase::SearchingRegistry));
+        assert!(phases.contains(&LeftoverScanPhase::ScanningFiles));
+        assert_eq!(phases.last(), Some(&LeftoverScanPhase::Evaluating));
+        for pair in observer.progress.windows(2) {
+            if pair[0].phase_index == pair[1].phase_index {
+                assert!(
+                    pair[1].completed_units >= pair[0].completed_units,
+                    "progress went backwards: {:?} -> {:?}",
+                    pair[0],
+                    pair[1]
+                );
+            }
+        }
+        assert!(
+            observer
+                .progress
+                .iter()
+                .any(|item| item.candidates_found > 0)
+        );
+        let last = observer.progress.last().expect("final progress");
+        assert_eq!(last.completed_units, last.total_units);
+    }
+
+    #[test]
+    fn observed_scan_cancels_without_capturing_a_partial_snapshot() {
+        let discovery = FakeDiscovery {
+            directories: HashMap::from([(
+                PathBuf::from(r"C:\Program Files"),
+                vec!["OldApp".to_string()],
+            )]),
+            registry_keys: HashMap::new(),
+            candidates: Vec::new(),
+            terms: Mutex::new(Vec::new()),
+            fail: false,
+        };
+        let snapshotter = FakeSnapshotter::with_snapshot(UninstallSnapshot::default());
+        let mut global_observer = RecordingScanObserver {
+            progress: Vec::new(),
+            cancel_after: Some(1),
+        };
+
+        let error = scan_global_leftovers_observed_with(
+            &[],
+            &locations(),
+            &discovery,
+            &snapshotter,
+            &mut global_observer,
+        )
+        .expect_err("cancelled global scan");
+
+        assert!(matches!(
+            error,
+            AppError::ScanCancelled {
+                phase: LeftoverScanPhase::Discovering
+            }
+        ));
+        assert!(snapshotter.plans.lock().is_empty());
+
+        let mut target_observer = RecordingScanObserver {
+            progress: Vec::new(),
+            cancel_after: Some(1),
+        };
+        let error = scan_leftovers_by_target_observed_with(
+            "OldApp",
+            &locations(),
+            &discovery,
+            &snapshotter,
+            &mut target_observer,
+        )
+        .expect_err("cancelled target scan");
+        assert!(matches!(
+            error,
+            AppError::ScanCancelled {
+                phase: LeftoverScanPhase::SearchingRegistry
+            }
+        ));
+        assert!(snapshotter.plans.lock().is_empty());
+    }
+
+    #[test]
+    fn observed_scan_maps_snapshot_cancellation_to_its_phase() {
+        let discovery = FakeDiscovery {
+            directories: HashMap::new(),
+            registry_keys: HashMap::new(),
+            candidates: Vec::new(),
+            terms: Mutex::new(Vec::new()),
+            fail: false,
+        };
+        let mut observer = RecordingScanObserver::new();
+
+        let error = scan_leftovers_by_target_observed_with(
+            "OldApp",
+            &locations(),
+            &discovery,
+            &CancellingSnapshotter,
+            &mut observer,
+        )
+        .expect_err("cancelled snapshot");
+
+        assert!(matches!(
+            error,
+            AppError::ScanCancelled {
+                phase: LeftoverScanPhase::ScanningRegistry
+            }
         ));
     }
 }

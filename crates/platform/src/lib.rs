@@ -22,7 +22,10 @@ pub use backup::{
     DirectDeleteStore, NoopBackupObserver, NoopDirectDeleteObserver, RestorePlan, RestorePlanItem,
     RestoreReport, WindowsBackupStore, backup_root_with, default_backup_root,
 };
-pub use discovery::{LeftoverLocationDiscovery, WindowsLeftoverLocationDiscovery};
+pub use discovery::{
+    LeftoverDiscoveryObserver, LeftoverLocationDiscovery, NoopLeftoverDiscoveryObserver,
+    RegistryDiscoveryProgress, WindowsLeftoverLocationDiscovery,
+};
 pub use elevation::{
     ElevatedRunOutcome, ElevationBroker, PendingElevationFiles, WindowsElevationBroker,
     create_elevation_request, create_elevation_request_in, ipc_directory, read_elevation_request,
@@ -47,7 +50,10 @@ pub use self_uninstall::{
     self_uninstall_targets_with,
 };
 pub use settings::{FileSettingsStore, SettingsStore, default_settings_path, settings_path_with};
-pub use snapshot::{SnapshotLimits, SnapshotSource, WindowsSnapshotSource};
+pub use snapshot::{
+    NoopSnapshotObserver, SnapshotLimits, SnapshotObserver, SnapshotPhase, SnapshotProgress,
+    SnapshotSource, WindowsSnapshotSource,
+};
 
 /// Whether this build targets Windows.
 pub const IS_WINDOWS: bool = cfg!(target_os = "windows");
@@ -97,6 +103,8 @@ pub enum PlatformError {
     SnapshotTooLarge,
     #[error("leftover locations could not be read")]
     LeftoverDiscoveryIo,
+    #[error("the read-only scan was cancelled")]
+    ScanCancelled,
     #[error("a snapshot root is invalid or too broad")]
     SnapshotInvalidRoot,
     #[error("the snapshot contained data that could not be decoded safely")]

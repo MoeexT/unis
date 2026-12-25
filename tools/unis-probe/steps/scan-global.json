@@ -1,5 +1,5 @@
 {
-  "about": "Global leftover scan: open Scan leftovers, click Scan this PC, and verify the review-only preview of orphan folders found by the in-memory fake backend. Every item needs review, none is selected by default, and the preview explains where the results came from. Close and reopen the scan dialog to verify the cached result opens through View last results without another backend scan, then use Rescan to refresh the preview. The dialog also documents that typed names are matched exactly. Uses an in-memory fake backend; no real scan or cleanup runs.",
+  "about": "Global leftover scan: open Scan leftovers, verify Scan this PC is the primary action above the secondary exact-name section, click it, and verify the review-only preview of orphan folders found by the in-memory fake backend. Every item needs review, none is selected by default, and the preview explains where the results came from. Close and reopen the scan dialog to verify the cached result opens through View last results without another backend scan, then use Rescan to refresh the preview. The dialog also documents that typed names are matched exactly. Progress and cancellation are covered by headless UI tests. Uses an in-memory fake backend; no real scan or cleanup runs.",
   "window": [900, 560],
   "fixture": "global-scan",
   "steps": [

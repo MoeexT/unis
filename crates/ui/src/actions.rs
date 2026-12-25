@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use unis_app::{
-    CleanupMode, CleanupObserver, CleanupOutcome, CleanupProgress, LeftoverPreviewSession,
+    AppError, CleanupMode, CleanupObserver, CleanupOutcome, CleanupProgress,
+    LeftoverPreviewSession, LeftoverScanObserver, LeftoverScanPhase, LeftoverScanProgress,
     LeftoverSnapshotSession, RestorePlan, RestoreReport, UninstallObserver,
 };
 use unis_core::{
@@ -19,6 +20,22 @@ pub enum UninstallProgress {
     CapturingBaseline,
     State(JobState),
     ProcessStarted { pid: u32 },
+}
+
+/// Result of a background scan action, preserving cancellation separately from failures.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScanActionError {
+    Cancelled(LeftoverScanPhase),
+    Failed(String),
+}
+
+impl From<AppError> for ScanActionError {
+    fn from(error: AppError) -> Self {
+        match error {
+            AppError::ScanCancelled { phase } => Self::Cancelled(phase),
+            other => Self::Failed(other.to_string()),
+        }
+    }
 }
 
 /// Operations the interface runs off the UI thread.
@@ -43,11 +60,22 @@ pub trait AppActions: Send + Sync + 'static {
         &self,
         app: &InstalledApp,
         baseline: Option<&LeftoverSnapshotSession>,
-    ) -> Result<LeftoverPreviewSession, String>;
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(LeftoverScanProgress),
+    ) -> Result<LeftoverPreviewSession, ScanActionError>;
 
-    fn scan_uninstalled_leftovers(&self, target: &str) -> Result<LeftoverPreviewSession, String>;
+    fn scan_uninstalled_leftovers(
+        &self,
+        target: &str,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(LeftoverScanProgress),
+    ) -> Result<LeftoverPreviewSession, ScanActionError>;
 
-    fn scan_global_leftovers(&self) -> Result<LeftoverPreviewSession, String>;
+    fn scan_global_leftovers(
+        &self,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(LeftoverScanProgress),
+    ) -> Result<LeftoverPreviewSession, ScanActionError>;
 
     fn clean_leftovers(
         &self,
@@ -101,16 +129,32 @@ impl AppActions for SystemActions {
         &self,
         app: &InstalledApp,
         baseline: Option<&LeftoverSnapshotSession>,
-    ) -> Result<LeftoverPreviewSession, String> {
-        unis_app::scan_leftovers_after_uninstall(app, baseline).map_err(|error| error.to_string())
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(LeftoverScanProgress),
+    ) -> Result<LeftoverPreviewSession, ScanActionError> {
+        let mut observer = ScanProgressObserver { progress, cancel };
+        unis_app::scan_leftovers_after_uninstall_observed(app, baseline, &mut observer)
+            .map_err(ScanActionError::from)
     }
 
-    fn scan_uninstalled_leftovers(&self, target: &str) -> Result<LeftoverPreviewSession, String> {
-        unis_app::scan_leftovers_by_target(target).map_err(|error| error.to_string())
+    fn scan_uninstalled_leftovers(
+        &self,
+        target: &str,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(LeftoverScanProgress),
+    ) -> Result<LeftoverPreviewSession, ScanActionError> {
+        let mut observer = ScanProgressObserver { progress, cancel };
+        unis_app::scan_leftovers_by_target_observed(target, &mut observer)
+            .map_err(ScanActionError::from)
     }
 
-    fn scan_global_leftovers(&self) -> Result<LeftoverPreviewSession, String> {
-        unis_app::scan_global_leftovers().map_err(|error| error.to_string())
+    fn scan_global_leftovers(
+        &self,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(LeftoverScanProgress),
+    ) -> Result<LeftoverPreviewSession, ScanActionError> {
+        let mut observer = ScanProgressObserver { progress, cancel };
+        unis_app::scan_global_leftovers_observed(&mut observer).map_err(ScanActionError::from)
     }
 
     fn clean_leftovers(
@@ -179,6 +223,21 @@ struct CleanupProgressObserver<'a> {
 
 impl CleanupObserver for CleanupProgressObserver<'_> {
     fn progress(&mut self, progress: CleanupProgress) {
+        (self.progress)(progress);
+    }
+
+    fn should_cancel(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+}
+
+struct ScanProgressObserver<'a> {
+    progress: &'a mut dyn FnMut(LeftoverScanProgress),
+    cancel: &'a AtomicBool,
+}
+
+impl LeftoverScanObserver for ScanProgressObserver<'_> {
+    fn progress(&mut self, progress: LeftoverScanProgress) {
         (self.progress)(progress);
     }
 

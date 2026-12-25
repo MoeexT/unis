@@ -6,6 +6,29 @@ use unis_core::{RegistryKeyRef, RegistryScanCandidate};
 
 use crate::PlatformError;
 
+/// Progress reported while bounded read-only registry discovery runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegistryDiscoveryProgress {
+    pub completed_sections: usize,
+    pub total_sections: usize,
+    pub candidates_found: usize,
+}
+
+/// Observer polled and notified while leftover locations are discovered.
+pub trait LeftoverDiscoveryObserver {
+    fn registry_progress(&mut self, _progress: RegistryDiscoveryProgress) {}
+
+    fn should_cancel(&self) -> bool {
+        false
+    }
+}
+
+/// Observer used by callers that do not need progress or cancellation.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoopLeftoverDiscoveryObserver;
+
+impl LeftoverDiscoveryObserver for NoopLeftoverDiscoveryObserver {}
+
 /// Discovers candidate leftovers under locations chosen by the application layer.
 pub trait LeftoverLocationDiscovery {
     fn child_directories(&self, root: &Path) -> Result<Vec<String>, PlatformError>;
@@ -19,6 +42,33 @@ pub trait LeftoverLocationDiscovery {
         _terms: &[String],
     ) -> Result<Vec<RegistryScanCandidate>, PlatformError> {
         Ok(Vec::new())
+    }
+
+    fn child_directories_observed(
+        &self,
+        root: &Path,
+        observer: &mut dyn LeftoverDiscoveryObserver,
+    ) -> Result<Vec<String>, PlatformError> {
+        let _ = observer;
+        self.child_directories(root)
+    }
+
+    fn registry_subkey_names_observed(
+        &self,
+        key: &RegistryKeyRef,
+        observer: &mut dyn LeftoverDiscoveryObserver,
+    ) -> Result<Vec<String>, PlatformError> {
+        let _ = observer;
+        self.registry_subkey_names(key)
+    }
+
+    fn registry_candidates_observed(
+        &self,
+        terms: &[String],
+        observer: &mut dyn LeftoverDiscoveryObserver,
+    ) -> Result<Vec<RegistryScanCandidate>, PlatformError> {
+        let _ = observer;
+        self.registry_candidates(terms)
     }
 }
 
@@ -35,6 +85,25 @@ impl WindowsLeftoverLocationDiscovery {
 #[cfg(windows)]
 impl LeftoverLocationDiscovery for WindowsLeftoverLocationDiscovery {
     fn child_directories(&self, root: &Path) -> Result<Vec<String>, PlatformError> {
+        self.child_directories_observed(root, &mut NoopLeftoverDiscoveryObserver)
+    }
+
+    fn registry_subkey_names(&self, key: &RegistryKeyRef) -> Result<Vec<String>, PlatformError> {
+        registry_scan::subkey_names(key, &mut NoopLeftoverDiscoveryObserver)
+    }
+
+    fn registry_candidates(
+        &self,
+        terms: &[String],
+    ) -> Result<Vec<RegistryScanCandidate>, PlatformError> {
+        registry_scan::candidates(terms, &mut NoopLeftoverDiscoveryObserver)
+    }
+
+    fn child_directories_observed(
+        &self,
+        root: &Path,
+        observer: &mut dyn LeftoverDiscoveryObserver,
+    ) -> Result<Vec<String>, PlatformError> {
         let entries = match std::fs::read_dir(root) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -42,6 +111,9 @@ impl LeftoverLocationDiscovery for WindowsLeftoverLocationDiscovery {
         };
         let mut names = Vec::new();
         for entry in entries {
+            if observer.should_cancel() {
+                return Err(PlatformError::ScanCancelled);
+            }
             let entry = entry.map_err(|_| PlatformError::LeftoverDiscoveryIo)?;
             let file_type = entry
                 .file_type()
@@ -55,18 +127,26 @@ impl LeftoverLocationDiscovery for WindowsLeftoverLocationDiscovery {
             names.push(name);
         }
         names.sort_by_cached_key(|name| name.to_lowercase());
+        if observer.should_cancel() {
+            return Err(PlatformError::ScanCancelled);
+        }
         Ok(names)
     }
 
-    fn registry_subkey_names(&self, key: &RegistryKeyRef) -> Result<Vec<String>, PlatformError> {
-        registry_scan::subkey_names(key)
+    fn registry_subkey_names_observed(
+        &self,
+        key: &RegistryKeyRef,
+        observer: &mut dyn LeftoverDiscoveryObserver,
+    ) -> Result<Vec<String>, PlatformError> {
+        registry_scan::subkey_names(key, observer)
     }
 
-    fn registry_candidates(
+    fn registry_candidates_observed(
         &self,
         terms: &[String],
+        observer: &mut dyn LeftoverDiscoveryObserver,
     ) -> Result<Vec<RegistryScanCandidate>, PlatformError> {
-        registry_scan::candidates(terms)
+        registry_scan::candidates(terms, observer)
     }
 }
 
@@ -92,6 +172,7 @@ mod registry_scan {
     };
     use windows::core::{PCWSTR, PWSTR};
 
+    use super::{LeftoverDiscoveryObserver, RegistryDiscoveryProgress};
     use crate::PlatformError;
     use crate::registry::UNINSTALL_KEY_PATH;
 
@@ -102,6 +183,7 @@ mod registry_scan {
     const MAX_CLASS_KEYS: usize = 8_000;
     const MAX_COM_KEYS: usize = 40_000;
     const MAX_VALUES_PER_KEY: usize = 4_096;
+    const REGISTRY_DISCOVERY_SECTIONS: usize = 6;
 
     struct OwnedKey(HKEY);
 
@@ -176,27 +258,63 @@ mod registry_scan {
         }
     }
 
-    pub fn subkey_names(key: &RegistryKeyRef) -> Result<Vec<String>, PlatformError> {
+    fn check_cancel(observer: &dyn LeftoverDiscoveryObserver) -> Result<(), PlatformError> {
+        if observer.should_cancel() {
+            Err(PlatformError::ScanCancelled)
+        } else {
+            Ok(())
+        }
+    }
+
+    type RegistryCollector = fn(
+        &[String],
+        &mut Collector,
+        &mut dyn LeftoverDiscoveryObserver,
+    ) -> Result<(), PlatformError>;
+
+    pub fn subkey_names(
+        key: &RegistryKeyRef,
+        observer: &mut dyn LeftoverDiscoveryObserver,
+    ) -> Result<Vec<String>, PlatformError> {
         let Some(opened) = open_key(key)? else {
             return Ok(Vec::new());
         };
-        let mut names = enumerate_subkeys(&opened, &key.path)?;
+        let mut names = enumerate_subkeys(&opened, &key.path, observer)?;
         names.sort_by_cached_key(|name| name.to_lowercase());
         Ok(names)
     }
 
-    pub fn candidates(terms: &[String]) -> Result<Vec<RegistryScanCandidate>, PlatformError> {
+    pub fn candidates(
+        terms: &[String],
+        observer: &mut dyn LeftoverDiscoveryObserver,
+    ) -> Result<Vec<RegistryScanCandidate>, PlatformError> {
         let terms = normalize_terms(terms);
         if terms.is_empty() {
+            observer.registry_progress(RegistryDiscoveryProgress {
+                completed_sections: REGISTRY_DISCOVERY_SECTIONS,
+                total_sections: REGISTRY_DISCOVERY_SECTIONS,
+                candidates_found: 0,
+            });
             return Ok(Vec::new());
         }
         let mut out = Collector::default();
-        collect_uninstall(&terms, &mut out)?;
-        collect_services(&terms, &mut out)?;
-        collect_startup(&terms, &mut out)?;
-        collect_applications(&terms, &mut out)?;
-        collect_file_classes(&terms, &mut out)?;
-        collect_com(&terms, &mut out)?;
+        let collectors: [RegistryCollector; REGISTRY_DISCOVERY_SECTIONS] = [
+            collect_uninstall,
+            collect_services,
+            collect_startup,
+            collect_applications,
+            collect_file_classes,
+            collect_com,
+        ];
+        for (index, collect) in collectors.into_iter().enumerate() {
+            check_cancel(observer)?;
+            collect(&terms, &mut out, observer)?;
+            observer.registry_progress(RegistryDiscoveryProgress {
+                completed_sections: index + 1,
+                total_sections: REGISTRY_DISCOVERY_SECTIONS,
+                candidates_found: out.items.len(),
+            });
+        }
         Ok(out.finish())
     }
 
@@ -289,11 +407,16 @@ mod registry_scan {
         }
     }
 
-    fn enumerate_subkeys(key: &OwnedKey, key_label: &str) -> Result<Vec<String>, PlatformError> {
+    fn enumerate_subkeys(
+        key: &OwnedKey,
+        key_label: &str,
+        observer: &mut dyn LeftoverDiscoveryObserver,
+    ) -> Result<Vec<String>, PlatformError> {
         let mut names = Vec::new();
         let mut buffer = [0u16; KEY_NAME_CHARS];
         let mut index = 0u32;
         loop {
+            check_cancel(observer)?;
             let mut length = KEY_NAME_CHARS as u32;
             // SAFETY: `buffer` is valid for `length` UTF-16 slots and every
             // optional pointer is null.
@@ -324,11 +447,13 @@ mod registry_scan {
     fn enumerate_value_names(
         key: &OwnedKey,
         key_label: &str,
+        observer: &mut dyn LeftoverDiscoveryObserver,
     ) -> Result<Vec<String>, PlatformError> {
         let mut names = Vec::new();
         let mut buffer = vec![0u16; 1024];
         let mut index = 0u32;
         while names.len() < MAX_VALUES_PER_KEY {
+            check_cancel(observer)?;
             let mut length = buffer.len() as u32;
             // SAFETY: `buffer` has `length` UTF-16 slots and the value data
             // pointers are null because only the name is requested.
@@ -418,16 +543,22 @@ mod registry_scan {
         Some(String::from_utf16_lossy(&units[..end]))
     }
 
-    fn collect_uninstall(terms: &[String], out: &mut Collector) -> Result<(), PlatformError> {
+    fn collect_uninstall(
+        terms: &[String],
+        out: &mut Collector,
+        observer: &mut dyn LeftoverDiscoveryObserver,
+    ) -> Result<(), PlatformError> {
         for (hive, view) in [
             (RegistryHive::LocalMachine, RegistryView::Registry64),
             (RegistryHive::LocalMachine, RegistryView::Registry32),
             (RegistryHive::CurrentUser, RegistryView::Registry64),
         ] {
+            check_cancel(observer)?;
             let Some(root) = open_key(&RegistryKeyRef::new(hive, view, UNINSTALL_KEY_PATH))? else {
                 continue;
             };
-            for name in enumerate_subkeys(&root, UNINSTALL_KEY_PATH)? {
+            for name in enumerate_subkeys(&root, UNINSTALL_KEY_PATH, observer)? {
+                check_cancel(observer)?;
                 let Some(child) = open_child(&root, &name, UNINSTALL_KEY_PATH).ok() else {
                     continue;
                 };
@@ -453,13 +584,19 @@ mod registry_scan {
         Ok(())
     }
 
-    fn collect_services(terms: &[String], out: &mut Collector) -> Result<(), PlatformError> {
+    fn collect_services(
+        terms: &[String],
+        out: &mut Collector,
+        observer: &mut dyn LeftoverDiscoveryObserver,
+    ) -> Result<(), PlatformError> {
         let path = r"SYSTEM\CurrentControlSet\Services";
         let key = RegistryKeyRef::new(RegistryHive::LocalMachine, RegistryView::Registry64, path);
+        check_cancel(observer)?;
         let Some(root) = open_key(&key)? else {
             return Ok(());
         };
-        for name in enumerate_subkeys(&root, path)? {
+        for name in enumerate_subkeys(&root, path, observer)? {
+            check_cancel(observer)?;
             let Some(child) = open_child(&root, &name, path).ok() else {
                 continue;
             };
@@ -481,7 +618,11 @@ mod registry_scan {
         Ok(())
     }
 
-    fn collect_startup(terms: &[String], out: &mut Collector) -> Result<(), PlatformError> {
+    fn collect_startup(
+        terms: &[String],
+        out: &mut Collector,
+        observer: &mut dyn LeftoverDiscoveryObserver,
+    ) -> Result<(), PlatformError> {
         for (hive, view) in [
             (RegistryHive::CurrentUser, RegistryView::Registry64),
             (RegistryHive::LocalMachine, RegistryView::Registry64),
@@ -490,10 +631,12 @@ mod registry_scan {
             for key_name in ["Run", "RunOnce"] {
                 let path = format!(r"Software\Microsoft\Windows\CurrentVersion\{key_name}");
                 let key = RegistryKeyRef::new(hive, view, path.clone());
+                check_cancel(observer)?;
                 let Some(root) = open_key(&key)? else {
                     continue;
                 };
-                for value_name in enumerate_value_names(&root, &path)? {
+                for value_name in enumerate_value_names(&root, &path, observer)? {
+                    check_cancel(observer)?;
                     if value_name.is_empty() {
                         continue;
                     }
@@ -509,7 +652,11 @@ mod registry_scan {
         Ok(())
     }
 
-    fn collect_applications(terms: &[String], out: &mut Collector) -> Result<(), PlatformError> {
+    fn collect_applications(
+        terms: &[String],
+        out: &mut Collector,
+        observer: &mut dyn LeftoverDiscoveryObserver,
+    ) -> Result<(), PlatformError> {
         let path = r"Software\Classes\Applications";
         for (hive, view) in [
             (RegistryHive::CurrentUser, RegistryView::Registry64),
@@ -517,10 +664,12 @@ mod registry_scan {
             (RegistryHive::LocalMachine, RegistryView::Registry32),
         ] {
             let key = RegistryKeyRef::new(hive, view, path);
+            check_cancel(observer)?;
             let Some(root) = open_key(&key)? else {
                 continue;
             };
-            for name in enumerate_subkeys(&root, path)? {
+            for name in enumerate_subkeys(&root, path, observer)? {
+                check_cancel(observer)?;
                 let Some(child) = open_child(&root, &name, path).ok() else {
                     continue;
                 };
@@ -542,20 +691,26 @@ mod registry_scan {
         Ok(())
     }
 
-    fn collect_file_classes(terms: &[String], out: &mut Collector) -> Result<(), PlatformError> {
+    fn collect_file_classes(
+        terms: &[String],
+        out: &mut Collector,
+        observer: &mut dyn LeftoverDiscoveryObserver,
+    ) -> Result<(), PlatformError> {
         for (hive, view) in [
             (RegistryHive::CurrentUser, RegistryView::Registry64),
             (RegistryHive::LocalMachine, RegistryView::Registry64),
             (RegistryHive::LocalMachine, RegistryView::Registry32),
         ] {
+            check_cancel(observer)?;
             let root_path = r"Software\Classes";
             let root_ref = RegistryKeyRef::new(hive, view, root_path);
             let Some(root) = open_key(&root_ref)? else {
                 continue;
             };
-            let names = enumerate_subkeys(&root, root_path)?;
+            let names = enumerate_subkeys(&root, root_path, observer)?;
             let mut progids = Vec::new();
             for name in names.into_iter().take(MAX_CLASS_KEYS) {
+                check_cancel(observer)?;
                 let lower = name.to_lowercase();
                 if matches!(
                     lower.as_str(),
@@ -594,6 +749,7 @@ mod registry_scan {
                 }
             }
             for progid in progids {
+                check_cancel(observer)?;
                 let class = RegistryKeyRef::new(hive, view, format!(r"{root_path}\{progid}"));
                 let Some(class_key) = open_key(&class)? else {
                     continue;
@@ -615,7 +771,11 @@ mod registry_scan {
         Ok(())
     }
 
-    fn collect_com(terms: &[String], out: &mut Collector) -> Result<(), PlatformError> {
+    fn collect_com(
+        terms: &[String],
+        out: &mut Collector,
+        observer: &mut dyn LeftoverDiscoveryObserver,
+    ) -> Result<(), PlatformError> {
         let mut inspected = 0usize;
         for (hive, view) in [
             (RegistryHive::CurrentUser, RegistryView::Registry64),
@@ -623,12 +783,14 @@ mod registry_scan {
             (RegistryHive::LocalMachine, RegistryView::Registry32),
         ] {
             for kind in ["CLSID", "AppID"] {
+                check_cancel(observer)?;
                 let root_path = format!(r"Software\Classes\{kind}");
                 let root_ref = RegistryKeyRef::new(hive, view, root_path.clone());
                 let Some(root) = open_key(&root_ref)? else {
                     continue;
                 };
-                for name in enumerate_subkeys(&root, &root_path)? {
+                for name in enumerate_subkeys(&root, &root_path, observer)? {
+                    check_cancel(observer)?;
                     if inspected >= MAX_COM_KEYS {
                         return Ok(());
                     }
@@ -642,6 +804,7 @@ mod registry_scan {
                             .is_some_and(|value| matches_term(&value, terms));
                     if !matched {
                         for server in ["InprocServer32", "LocalServer32"] {
+                            check_cancel(observer)?;
                             if let Ok(server_key) = open_child(&child, server, &root_path)
                                 && read_string(&server_key, "")
                                     .is_some_and(|value| matches_term(&value, terms))
@@ -709,5 +872,24 @@ mod tests {
                 .expect("missing root")
                 .is_empty()
         );
+    }
+
+    struct CancelDiscoveryObserver;
+
+    impl LeftoverDiscoveryObserver for CancelDiscoveryObserver {
+        fn should_cancel(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn observed_child_directory_listing_honours_cancellation() {
+        let temp = tempdir().expect("temp dir");
+        fs::create_dir(temp.path().join("Contoso")).expect("create child");
+        let discovery = WindowsLeftoverLocationDiscovery::new();
+        let error = discovery
+            .child_directories_observed(temp.path(), &mut CancelDiscoveryObserver)
+            .expect_err("cancelled discovery");
+        assert_eq!(error, PlatformError::ScanCancelled);
     }
 }
