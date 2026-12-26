@@ -3,6 +3,7 @@
 //! Every Win32/WinRT call lives here. On non-Windows targets the crate exposes
 //! only `PlatformError::Unsupported` so shared crates can still be checked.
 
+pub mod appearance;
 pub mod backup;
 pub mod discovery;
 pub mod elevation;
@@ -152,3 +153,4 @@ pub(crate) fn windows_error_code(error: &windows::core::Error) -> u32 {
         code
     }
 }
+pub use appearance::{current_system_appearance, material_capabilities};

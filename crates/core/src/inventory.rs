@@ -32,24 +32,58 @@ pub fn parse_registry_app_id(target: &str) -> Option<(RegistryHive, RegistryView
     Some((hive, view, key.to_string()))
 }
 
-/// A search and visibility filter for installed applications.
+/// The installed-app category shown by one top-level page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AppCategory {
+    /// Regular applications that are not system components or updates.
+    #[default]
+    Software,
+    /// Windows and vendor components marked as system-managed.
+    SystemComponents,
+    /// Updates and servicing entries.
+    Updates,
+    /// Every installed entry, used by whole-inventory readers.
+    All,
+}
+
+impl AppCategory {
+    /// Whether an application belongs to this category.
+    pub fn contains(self, app: &InstalledApp) -> bool {
+        match self {
+            Self::Software => !app.system_component && !app.is_update,
+            Self::SystemComponents => app.system_component,
+            Self::Updates => !app.system_component && app.is_update,
+            Self::All => true,
+        }
+    }
+}
+
+/// A search and category filter for installed applications.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AppFilter {
     /// Whitespace-separated terms; every term must match somewhere.
     pub query: String,
-    /// Whether system components and updates are included.
-    pub include_system_and_updates: bool,
+    /// The category whose entries remain visible.
+    pub category: AppCategory,
 }
 
 impl AppFilter {
-    /// Create an empty filter that hides system components and updates.
+    /// Create an empty filter for regular software.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Whether the application passes both the visibility and search rules.
+    /// Create an empty filter for one category.
+    pub fn category(category: AppCategory) -> Self {
+        Self {
+            category,
+            ..Self::default()
+        }
+    }
+
+    /// Whether the application passes both the category and search rules.
     pub fn matches(&self, app: &InstalledApp) -> bool {
-        if !self.include_system_and_updates && (app.system_component || app.is_update) {
+        if !self.category.contains(app) {
             return false;
         }
 
@@ -345,22 +379,29 @@ mod tests {
     }
 
     #[test]
-    fn hides_system_components_and_updates_by_default() {
+    fn separates_software_components_updates_and_all() {
         let mut component = app("component", "Component");
         component.system_component = true;
         let mut update = app("update", "Update");
         update.is_update = true;
-        let apps = vec![app("regular", "Regular"), component, update];
+        let mut both = app("both", "Both");
+        both.system_component = true;
+        both.is_update = true;
+        let apps = vec![app("regular", "Regular"), component, update, both];
 
-        let hidden = query_app_indices(&apps, &AppFilter::new(), SortSpec::default());
-        assert_eq!(names(&apps, &hidden), ["Regular"]);
-
-        let filter = AppFilter {
-            include_system_and_updates: true,
-            ..AppFilter::new()
-        };
-        let shown = query_app_indices(&apps, &filter, SortSpec::default());
-        assert_eq!(names(&apps, &shown), ["Component", "Regular", "Update"]);
+        for (category, expected) in [
+            (AppCategory::Software, vec!["Regular"]),
+            (AppCategory::SystemComponents, vec!["Both", "Component"]),
+            (AppCategory::Updates, vec!["Update"]),
+            (
+                AppCategory::All,
+                vec!["Both", "Component", "Regular", "Update"],
+            ),
+        ] {
+            let filter = AppFilter::category(category);
+            let shown = query_app_indices(&apps, &filter, SortSpec::default());
+            assert_eq!(names(&apps, &shown), expected, "{category:?}");
+        }
     }
 
     #[test]
@@ -375,7 +416,7 @@ mod tests {
 
         let filter = AppFilter {
             query: "contoso editor 2.4".to_string(),
-            include_system_and_updates: false,
+            category: AppCategory::Software,
         };
         let matched = query_app_indices(&apps, &filter, SortSpec::default());
         assert_eq!(names(&apps, &matched), ["Contoso Editor"]);

@@ -2,6 +2,11 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::appearance::{
+    AccentPreference, AppearanceSettings, BasePalettePreference, MotionPreference, ThemePreference,
+    WindowMaterialPreference,
+};
+
 pub const NAME_COLUMN_DEFAULT_WIDTH: u16 = 260;
 pub const NAME_COLUMN_MIN_WIDTH: u16 = 160;
 pub const NAME_COLUMN_MAX_WIDTH: u16 = 600;
@@ -25,16 +30,6 @@ pub enum AppLanguage {
     ZhCn,
     #[serde(rename = "en")]
     En,
-}
-
-/// Whether the interface follows Windows or forces an explicit appearance.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ThemePreference {
-    #[default]
-    System,
-    Light,
-    Dark,
 }
 
 /// Saved width of every fixed inventory column, in logical pixels.
@@ -110,6 +105,10 @@ pub struct UiSettings {
     /// `None` keeps the startup default (`UNIS_LANG` or zh-CN).
     pub language: Option<AppLanguage>,
     pub theme: ThemePreference,
+    pub base_palette: BasePalettePreference,
+    pub accent: AccentPreference,
+    pub material: WindowMaterialPreference,
+    pub motion: MotionPreference,
     pub include_system_and_updates: bool,
     pub column_widths: ColumnWidths,
 }
@@ -118,6 +117,24 @@ impl UiSettings {
     pub fn normalized(mut self) -> Self {
         self.column_widths = self.column_widths.clamped();
         self
+    }
+
+    pub fn appearance(&self) -> AppearanceSettings {
+        AppearanceSettings {
+            theme: self.theme,
+            base_palette: self.base_palette,
+            accent: self.accent,
+            material: self.material,
+            motion: self.motion,
+        }
+    }
+
+    pub fn set_appearance(&mut self, appearance: AppearanceSettings) {
+        self.theme = appearance.theme;
+        self.base_palette = appearance.base_palette;
+        self.accent = appearance.accent;
+        self.material = appearance.material;
+        self.motion = appearance.motion;
     }
 }
 
@@ -146,6 +163,7 @@ mod tests {
             theme: ThemePreference::Dark,
             include_system_and_updates: true,
             column_widths: ColumnWidths::from_array([300, 200, 120, 110, 140]),
+            ..UiSettings::default()
         };
         let json = serde_json::to_string(&settings).expect("serialize");
         let value: serde_json::Value = serde_json::from_str(&json).expect("valid json");

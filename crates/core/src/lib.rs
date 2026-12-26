@@ -2,6 +2,7 @@
 //!
 //! This crate does not depend on GPUI, Win32 or the rest of the workspace.
 
+pub mod appearance;
 pub mod backup;
 pub mod hash;
 pub mod icon;
@@ -16,6 +17,13 @@ pub mod uninstall;
 pub mod uninstall_plan;
 pub mod windows_path;
 
+pub use appearance::{
+    AccentPreference, AccentPreset, AppearanceSettings, BasePalettePreference, BasePalettePreset,
+    ColorHex, EffectiveMotion, EffectiveWindowMaterial, MaterialCapabilities,
+    MaterialUnavailableReason, MotionPreference, Palette, ResolvedAppearance, ResolvedTheme, Rgb,
+    SystemAppearance, SystemHighContrastColors, SystemTheme, ThemePreference,
+    WindowMaterialPreference, mica_unavailable_reason,
+};
 pub use backup::{
     BACKUP_MANIFEST_FILE, BACKUP_MANIFEST_VERSION, BackupEntry, BackupFileKind, BackupManifest,
     BackupPayload, BackupSummary, ManifestError, RegistryKeyBackup, RegistryValueBackup,
@@ -26,8 +34,8 @@ pub use backup::{
 pub use hash::{Sha256, hex_encode, sha256, sha256_hex};
 pub use icon::{IconLocation, expand_environment_variables, parse_icon_location};
 pub use inventory::{
-    AppFilter, compare_apps, parse_install_date, parse_registry_app_id, query_app_indices,
-    sort_app_indices,
+    AppCategory, AppFilter, compare_apps, parse_install_date, parse_registry_app_id,
+    query_app_indices, sort_app_indices,
 };
 pub use leftover::{
     ClassifiedLeftover, GLOBAL_SCAN_APP_ID, GLOBAL_SCAN_APP_NAME, LeftoverCandidate, LeftoverClass,
@@ -57,8 +65,8 @@ pub use settings::{
     INSTALL_DATE_COLUMN_MIN_WIDTH, NAME_COLUMN_DEFAULT_WIDTH, NAME_COLUMN_MAX_WIDTH,
     NAME_COLUMN_MIN_WIDTH, PUBLISHER_COLUMN_DEFAULT_WIDTH, PUBLISHER_COLUMN_MAX_WIDTH,
     PUBLISHER_COLUMN_MIN_WIDTH, SIZE_COLUMN_DEFAULT_WIDTH, SIZE_COLUMN_MAX_WIDTH,
-    SIZE_COLUMN_MIN_WIDTH, ThemePreference, UiSettings, VERSION_COLUMN_DEFAULT_WIDTH,
-    VERSION_COLUMN_MAX_WIDTH, VERSION_COLUMN_MIN_WIDTH,
+    SIZE_COLUMN_MIN_WIDTH, UiSettings, VERSION_COLUMN_DEFAULT_WIDTH, VERSION_COLUMN_MAX_WIDTH,
+    VERSION_COLUMN_MIN_WIDTH,
 };
 pub use snapshot::{
     ChangedFilesystemEntry, ChangedRegistryEntry, FilesystemKind, FilesystemSnapshotEntry,

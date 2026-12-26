@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
-use unis_core::{AppLanguage, ColumnWidths, ThemePreference, UiSettings};
+use unis_core::{
+    AccentPreference, AppLanguage, BasePalettePreference, ColumnWidths, MotionPreference,
+    ThemePreference, UiSettings, WindowMaterialPreference,
+};
 
 use crate::PlatformError;
 
@@ -185,6 +188,30 @@ fn parse_settings(bytes: &[u8]) -> UiSettings {
     {
         settings.theme = theme;
     }
+    if let Some(base_palette) = object
+        .get("base_palette")
+        .and_then(|value| serde_json::from_value::<BasePalettePreference>(value.clone()).ok())
+    {
+        settings.base_palette = base_palette;
+    }
+    if let Some(accent) = object
+        .get("accent")
+        .and_then(|value| serde_json::from_value::<AccentPreference>(value.clone()).ok())
+    {
+        settings.accent = accent;
+    }
+    if let Some(material) = object
+        .get("material")
+        .and_then(|value| serde_json::from_value::<WindowMaterialPreference>(value.clone()).ok())
+    {
+        settings.material = material;
+    }
+    if let Some(motion) = object
+        .get("motion")
+        .and_then(|value| serde_json::from_value::<MotionPreference>(value.clone()).ok())
+    {
+        settings.motion = motion;
+    }
     if let Some(include) = object
         .get("include_system_and_updates")
         .and_then(Value::as_bool)
@@ -268,6 +295,7 @@ mod tests {
             theme: ThemePreference::Dark,
             include_system_and_updates: true,
             column_widths: ColumnWidths::from_array([9_999, 1, 120, 110, 140]),
+            ..UiSettings::default()
         };
         store.save(&settings).expect("save");
 
@@ -301,6 +329,10 @@ mod tests {
                 "language": "fr",
                 "theme": "dark",
                 "include_system_and_updates": true,
+                "base_palette": {"custom": "not-a-color"},
+                "accent": {"preset": "ultraviolet"},
+                "material": "fake-mica",
+                "motion": "warp-speed",
                 "unknown": {"future": true},
                 "column_widths": {
                     "name": 9999,
@@ -318,6 +350,49 @@ mod tests {
         assert_eq!(loaded.theme, ThemePreference::Dark);
         assert!(loaded.include_system_and_updates);
         assert_eq!(loaded.column_widths.to_array(), [600, 180, 100, 72, 250]);
+        assert_eq!(loaded.base_palette, BasePalettePreference::Neutral);
+        assert_eq!(loaded.accent, AccentPreference::System);
+        assert_eq!(loaded.material, WindowMaterialPreference::System);
+        assert_eq!(loaded.motion, MotionPreference::System);
+    }
+
+    #[test]
+    fn appearance_fields_persist_independently_and_upgrade_old_files() {
+        let dir = tempdir().expect("temp dir");
+        let path = dir.path().join("settings.json");
+        let store = FileSettingsStore::new(&path);
+        let settings = UiSettings {
+            language: Some(AppLanguage::En),
+            theme: ThemePreference::Dark,
+            base_palette: BasePalettePreference::Sage,
+            accent: AccentPreference::Custom(unis_core::ColorHex::from_rgb(0x12, 0x34, 0x56)),
+            material: WindowMaterialPreference::Mica,
+            motion: MotionPreference::Reduced,
+            include_system_and_updates: true,
+            column_widths: ColumnWidths::from_array([321, 200, 120, 100, 130]),
+        };
+        store.save(&settings).expect("save appearance");
+        assert_eq!(store.load().expect("reload appearance"), settings);
+
+        fs::write(
+            &path,
+            br#"{
+                "language": "en",
+                "theme": "dark",
+                "include_system_and_updates": true,
+                "column_widths": {"name": 432}
+            }"#,
+        )
+        .expect("old fixture");
+        let old = store.load().expect("old settings remain readable");
+        assert_eq!(old.language, Some(AppLanguage::En));
+        assert_eq!(old.theme, ThemePreference::Dark);
+        assert!(old.include_system_and_updates);
+        assert_eq!(old.column_widths.name, 432);
+        assert_eq!(old.base_palette, BasePalettePreference::Neutral);
+        assert_eq!(old.accent, AccentPreference::System);
+        assert_eq!(old.material, WindowMaterialPreference::System);
+        assert_eq!(old.motion, MotionPreference::System);
     }
 
     #[test]

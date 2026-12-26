@@ -50,7 +50,7 @@ pub use occupancy::{
 pub use self_uninstall::{
     clean_self_uninstall_data, installed_inno_uninstaller, launch_inno_uninstaller,
 };
-pub use settings::{load_ui_settings, reset_ui_settings, save_ui_settings};
+pub use settings::{load_ui_settings, reset_ui_settings, save_ui_settings, system_appearance};
 pub use uninstall::{
     NoopUninstallObserver, UninstallObserver, describe_uninstall_command, execute_uninstall,
     execute_uninstall_system, plan_uninstall, resolve_target,

@@ -1,6 +1,6 @@
 //! Application use cases for persistent interface settings.
 
-use unis_core::UiSettings;
+use unis_core::{SystemAppearance, UiSettings};
 use unis_platform::{FileSettingsStore, SettingsStore as _};
 
 use crate::AppError;
@@ -23,4 +23,9 @@ pub fn reset_ui_settings() -> Result<(), AppError> {
     let store = FileSettingsStore::standard()?;
     store.reset()?;
     Ok(())
+}
+
+/// Read the current Windows appearance without exposing platform APIs to the UI.
+pub fn system_appearance() -> SystemAppearance {
+    unis_platform::current_system_appearance()
 }
