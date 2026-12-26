@@ -71,6 +71,7 @@ actions!(
         NextPage,
         PreviousPage,
         ShowSoftware,
+        ShowStoreApps,
         ShowSystemComponents,
         ShowUpdates,
         ShowHistory,
@@ -304,6 +305,7 @@ pub struct InventoryView {
 enum InventoryPage {
     #[default]
     Software,
+    StoreApps,
     SystemComponents,
     Updates,
     History,
@@ -311,8 +313,9 @@ enum InventoryPage {
 }
 
 impl InventoryPage {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Software,
+        Self::StoreApps,
         Self::SystemComponents,
         Self::Updates,
         Self::History,
@@ -322,6 +325,7 @@ impl InventoryPage {
     fn category(self) -> Option<AppCategory> {
         match self {
             Self::Software => Some(AppCategory::Software),
+            Self::StoreApps => Some(AppCategory::StoreApps),
             Self::SystemComponents => Some(AppCategory::SystemComponents),
             Self::Updates => Some(AppCategory::Updates),
             Self::History | Self::Settings => None,
@@ -3731,6 +3735,12 @@ impl InventoryView {
                 strings.page_software.clone(),
             ),
             (
+                InventoryPage::StoreApps,
+                "nav-store-apps",
+                IconName::Store,
+                strings.page_store_apps.clone(),
+            ),
+            (
                 InventoryPage::SystemComponents,
                 "nav-system-components",
                 IconName::Cpu,
@@ -3864,6 +3874,11 @@ impl InventoryView {
             .on_action(cx.listener(|this, _: &ShowSoftware, window, cx| {
                 if this.modal.is_none() {
                     this.select_page(InventoryPage::Software, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ShowStoreApps, window, cx| {
+                if this.modal.is_none() {
+                    this.select_page(InventoryPage::StoreApps, window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &ShowSystemComponents, window, cx| {
@@ -11624,10 +11639,11 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-tab", NextPage, Some("UnisInventory")),
         KeyBinding::new("ctrl-shift-tab", PreviousPage, Some("UnisInventory")),
         KeyBinding::new("ctrl-1", ShowSoftware, Some("UnisInventory")),
-        KeyBinding::new("ctrl-2", ShowSystemComponents, Some("UnisInventory")),
-        KeyBinding::new("ctrl-3", ShowUpdates, Some("UnisInventory")),
-        KeyBinding::new("ctrl-4", ShowHistory, Some("UnisInventory")),
-        KeyBinding::new("ctrl-5", ShowSettings, Some("UnisInventory")),
+        KeyBinding::new("ctrl-2", ShowStoreApps, Some("UnisInventory")),
+        KeyBinding::new("ctrl-3", ShowSystemComponents, Some("UnisInventory")),
+        KeyBinding::new("ctrl-4", ShowUpdates, Some("UnisInventory")),
+        KeyBinding::new("ctrl-5", ShowHistory, Some("UnisInventory")),
+        KeyBinding::new("ctrl-6", ShowSettings, Some("UnisInventory")),
     ]);
 }
 
@@ -13768,6 +13784,60 @@ mod headless_tests {
     }
 
     #[gpui_kit::test]
+    fn top_navigation_separates_store_apps_from_desktop_software(cx: &mut TestAppContext) {
+        let desktop = app("contoso", "Contoso Editor");
+        let store = appx_app("Contoso.Notes", "Contoso Notes");
+        let (view, cx) = open_view(cx, FakeSource::ok(vec![desktop, store]), Locale::En);
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.page, super::InventoryPage::Software);
+            let table = view.table.read(cx);
+            assert_eq!(table.delegate().rows_count(cx), 1);
+            assert_eq!(table.delegate().app_id_at(0), Some("contoso"));
+        });
+        cx.update(|window, _| {
+            assert!(window.try_find("nav-software").is_some());
+            assert!(window.try_find("nav-store-apps").is_some());
+        });
+
+        cx.update(|window, cx| {
+            window.click("nav-store-apps", cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.page, super::InventoryPage::StoreApps);
+            assert_eq!(view.filter.category, AppCategory::StoreApps);
+            let table = view.table.read(cx);
+            assert_eq!(table.delegate().rows_count(cx), 1);
+            assert_eq!(
+                table.delegate().app_id_at(0),
+                Some("appx:Contoso.Notes_8wekyb3d8bbwe")
+            );
+            assert_eq!(
+                view.selected_id.as_deref(),
+                Some("appx:Contoso.Notes_8wekyb3d8bbwe")
+            );
+        });
+        cx.update(|window, _| {
+            assert!(window.try_find("manage-appx").is_some());
+            assert!(window.try_find("uninstall-app").is_none());
+        });
+
+        cx.update(|window, cx| {
+            window.click("nav-software", cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.page, super::InventoryPage::Software);
+            let table = view.table.read(cx);
+            assert_eq!(table.delegate().rows_count(cx), 1);
+            assert_eq!(table.delegate().app_id_at(0), Some("contoso"));
+        });
+    }
+
+    #[gpui_kit::test]
     fn clicking_a_column_header_toggles_between_descending_and_ascending(cx: &mut TestAppContext) {
         let (view, cx) = open_view(cx, FakeSource::ok(fixture_apps()), Locale::En);
         cx.run_until_parked();
@@ -13850,23 +13920,31 @@ mod headless_tests {
 
         cx.simulate_keystrokes("ctrl-tab");
         view.read_with(cx, |view, _| {
-            assert_eq!(view.page, super::InventoryPage::SystemComponents);
+            assert_eq!(view.page, super::InventoryPage::StoreApps);
         });
         cx.simulate_keystrokes("ctrl-3");
         view.read_with(cx, |view, _| {
-            assert_eq!(view.page, super::InventoryPage::Updates);
+            assert_eq!(view.page, super::InventoryPage::SystemComponents);
         });
         cx.simulate_keystrokes("ctrl-4");
         view.read_with(cx, |view, _| {
-            assert_eq!(view.page, super::InventoryPage::History);
+            assert_eq!(view.page, super::InventoryPage::Updates);
         });
         cx.simulate_keystrokes("ctrl-5");
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.page, super::InventoryPage::History);
+        });
+        cx.simulate_keystrokes("ctrl-6");
         view.read_with(cx, |view, _| {
             assert_eq!(view.page, super::InventoryPage::Settings);
         });
         cx.simulate_keystrokes("ctrl-shift-tab");
         view.read_with(cx, |view, _| {
             assert_eq!(view.page, super::InventoryPage::History);
+        });
+        cx.simulate_keystrokes("ctrl-2");
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.page, super::InventoryPage::StoreApps);
         });
         cx.simulate_keystrokes("ctrl-1");
         view.read_with(cx, |view, _| {
@@ -19196,7 +19274,7 @@ mod headless_tests {
         );
         cx.run_until_parked();
         cx.update(|window, cx| window.render_frame(cx));
-        cx.simulate_keystrokes("ctrl-4");
+        cx.simulate_keystrokes("ctrl-5");
         cx.update(|window, cx| window.render_frame(cx));
         view.read_with(cx, |view, _| {
             assert_eq!(view.page, super::InventoryPage::History);
@@ -19259,7 +19337,7 @@ mod headless_tests {
         );
         cx.run_until_parked();
         cx.update(|window, cx| window.render_frame(cx));
-        cx.simulate_keystrokes("ctrl-4");
+        cx.simulate_keystrokes("ctrl-5");
         cx.update(|window, cx| window.render_frame(cx));
         cx.update(|window, cx| {
             window.click("history-restore-0", cx);
@@ -19367,7 +19445,7 @@ mod headless_tests {
         );
         cx.run_until_parked();
         cx.update(|window, cx| window.render_frame(cx));
-        cx.simulate_keystrokes("ctrl-4");
+        cx.simulate_keystrokes("ctrl-5");
         cx.update(|window, cx| window.render_frame(cx));
         view.read_with(cx, |view, _| {
             assert!(!view.history.loaded);
@@ -21011,6 +21089,10 @@ mod headless_tests {
         );
         cx.run_until_parked();
         cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|window, cx| {
+            window.click("nav-store-apps", cx);
+            window.render_frame(cx);
+        });
         cx.update(|window, _| {
             assert!(window.try_find("manage-appx").is_some());
             assert!(window.try_find("uninstall-app").is_none());
@@ -21066,6 +21148,10 @@ mod headless_tests {
         );
         cx.run_until_parked();
         cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|window, cx| {
+            window.click("nav-store-apps", cx);
+            window.render_frame(cx);
+        });
         cx.update(|window, cx| {
             window.click("manage-appx", cx);
         });

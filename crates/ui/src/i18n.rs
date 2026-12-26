@@ -161,6 +161,7 @@ pub struct Strings {
     pub toggle_theme: String,
     pub settings: String,
     pub page_software: String,
+    pub page_store_apps: String,
     pub page_system_components: String,
     pub page_updates: String,
     pub settings_intro: String,

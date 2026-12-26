@@ -35,9 +35,12 @@ pub fn parse_registry_app_id(target: &str) -> Option<(RegistryHive, RegistryView
 /// The installed-app category shown by one top-level page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AppCategory {
-    /// Regular applications that are not system components or updates.
+    /// Desktop applications that are not Store/MSIX packages, system
+    /// components, or updates.
     #[default]
     Software,
+    /// Current-user Store and MSIX packages.
+    StoreApps,
     /// Windows and vendor components marked as system-managed.
     SystemComponents,
     /// Updates and servicing entries.
@@ -50,7 +53,16 @@ impl AppCategory {
     /// Whether an application belongs to this category.
     pub fn contains(self, app: &InstalledApp) -> bool {
         match self {
-            Self::Software => !app.system_component && !app.is_update,
+            Self::Software => {
+                !app.system_component
+                    && !app.is_update
+                    && !matches!(app.source, crate::AppSource::Appx { .. })
+            }
+            Self::StoreApps => {
+                !app.system_component
+                    && !app.is_update
+                    && matches!(app.source, crate::AppSource::Appx { .. })
+            }
             Self::SystemComponents => app.system_component,
             Self::Updates => !app.system_component && app.is_update,
             Self::All => true,
@@ -395,15 +407,21 @@ mod tests {
         let mut both = app("both", "Both");
         both.system_component = true;
         both.is_update = true;
-        let apps = vec![app("regular", "Regular"), component, update, both];
+        let mut store = app("store", "Store");
+        store.source = AppSource::Appx {
+            family_name: "Contoso.Store_8wekyb3d8bbwe".to_string(),
+            full_name: "Contoso.Store_1.0.0.0_x64__8wekyb3d8bbwe".to_string(),
+        };
+        let apps = vec![app("regular", "Regular"), component, update, both, store];
 
         for (category, expected) in [
             (AppCategory::Software, vec!["Regular"]),
+            (AppCategory::StoreApps, vec!["Store"]),
             (AppCategory::SystemComponents, vec!["Both", "Component"]),
             (AppCategory::Updates, vec!["Update"]),
             (
                 AppCategory::All,
-                vec!["Both", "Component", "Regular", "Update"],
+                vec!["Both", "Component", "Regular", "Store", "Update"],
             ),
         ] {
             let filter = AppFilter::category(category);
