@@ -34,12 +34,13 @@ use unis_core::{
     AccentPreference, AccentPreset, AppCategory, AppFilter, AppLanguage, AppSortKey, AppSource,
     AppearanceSettings, BackupSummary, BasePalettePreference, ColumnWidths, EffectiveMotion,
     EffectiveWindowMaterial, ExitOutcome, INSTALL_DATE_COLUMN_MAX_WIDTH,
-    INSTALL_DATE_COLUMN_MIN_WIDTH, InstallScope, InstalledApp, JobState, MaterialUnavailableReason,
-    MotionPreference, NAME_COLUMN_MAX_WIDTH, NAME_COLUMN_MIN_WIDTH, PUBLISHER_COLUMN_MAX_WIDTH,
-    PUBLISHER_COLUMN_MIN_WIDTH, Palette, ResolvedAppearance, SIZE_COLUMN_MAX_WIDTH,
-    SIZE_COLUMN_MIN_WIDTH, SortDirection, SortSpec, SystemAppearance, ThemePreference, UiSettings,
-    UninstallMode, UninstallPlan, UninstallResult, VERSION_COLUMN_MAX_WIDTH,
-    VERSION_COLUMN_MIN_WIDTH, WindowMaterialPreference, mica_unavailable_reason, query_app_indices,
+    INSTALL_DATE_COLUMN_MIN_WIDTH, InstallScope, InstalledApp, IrreversibleChange, JobState,
+    MaterialUnavailableReason, MotionPreference, NAME_COLUMN_MAX_WIDTH, NAME_COLUMN_MIN_WIDTH,
+    PUBLISHER_COLUMN_MAX_WIDTH, PUBLISHER_COLUMN_MIN_WIDTH, Palette, RemovalState,
+    ResolvedAppearance, SIZE_COLUMN_MAX_WIDTH, SIZE_COLUMN_MIN_WIDTH, SortDirection, SortSpec,
+    SystemAppearance, ThemePreference, UiSettings, UninstallMode, UninstallPlan, UninstallReceipt,
+    UninstallResult, VERSION_COLUMN_MAX_WIDTH, VERSION_COLUMN_MIN_WIDTH, WindowMaterialPreference,
+    mica_unavailable_reason, query_app_indices,
 };
 
 use crate::actions::{AppActions, ScanActionError, SystemActions, UninstallProgress};
@@ -217,6 +218,7 @@ pub struct InventoryView {
     backups: BackupListState,
     backup_generation: u64,
     leftover_cache: LeftoverScanCache,
+    uninstall_receipt: Option<UninstallReceipt>,
     tasks: TaskBoard,
     detached_review: Option<DetachedReview>,
     modal: Option<Modal>,
@@ -483,6 +485,7 @@ enum UninstallFlowEvent {
     Finished {
         baseline: Box<Option<LeftoverSnapshotSession>>,
         result: Result<UninstallResult, String>,
+        receipt: Box<Option<UninstallReceipt>>,
     },
 }
 
@@ -756,6 +759,7 @@ impl InventoryView {
             backups: BackupListState::default(),
             backup_generation: 0,
             leftover_cache: LeftoverScanCache::default(),
+            uninstall_receipt: None,
             tasks: TaskBoard::default(),
             detached_review: None,
             modal: None,
@@ -2070,6 +2074,7 @@ impl InventoryView {
         let Some(Modal::UninstallConfirm { app, plan, .. }) = self.modal.take() else {
             return;
         };
+        self.uninstall_receipt = None;
         let strings = self.locale.strings();
         let plan = match plan {
             Ok(plan) => plan,
@@ -2110,9 +2115,14 @@ impl InventoryView {
                     let _ = sender.send_blocking(UninstallFlowEvent::Progress(event));
                 })
             };
+            let receipt = result
+                .as_ref()
+                .ok()
+                .map(|outcome| actions.verify_uninstall(&baseline_app, outcome));
             let _ = sender.send_blocking(UninstallFlowEvent::Finished {
                 baseline: Box::new(baseline),
                 result,
+                receipt: Box::new(receipt),
             });
         });
         self._flow_task = Some(cx.spawn(async move |this, cx| {
@@ -2124,10 +2134,14 @@ impl InventoryView {
                             view.apply_uninstall_progress(id, progress, cx)
                         });
                     }
-                    UninstallFlowEvent::Finished { baseline, result } => {
+                    UninstallFlowEvent::Finished {
+                        baseline,
+                        result,
+                        receipt,
+                    } => {
                         let _ = this.update(cx, |view, cx| {
                             if view.tasks.finish(id) {
-                                view.finish_uninstall(*app, *baseline, result, cx);
+                                view.finish_uninstall(*app, *baseline, result, *receipt, cx);
                             }
                         });
                         break;
@@ -2168,10 +2182,12 @@ impl InventoryView {
         app: InstalledApp,
         baseline: Option<LeftoverSnapshotSession>,
         result: Result<UninstallResult, String>,
+        receipt: Option<UninstallReceipt>,
         cx: &mut Context<Self>,
     ) {
         self.clear_leftover_cache();
         self.reload(cx);
+        self.uninstall_receipt = result.as_ref().ok().and(receipt);
         match result {
             Ok(outcome)
                 if matches!(
@@ -2205,7 +2221,11 @@ impl InventoryView {
             Ok(outcome) => {
                 let strings = self.locale.strings();
                 let (tone, title, body) = uninstall_result_copy(&app.name, &outcome, strings);
-                self.tasks.show_outcome(TaskOutcome::new(tone, title, body));
+                let mut task_outcome = TaskOutcome::new(tone, title, body);
+                if let Some(receipt) = self.uninstall_receipt.clone() {
+                    task_outcome = task_outcome.with_receipt(receipt);
+                }
+                self.tasks.show_outcome(task_outcome);
             }
             Err(error) => {
                 let strings = self.locale.strings();
@@ -2731,6 +2751,7 @@ impl InventoryView {
         cx: &mut Context<Self>,
     ) {
         let strings = self.locale.strings();
+        let mut receipt = self.uninstall_receipt.clone();
         match result {
             Ok(CleanupOutcome::Completed {
                 manifest,
@@ -2755,14 +2776,24 @@ impl InventoryView {
                     &strings.leftover_cleanup_done_body_skipped
                 };
                 let body = Strings::fill(template, &values);
-                self.tasks.show_outcome(
-                    TaskOutcome::new(
-                        NoticeTone::Success,
-                        strings.leftover_cleanup_done_title.clone(),
-                        body,
-                    )
-                    .with_backups(),
-                );
+                if let Some(receipt) = &mut receipt {
+                    receipt.record_backup_cleanup(
+                        manifest.id.clone(),
+                        manifest.entries.len(),
+                        skipped_targets,
+                    );
+                    self.uninstall_receipt = Some(receipt.clone());
+                }
+                let mut outcome = TaskOutcome::new(
+                    NoticeTone::Success,
+                    strings.leftover_cleanup_done_title.clone(),
+                    body,
+                )
+                .with_backups();
+                if let Some(receipt) = receipt {
+                    outcome = outcome.with_receipt(receipt);
+                }
+                self.tasks.show_outcome(outcome);
             }
             Ok(CleanupOutcome::Deleted {
                 deleted_targets,
@@ -2781,20 +2812,32 @@ impl InventoryView {
                     &strings.leftover_permanent_cleanup_done_body_skipped
                 };
                 let body = Strings::fill(template, &values);
-                self.tasks.show_outcome(TaskOutcome::new(
+                if let Some(receipt) = &mut receipt {
+                    receipt.record_permanent_cleanup(deleted_targets, skipped_targets);
+                    self.uninstall_receipt = Some(receipt.clone());
+                }
+                let mut outcome = TaskOutcome::new(
                     NoticeTone::Success,
                     strings.leftover_permanent_cleanup_done_title.clone(),
                     body,
-                ));
+                );
+                if let Some(receipt) = receipt {
+                    outcome = outcome.with_receipt(receipt);
+                }
+                self.tasks.show_outcome(outcome);
             }
             Ok(CleanupOutcome::NothingToDo) => {
                 self.clear_leftover_cache();
                 self.detached_review = None;
-                self.tasks.show_outcome(TaskOutcome::new(
+                let mut outcome = TaskOutcome::new(
                     NoticeTone::Info,
                     strings.leftover_cleanup_nothing_title.clone(),
                     strings.leftover_cleanup_nothing_body.clone(),
-                ));
+                );
+                if let Some(receipt) = receipt {
+                    outcome = outcome.with_receipt(receipt);
+                }
+                self.tasks.show_outcome(outcome);
             }
             Ok(CleanupOutcome::Cancelled(cancellation)) => {
                 let cleanup = CleanupState::Cancelled(cancellation);
@@ -2805,14 +2848,22 @@ impl InventoryView {
                     } else {
                         NoticeTone::Info
                     };
-                self.tasks.show_outcome(
-                    TaskOutcome::new(
-                        tone,
-                        strings.leftover_cleanup_cancelled_title.clone(),
-                        cleanup_cancelled_message(&cancellation, strings),
-                    )
-                    .with_review(),
-                );
+                if let Some(receipt) = &mut receipt
+                    && cancellation.mode == CleanupMode::Permanent
+                {
+                    receipt.record_permanent_cleanup(cancellation.completed_targets, 0);
+                    self.uninstall_receipt = Some(receipt.clone());
+                }
+                let mut outcome = TaskOutcome::new(
+                    tone,
+                    strings.leftover_cleanup_cancelled_title.clone(),
+                    cleanup_cancelled_message(&cancellation, strings),
+                )
+                .with_review();
+                if let Some(receipt) = receipt {
+                    outcome = outcome.with_receipt(receipt);
+                }
+                self.tasks.show_outcome(outcome);
             }
             Err(error) => {
                 let body = Strings::fill(&strings.leftover_cleanup_error, &[("detail", &error)]);
@@ -2823,14 +2874,16 @@ impl InventoryView {
                     rescan,
                     CleanupState::Failed(error),
                 );
-                self.tasks.show_outcome(
-                    TaskOutcome::new(
-                        NoticeTone::Error,
-                        strings.leftover_cleanup_failed_title.clone(),
-                        body,
-                    )
-                    .with_review(),
-                );
+                let mut outcome = TaskOutcome::new(
+                    NoticeTone::Error,
+                    strings.leftover_cleanup_failed_title.clone(),
+                    body,
+                )
+                .with_review();
+                if let Some(receipt) = receipt {
+                    outcome = outcome.with_receipt(receipt);
+                }
+                self.tasks.show_outcome(outcome);
             }
         }
         cx.notify();
@@ -5533,6 +5586,16 @@ impl InventoryView {
                     .into_any_element(),
             );
         }
+        if matches!(rescan, LeftoverRescan::AfterUninstall { .. })
+            && let Some(receipt) = &self.uninstall_receipt
+        {
+            alerts.push(render_receipt(
+                "leftover-uninstall-receipt",
+                receipt,
+                strings,
+                tokens,
+            ));
+        }
         if reboot_required {
             alerts.push(
                 h_flex()
@@ -7252,7 +7315,15 @@ impl InventoryView {
                                             .text_color(tokens.text_muted)
                                             .child(outcome.body.clone()),
                                     )
-                                    .child(actions),
+                                    .child(actions)
+                                    .when_some(outcome.receipt.as_ref(), |this, receipt| {
+                                        this.child(render_receipt(
+                                            "task-outcome-receipt",
+                                            receipt,
+                                            strings,
+                                            &tokens,
+                                        ))
+                                    }),
                             ),
                     ),
             );
@@ -8272,6 +8343,98 @@ fn uninstall_guide_step(
                 .text_color(tokens.text_muted)
                 .child(body),
         )
+        .into_any_element()
+}
+
+fn receipt_verification_copy(receipt: &UninstallReceipt, strings: &'static Strings) -> String {
+    let state = match receipt.verification.state {
+        RemovalState::ConfirmedRemoved => strings.receipt_state_confirmed_removed.as_str(),
+        RemovalState::RebootPending => strings.receipt_state_reboot_pending.as_str(),
+        RemovalState::StillPresent => strings.receipt_state_still_present.as_str(),
+        RemovalState::Unknown => strings.receipt_state_unknown.as_str(),
+    };
+    let registration = match receipt.verification.registration_present {
+        Some(false) => strings.receipt_registration_removed.as_str(),
+        Some(true) => strings.receipt_registration_present.as_str(),
+        None => strings.receipt_registration_unknown.as_str(),
+    };
+    let installation = match receipt.verification.installation_present {
+        Some(false) => strings.receipt_installation_removed.as_str(),
+        Some(true) => strings.receipt_installation_present.as_str(),
+        None => strings.receipt_installation_unknown.as_str(),
+    };
+    Strings::fill(
+        &strings.receipt_verification,
+        &[
+            ("state", state),
+            ("registration", registration),
+            ("installation", installation),
+        ],
+    )
+}
+
+fn receipt_lines(receipt: &UninstallReceipt, strings: &'static Strings) -> Vec<String> {
+    let mut lines = vec![receipt_verification_copy(receipt, strings)];
+    if let Some(backup_id) = &receipt.cleanup.backup_id {
+        lines.push(Strings::fill(
+            &strings.receipt_quarantined,
+            &[
+                ("count", &receipt.cleanup.quarantined_targets.to_string()),
+                ("backup", backup_id),
+            ],
+        ));
+    }
+    let mut has_permanent = false;
+    for change in &receipt.irreversible_changes {
+        match change {
+            IrreversibleChange::VendorUninstaller => {
+                lines.push(strings.receipt_vendor_irreversible.clone());
+            }
+            IrreversibleChange::PermanentCleanup { targets } => {
+                has_permanent = true;
+                lines.push(Strings::fill(
+                    &strings.receipt_permanent_deleted,
+                    &[("count", &targets.to_string())],
+                ));
+            }
+        }
+    }
+    if receipt.cleanup.backup_id.is_none() && !has_permanent {
+        lines.push(strings.receipt_no_cleanup.clone());
+    }
+    lines
+}
+
+fn render_receipt(
+    id: &'static str,
+    receipt: &UninstallReceipt,
+    strings: &'static Strings,
+    tokens: &theme::Tokens,
+) -> AnyElement {
+    v_flex()
+        .id(id)
+        .test_support()
+        .w_full()
+        .gap(px(2.))
+        .rounded(metrics::RADIUS_MD)
+        .border_1()
+        .border_color(tokens.border)
+        .bg(tokens.muted)
+        .px(metrics::SPACE_3)
+        .py(metrics::SPACE_2)
+        .child(
+            div()
+                .text_size(metrics::FONT_XS)
+                .font_semibold()
+                .text_color(tokens.text)
+                .child(strings.receipt_title.clone()),
+        )
+        .children(receipt_lines(receipt, strings).into_iter().map(|line| {
+            div()
+                .text_size(metrics::FONT_XS)
+                .text_color(tokens.text_muted)
+                .child(line)
+        }))
         .into_any_element()
 }
 
@@ -10041,9 +10204,10 @@ mod headless_tests {
         InstallScope, InstalledApp, LeftoverCandidate, LeftoverClass, LeftoverReason,
         LeftoverReport, LeftoverSource, LeftoverTarget, MaterialCapabilities,
         MaterialUnavailableReason, MotionPreference, OwnershipEvidence, PathFacts,
-        PlannedUninstallCommand, RegistryHive, RegistryKeyRef, RegistryView, ResolvedTheme,
-        SystemAppearance, SystemHighContrastColors, SystemTheme, ThemePreference, UiSettings,
-        UninstallMode, UninstallPlan, UninstallResult, UninstallSnapshot, WindowMaterialPreference,
+        PlannedUninstallCommand, RegistryHive, RegistryKeyRef, RegistryView, RemovalState,
+        ResolvedTheme, SystemAppearance, SystemHighContrastColors, SystemTheme, ThemePreference,
+        UiSettings, UninstallMode, UninstallPlan, UninstallReceipt, UninstallResult,
+        UninstallSnapshot, UninstallVerification, WindowMaterialPreference,
         mica_unavailable_reason,
     };
 
@@ -10089,6 +10253,7 @@ mod headless_tests {
         plan_error: Option<String>,
         baseline_available: bool,
         execute: Result<UninstallResult, String>,
+        verification: UninstallVerification,
         scan: Result<LeftoverPreviewSession, ScanActionError>,
         scan_queue: VecDeque<Result<LeftoverPreviewSession, ScanActionError>>,
         cleaned: Vec<Vec<LeftoverTarget>>,
@@ -10112,6 +10277,11 @@ mod headless_tests {
                     plan_error: None,
                     baseline_available: true,
                     execute: Ok(uninstall_result(ExitOutcome::Success, Some(0))),
+                    verification: UninstallVerification {
+                        state: RemovalState::ConfirmedRemoved,
+                        registration_present: Some(false),
+                        installation_present: Some(false),
+                    },
                     scan: Ok(leftover_session()),
                     scan_queue: VecDeque::new(),
                     cleaned: Vec::new(),
@@ -10156,6 +10326,10 @@ mod headless_tests {
 
         fn set_execute_result(&self, result: Result<UninstallResult, String>) {
             self.state.lock().execute = result;
+        }
+
+        fn set_verification(&self, verification: UninstallVerification) {
+            self.state.lock().verification = verification;
         }
 
         fn set_scan_result(&self, result: Result<LeftoverPreviewSession, String>) {
@@ -10263,6 +10437,18 @@ mod headless_tests {
                 Err(_) => progress(UninstallProgress::State(unis_core::JobState::Failed)),
             }
             result
+        }
+
+        fn verify_uninstall(
+            &self,
+            app: &InstalledApp,
+            result: &UninstallResult,
+        ) -> UninstallReceipt {
+            let mut state = self.state.lock();
+            state.calls.push(format!("verify:{}", app.id));
+            let mut receipt = UninstallReceipt::after_vendor(app, result, None, None);
+            receipt.verification = state.verification.clone();
+            receipt
         }
 
         fn capture_leftover_baseline(&self, app: &InstalledApp) -> Option<LeftoverSnapshotSession> {
@@ -15409,6 +15595,87 @@ mod headless_tests {
                 .count(),
             1
         );
+    }
+
+    #[gpui_kit::test]
+    fn uninstall_receipt_reports_verification_and_quarantine(cx: &mut TestAppContext) {
+        let actions = Arc::new(FakeActions::new());
+        actions.set_verification(UninstallVerification {
+            state: RemovalState::StillPresent,
+            registration_present: Some(true),
+            installation_present: Some(true),
+        });
+        let (view, cx) = open_view_with_actions(
+            cx,
+            FakeSource::sequence([
+                Ok(fixture_apps()),
+                Ok(Vec::new()),
+                Ok(Vec::new()),
+                Ok(Vec::new()),
+            ]),
+            actions.clone(),
+            Locale::En,
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        begin_uninstall(cx);
+        run_uninstall(cx);
+
+        view.read_with(cx, |view, _| {
+            let receipt = view
+                .uninstall_receipt
+                .as_ref()
+                .expect("receipt after the vendor uninstaller exits");
+            assert_eq!(receipt.verification.state, RemovalState::StillPresent);
+            assert_eq!(receipt.verification.registration_present, Some(true));
+            assert_eq!(receipt.verification.installation_present, Some(true));
+            assert!(receipt.cleanup.backup_id.is_none());
+        });
+        let calls = actions.calls();
+        let execute = calls
+            .iter()
+            .position(|call| call == "execute:contoso")
+            .expect("execute");
+        let verify = calls
+            .iter()
+            .position(|call| call == "verify:contoso")
+            .expect("verify after exit");
+        let scan = calls
+            .iter()
+            .position(|call| call == "scan:contoso:baseline")
+            .expect("scan");
+        assert!(execute < verify && verify < scan);
+        cx.update(|window, _| {
+            assert!(window.try_find("leftover-uninstall-receipt").is_some());
+        });
+
+        open_cleanup_confirm(cx);
+        cx.update(|window, cx| {
+            window.click("leftover-cleanup-confirm", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+
+        let expected_backup = cleanup_manifest();
+        view.read_with(cx, |view, _| {
+            let receipt = view
+                .tasks
+                .outcome()
+                .and_then(|outcome| outcome.receipt.as_ref())
+                .expect("cleanup outcome keeps the receipt");
+            assert_eq!(
+                receipt.cleanup.backup_id.as_deref(),
+                Some(expected_backup.id.as_str())
+            );
+            assert_eq!(
+                receipt.cleanup.quarantined_targets,
+                expected_backup.entries.len()
+            );
+            assert!(receipt.cleanup.permanent_deleted_targets == 0);
+        });
+        cx.update(|window, _| {
+            assert!(window.try_find("task-outcome-receipt").is_some());
+        });
     }
 
     #[gpui_kit::test]

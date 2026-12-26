@@ -16,6 +16,7 @@ pub mod registry;
 pub mod self_uninstall;
 pub mod settings;
 pub mod snapshot;
+pub mod verification;
 
 pub use backup::{
     BackupCancellation, BackupLimits, BackupObserver, BackupPhase, BackupProgress, BackupRequest,
@@ -55,6 +56,7 @@ pub use snapshot::{
     NoopSnapshotObserver, SnapshotLimits, SnapshotObserver, SnapshotPhase, SnapshotProgress,
     SnapshotSource, WindowsSnapshotSource,
 };
+pub use verification::{InstallationProbe, WindowsInstallationProbe};
 
 /// Whether this build targets Windows.
 pub const IS_WINDOWS: bool = cfg!(target_os = "windows");
@@ -142,6 +144,8 @@ pub enum PlatformError {
     SelfUninstallUnavailable,
     #[error("removing unis application data failed")]
     SelfUninstallIo,
+    #[error("checking the application installation state failed")]
+    VerificationIo,
 }
 
 #[cfg(windows)]

@@ -16,7 +16,8 @@ use unis_app::{
 use unis_core::{
     BackupManifest, ExitOutcome, InstalledApp, JobState, LeftoverClass, LeftoverPreview,
     LeftoverSelectionSummary, LeftoverTarget, PlannedUninstallCommand, RegistryHive,
-    RegistryKeyRef, RegistryView, SnapshotDiff, UninstallMode, UninstallPlan, UninstallResult,
+    RegistryKeyRef, RegistryView, RemovalState, SnapshotDiff, UninstallMode, UninstallPlan,
+    UninstallReceipt, UninstallResult,
 };
 use unis_platform::{
     ElevationBroker, PlatformError, ProcessRunner, RestorePlan, RestoreReport, SelfUninstallReport,
@@ -133,6 +134,11 @@ trait CliBackend {
 
     fn elevation(&self) -> &dyn ElevationBroker;
 
+    fn verify_uninstall(&self, app: &InstalledApp, result: &UninstallResult) -> UninstallReceipt {
+        let remaining = self.list_installed().ok();
+        UninstallReceipt::after_vendor(app, result, remaining.as_deref(), None)
+    }
+
     fn capture_leftover_baseline(&self, _app: &InstalledApp) -> Option<LeftoverSnapshotSession> {
         None
     }
@@ -200,6 +206,10 @@ impl CliBackend for RealBackend {
 
     fn elevation(&self) -> &dyn ElevationBroker {
         &self.elevation
+    }
+
+    fn verify_uninstall(&self, app: &InstalledApp, result: &UninstallResult) -> UninstallReceipt {
+        unis_app::verify_uninstall_system(app, result)
     }
 
     fn capture_leftover_baseline(&self, app: &InstalledApp) -> Option<LeftoverSnapshotSession> {
@@ -352,7 +362,7 @@ fn run_cli(cli: Cli, backend: &dyn CliBackend, io: &mut CliIo<'_>) -> anyhow::Re
 
             if dry_run {
                 if json {
-                    write_json_output(io.output, true, &plan, None, None)?;
+                    write_json_output(io.output, true, &plan, None, None, None)?;
                 } else {
                     write_plan(io.output, &plan)?;
                 }
@@ -364,7 +374,7 @@ fn run_cli(cli: Cli, backend: &dyn CliBackend, io: &mut CliIo<'_>) -> anyhow::Re
             }
             if !yes && !confirm(io, "Proceed with uninstall? [y/N] ")? {
                 let result = UninstallResult::cancelled_before_start(&plan);
-                write_result(io, json, &plan, &result, None)?;
+                write_result(io, json, &plan, &result, None, None)?;
                 return Ok(exit_code_for_result(&result));
             }
 
@@ -380,6 +390,7 @@ fn run_cli(cli: Cli, backend: &dyn CliBackend, io: &mut CliIo<'_>) -> anyhow::Re
                     &mut observer,
                 )?
             };
+            let receipt = backend.verify_uninstall(app, &result);
             let mut leftovers = None;
             let mut leftover_error = None;
             if matches!(
@@ -391,7 +402,7 @@ fn run_cli(cli: Cli, backend: &dyn CliBackend, io: &mut CliIo<'_>) -> anyhow::Re
                     Err(error) => leftover_error = Some(error.to_string()),
                 }
             }
-            write_result(io, json, &plan, &result, leftovers.as_ref())?;
+            write_result(io, json, &plan, &result, Some(&receipt), leftovers.as_ref())?;
             if !json && let Some(session) = &leftovers {
                 write_uninstall_leftovers(io.output, session)?;
             }
@@ -834,6 +845,8 @@ struct UninstallOutput<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     result: Option<&'a UninstallResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    receipt: Option<&'a UninstallReceipt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     leftovers: Option<UninstallLeftoversOutput<'a>>,
 }
 
@@ -927,10 +940,11 @@ fn write_result(
     json: bool,
     plan: &UninstallPlan,
     result: &UninstallResult,
+    receipt: Option<&UninstallReceipt>,
     leftovers: Option<&LeftoverPreviewSession>,
 ) -> anyhow::Result<()> {
     if json {
-        write_json_output(io.output, false, plan, Some(result), leftovers)
+        write_json_output(io.output, false, plan, Some(result), receipt, leftovers)
     } else {
         match result.outcome {
             ExitOutcome::Success => {
@@ -989,8 +1003,66 @@ fn write_result(
                 }
             }
         }
+        if let Some(receipt) = receipt {
+            write_uninstall_receipt(io.output, receipt)?;
+        }
         Ok(())
     }
+}
+
+fn write_uninstall_receipt(
+    output: &mut dyn Write,
+    receipt: &UninstallReceipt,
+) -> anyhow::Result<()> {
+    let state = match receipt.verification.state {
+        RemovalState::ConfirmedRemoved => "confirmed removed",
+        RemovalState::RebootPending => "reboot pending",
+        RemovalState::StillPresent => "still present",
+        RemovalState::Unknown => "unknown",
+    };
+    let registration = match receipt.verification.registration_present {
+        Some(true) => "present",
+        Some(false) => "removed",
+        None => "unknown",
+    };
+    let installation = match receipt.verification.installation_present {
+        Some(true) => "present",
+        Some(false) => "removed",
+        None => "unknown",
+    };
+    writeln!(
+        output,
+        "Verification: {state} (registration: {registration}; installation: {installation})."
+    )?;
+    if let Some(backup_id) = &receipt.cleanup.backup_id {
+        writeln!(
+            output,
+            "Quarantined: {} item(s) in backup {backup_id}.",
+            receipt.cleanup.quarantined_targets
+        )?;
+    } else if receipt.cleanup.permanent_deleted_targets == 0 {
+        writeln!(
+            output,
+            "Quarantine: no leftovers were quarantined during uninstall."
+        )?;
+    }
+    for change in &receipt.irreversible_changes {
+        match change {
+            unis_core::IrreversibleChange::VendorUninstaller => {
+                writeln!(
+                    output,
+                    "Irreversible: changes made by the vendor uninstaller are not rolled back by unis."
+                )?;
+            }
+            unis_core::IrreversibleChange::PermanentCleanup { targets } => {
+                writeln!(
+                    output,
+                    "Irreversible: {targets} item(s) were permanently deleted."
+                )?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn write_json_output(
@@ -998,12 +1070,14 @@ fn write_json_output(
     dry_run: bool,
     plan: &UninstallPlan,
     result: Option<&UninstallResult>,
+    receipt: Option<&UninstallReceipt>,
     leftovers: Option<&LeftoverPreviewSession>,
 ) -> anyhow::Result<()> {
     let value = UninstallOutput {
         dry_run,
         plan,
         result,
+        receipt,
         leftovers: leftovers.map(|session| UninstallLeftoversOutput {
             preview: session.preview(),
             decisions: session.preview().decision_groups(),
@@ -2693,6 +2767,12 @@ mod tests {
         );
         let value: serde_json::Value = serde_json::from_str(&output).expect("json");
         assert_eq!(value["result"]["outcome"], "success");
+        assert_eq!(value["receipt"]["verification"]["state"], "still_present");
+        assert_eq!(
+            value["receipt"]["irreversible_changes"][0]["kind"],
+            "vendor_uninstaller"
+        );
+        assert!(value["receipt"]["cleanup"]["backup_id"].is_null());
         assert_eq!(value["leftovers"]["selection"]["selected_count"], 2);
         assert_eq!(
             value["leftovers"]["preview"]["items"]
@@ -2723,6 +2803,9 @@ mod tests {
 
         assert_eq!(result.expect("exit code"), 0);
         assert!(output.contains("Uninstall completed: Contoso App"));
+        assert!(output.contains("Verification: still present"));
+        assert!(output.contains("no leftovers were quarantined during uninstall"));
+        assert!(output.contains("not rolled back by unis"));
         assert!(output.contains("compared with the pre-uninstall snapshot"));
         assert!(output.contains("Recommended (2 item(s), 1.5 KB):"));
         assert!(output.contains("Nothing was cleaned automatically"));

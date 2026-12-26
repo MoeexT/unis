@@ -9,6 +9,7 @@ pub mod icons;
 pub mod inventory;
 pub mod leftover;
 pub mod occupancy;
+pub mod receipt;
 pub mod self_uninstall;
 pub mod settings;
 pub mod uninstall;
@@ -47,6 +48,7 @@ pub use leftover::{
 pub use occupancy::{
     check_occupancy, check_occupancy_with, check_selected_occupancy, check_selected_occupancy_with,
 };
+pub use receipt::{verify_uninstall_system, verify_uninstall_with};
 pub use self_uninstall::{
     clean_self_uninstall_data, installed_inno_uninstaller, launch_inno_uninstaller,
 };

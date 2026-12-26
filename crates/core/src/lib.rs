@@ -11,6 +11,7 @@ pub mod leftover;
 pub mod leftover_preview;
 pub mod model;
 pub mod occupancy;
+pub mod receipt;
 pub mod settings;
 pub mod snapshot;
 pub mod uninstall;
@@ -60,6 +61,9 @@ pub use occupancy::{
     OccupancyCounts, OccupancyReport, OccupancyState, OccupancyUnknownReason, OccupierKind,
     OccupyingProcess, PathInspection, PathInspectionOutcome, TargetOccupancy, evaluate_occupancy,
     filesystem_paths_for_occupancy, normalize_processes,
+};
+pub use receipt::{
+    CleanupReceipt, IrreversibleChange, RemovalState, UninstallReceipt, UninstallVerification,
 };
 pub use settings::{
     AppLanguage, ColumnWidths, INSTALL_DATE_COLUMN_DEFAULT_WIDTH, INSTALL_DATE_COLUMN_MAX_WIDTH,

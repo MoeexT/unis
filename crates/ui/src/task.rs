@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use unis_app::{CleanupMode, CleanupProgress, LeftoverScanProgress};
-use unis_core::JobState;
+use unis_core::{JobState, UninstallReceipt};
 
 use crate::actions::UninstallProgress;
 
@@ -81,6 +81,7 @@ pub struct TaskOutcome {
     pub title: String,
     pub body: String,
     pub action: Option<TaskOutcomeAction>,
+    pub receipt: Option<UninstallReceipt>,
 }
 
 impl TaskOutcome {
@@ -90,6 +91,7 @@ impl TaskOutcome {
             title: title.into(),
             body: body.into(),
             action: None,
+            receipt: None,
         }
     }
 
@@ -115,6 +117,11 @@ impl TaskOutcome {
 
     pub fn with_backups(mut self) -> Self {
         self.action = Some(TaskOutcomeAction::ViewBackups);
+        self
+    }
+
+    pub fn with_receipt(mut self, receipt: UninstallReceipt) -> Self {
+        self.receipt = Some(receipt);
         self
     }
 }

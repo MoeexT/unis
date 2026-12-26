@@ -9,7 +9,8 @@ use unis_app::{
     LeftoverSnapshotSession, RestorePlan, RestoreReport, UninstallObserver,
 };
 use unis_core::{
-    BackupSummary, InstalledApp, JobState, UninstallMode, UninstallPlan, UninstallResult,
+    BackupSummary, InstalledApp, JobState, UninstallMode, UninstallPlan, UninstallReceipt,
+    UninstallResult,
 };
 
 const UNINSTALL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -52,6 +53,8 @@ pub trait AppActions: Send + Sync + 'static {
         cancel: &AtomicBool,
         progress: &mut dyn FnMut(UninstallProgress),
     ) -> Result<UninstallResult, String>;
+
+    fn verify_uninstall(&self, app: &InstalledApp, result: &UninstallResult) -> UninstallReceipt;
 
     /// Capture the read-only pre-uninstall baseline, returning `None` when it is unavailable.
     fn capture_leftover_baseline(&self, app: &InstalledApp) -> Option<LeftoverSnapshotSession>;
@@ -119,6 +122,10 @@ impl AppActions for SystemActions {
         let mut observer = ProgressObserver { progress, cancel };
         unis_app::execute_uninstall_system(plan, Some(UNINSTALL_TIMEOUT), &mut observer)
             .map_err(|error| error.to_string())
+    }
+
+    fn verify_uninstall(&self, app: &InstalledApp, result: &UninstallResult) -> UninstallReceipt {
+        unis_app::verify_uninstall_system(app, result)
     }
 
     fn capture_leftover_baseline(&self, app: &InstalledApp) -> Option<LeftoverSnapshotSession> {
