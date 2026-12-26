@@ -63,7 +63,7 @@ pub enum OwnershipEvidence {
 }
 
 impl OwnershipEvidence {
-    fn is_strong(self) -> bool {
+    pub fn is_strong(self) -> bool {
         !matches!(self, Self::Unknown | Self::NameMatch)
     }
 }

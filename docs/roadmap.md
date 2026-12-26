@@ -57,7 +57,7 @@ Only work with an agreed direction is listed. Rejected requests are in [wont-do.
 - [x] Guided complete uninstall: start from one action, show what the vendor uninstaller and unis will each do, continue from a successful uninstall to a confirmed cleanup preview, and keep the app identity without asking for its name again
 - [x] Uninstall receipt: verify the app's registration and installation state after the vendor uninstaller exits and report confirmed removal, reboot pending, still present or unknown, what unis quarantined, and which changes unis cannot undo
 - [x] Operation history and recovery: keep a local timeline of uninstall, cleanup, and restore outcomes, recheck reboot-pending operations on the next launch, and restore a cleanup or selected items from it
-- [ ] Ownership lookup: accept a file, folder, or selected window, show the likely installed app and its evidence, and open that app's uninstall flow or review it as an orphan candidate
+- [x] Ownership lookup: accept a file, folder, or selected window, show the likely installed app and its evidence, and open that app's uninstall flow or review it as an orphan candidate
 
 ## M6 Modern app coverage (planned)
 

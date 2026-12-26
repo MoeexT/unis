@@ -1089,7 +1089,10 @@ fn decision_presentation(
     }
 }
 
-fn evidence_label(evidence: OwnershipEvidence, strings: &'static Strings) -> &'static str {
+pub(crate) fn evidence_label(
+    evidence: OwnershipEvidence,
+    strings: &'static Strings,
+) -> &'static str {
     match evidence {
         OwnershipEvidence::Unknown => strings.leftover_evidence_unknown.as_str(),
         OwnershipEvidence::NameMatch => strings.leftover_evidence_name_match.as_str(),

@@ -12,6 +12,7 @@ pub mod leftover;
 pub mod leftover_preview;
 pub mod model;
 pub mod occupancy;
+pub mod owner;
 pub mod receipt;
 pub mod settings;
 pub mod snapshot;
@@ -67,6 +68,7 @@ pub use occupancy::{
     OccupyingProcess, PathInspection, PathInspectionOutcome, TargetOccupancy, evaluate_occupancy,
     filesystem_paths_for_occupancy, normalize_processes,
 };
+pub use owner::{OwnerMatch, OwnerObservation, OwnerWindow, OwnershipLookup, lookup_ownership};
 pub use receipt::{
     CleanupReceipt, IrreversibleChange, RemovalState, UninstallReceipt, UninstallVerification,
 };

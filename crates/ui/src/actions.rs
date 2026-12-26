@@ -9,8 +9,8 @@ use unis_app::{
     LeftoverSnapshotSession, RestorePlan, RestoreReport, UninstallObserver,
 };
 use unis_core::{
-    BackupSummary, InstalledApp, JobState, LeftoverTarget, UninstallMode, UninstallPlan,
-    UninstallReceipt, UninstallResult,
+    BackupSummary, InstalledApp, JobState, LeftoverTarget, OwnerWindow, OwnershipLookup,
+    UninstallMode, UninstallPlan, UninstallReceipt, UninstallResult,
 };
 
 const UNINSTALL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -109,6 +109,21 @@ pub trait AppActions: Send + Sync + 'static {
     }
 
     fn delete_backup(&self, backup_id: &str) -> Result<(), String>;
+
+    /// List visible top-level windows for ownership lookup.
+    fn list_owner_windows(&self) -> Result<Vec<OwnerWindow>, String> {
+        Err("ownership lookup is unavailable".to_string())
+    }
+
+    /// Find the installed app that owns a file or folder.
+    fn lookup_owner_path(&self, _path: &str) -> Result<OwnershipLookup, String> {
+        Err("ownership lookup is unavailable".to_string())
+    }
+
+    /// Find the installed app that owns a window's process.
+    fn lookup_owner_window(&self, _window: &OwnerWindow) -> Result<OwnershipLookup, String> {
+        Err("ownership lookup is unavailable".to_string())
+    }
 }
 
 /// Production actions backed by the Windows platform layer.
@@ -221,6 +236,18 @@ impl AppActions for SystemActions {
 
     fn delete_backup(&self, backup_id: &str) -> Result<(), String> {
         unis_app::delete_backup(backup_id).map_err(|error| error.to_string())
+    }
+
+    fn list_owner_windows(&self) -> Result<Vec<OwnerWindow>, String> {
+        unis_app::list_owner_windows().map_err(|error| error.to_string())
+    }
+
+    fn lookup_owner_path(&self, path: &str) -> Result<OwnershipLookup, String> {
+        unis_app::lookup_owner_path(path).map_err(|error| error.to_string())
+    }
+
+    fn lookup_owner_window(&self, window: &OwnerWindow) -> Result<OwnershipLookup, String> {
+        unis_app::lookup_owner_window(window).map_err(|error| error.to_string())
     }
 }
 

@@ -16,9 +16,10 @@ use unis_app::{
 };
 use unis_core::{
     BackupManifest, ExitOutcome, HistoryKind, InstalledApp, JobState, LeftoverClass,
-    LeftoverPreview, LeftoverSelectionSummary, LeftoverTarget, OperationHistory,
-    PlannedUninstallCommand, RegistryHive, RegistryKeyRef, RegistryView, RemovalState,
-    SnapshotDiff, UninstallMode, UninstallPlan, UninstallReceipt, UninstallResult,
+    LeftoverPreview, LeftoverSelectionSummary, LeftoverTarget, OperationHistory, OwnerObservation,
+    OwnerWindow, OwnershipLookup, PlannedUninstallCommand, RegistryHive, RegistryKeyRef,
+    RegistryView, RemovalState, SnapshotDiff, UninstallMode, UninstallPlan, UninstallReceipt,
+    UninstallResult,
 };
 use unis_platform::{
     ElevationBroker, PlatformError, ProcessRunner, RestorePlan, RestorePlanItem, RestoreReport,
@@ -135,6 +136,21 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Find which installed app owns a file, folder, or open window.
+    Owner {
+        /// File or folder path to look up.
+        #[arg(long, value_name = "PATH")]
+        path: Option<String>,
+        /// Process id of an open window to look up (see --windows).
+        #[arg(long, value_name = "PID")]
+        window: Option<u32>,
+        /// List open windows with their process ids.
+        #[arg(long)]
+        windows: bool,
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 trait CliBackend {
@@ -193,6 +209,18 @@ trait CliBackend {
 
     fn record_history(&self, _kind: HistoryKind) -> Result<(), AppError> {
         Ok(())
+    }
+
+    fn list_owner_windows(&self) -> Result<Vec<OwnerWindow>, AppError> {
+        Err(AppError::Platform(PlatformError::Unsupported))
+    }
+
+    fn lookup_owner_path(&self, _path: &str) -> Result<OwnershipLookup, AppError> {
+        Err(AppError::Platform(PlatformError::Unsupported))
+    }
+
+    fn lookup_owner_window(&self, _window: &OwnerWindow) -> Result<OwnershipLookup, AppError> {
+        Err(AppError::Platform(PlatformError::Unsupported))
     }
 
     fn clean_self_data(&self) -> Result<SelfUninstallReport, AppError> {
@@ -302,6 +330,18 @@ impl CliBackend for RealBackend {
 
     fn record_history(&self, kind: HistoryKind) -> Result<(), AppError> {
         unis_app::record_history(kind).map(|_| ())
+    }
+
+    fn list_owner_windows(&self) -> Result<Vec<OwnerWindow>, AppError> {
+        unis_app::list_owner_windows()
+    }
+
+    fn lookup_owner_path(&self, path: &str) -> Result<OwnershipLookup, AppError> {
+        unis_app::lookup_owner_path(path)
+    }
+
+    fn lookup_owner_window(&self, window: &OwnerWindow) -> Result<OwnershipLookup, AppError> {
+        unis_app::lookup_owner_window(window)
     }
 
     fn clean_self_data(&self) -> Result<SelfUninstallReport, AppError> {
@@ -724,6 +764,58 @@ fn run_cli(cli: Cli, backend: &dyn CliBackend, io: &mut CliIo<'_>) -> anyhow::Re
                 writeln!(io.output)?;
             } else {
                 write_history(io.output, &history)?;
+            }
+            Ok(0)
+        }
+        Command::Owner {
+            path,
+            window,
+            windows,
+            json,
+        } => {
+            let chosen =
+                usize::from(path.is_some()) + usize::from(window.is_some()) + usize::from(windows);
+            if chosen != 1 {
+                bail!("pass exactly one of --path, --window, or --windows");
+            }
+            if windows {
+                let list = backend.list_owner_windows()?;
+                if json {
+                    serde_json::to_writer_pretty(&mut *io.output, &list)?;
+                    writeln!(io.output)?;
+                } else if list.is_empty() {
+                    writeln!(io.output, "No open windows with a title.")?;
+                } else {
+                    for window in &list {
+                        let process = window
+                            .executable
+                            .as_ref()
+                            .map(|path| path.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "-".to_string());
+                        writeln!(
+                            io.output,
+                            "{}\t{}\t{}",
+                            window.process_id, window.title, process
+                        )?;
+                    }
+                }
+                return Ok(0);
+            }
+            let lookup = if let Some(path) = path {
+                backend.lookup_owner_path(&path)?
+            } else {
+                let pid = window.unwrap_or_default();
+                let list = backend.list_owner_windows()?;
+                let Some(found) = list.into_iter().find(|window| window.process_id == pid) else {
+                    bail!("no open window belongs to process {pid}");
+                };
+                backend.lookup_owner_window(&found)?
+            };
+            if json {
+                serde_json::to_writer_pretty(&mut *io.output, &lookup)?;
+                writeln!(io.output)?;
+            } else {
+                write_owner_lookup(io.output, &lookup)?;
             }
             Ok(0)
         }
@@ -1637,6 +1729,63 @@ fn describe_history_kind(kind: &HistoryKind, offset: i64) -> String {
             line
         }
     }
+}
+
+fn write_owner_lookup(output: &mut dyn Write, lookup: &OwnershipLookup) -> anyhow::Result<()> {
+    match &lookup.observation {
+        OwnerObservation::Path { path, directory } => {
+            writeln!(
+                output,
+                "Path: {} ({})",
+                path.display(),
+                if *directory { "folder" } else { "file" }
+            )?;
+        }
+        OwnerObservation::Window {
+            title,
+            process_id,
+            executable,
+        } => {
+            let process = executable
+                .as_ref()
+                .and_then(|path| path.file_name())
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_else(|| format!("PID {process_id}"));
+            writeln!(output, "Window: {title} ({process})")?;
+        }
+    }
+    if lookup.matches.is_empty() {
+        writeln!(output, "No installed app matches this item.")?;
+    } else {
+        writeln!(output, "Possible owners ({}):", lookup.matches.len())?;
+        for found in &lookup.matches {
+            let mut meta = Vec::new();
+            if let Some(version) = found.version.as_deref().filter(|value| !value.is_empty()) {
+                meta.push(version.to_string());
+            }
+            if let Some(publisher) = found.publisher.as_deref().filter(|value| !value.is_empty()) {
+                meta.push(publisher.to_string());
+            }
+            let meta = if meta.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", meta.join(", "))
+            };
+            writeln!(output, "  {}{meta}", found.app_name)?;
+            writeln!(
+                output,
+                "    evidence: {} - {}",
+                snake_label(&found.evidence),
+                found.detail
+            )?;
+            writeln!(output, "    app id: {}", found.app_id)?;
+        }
+    }
+    if let Some(orphan) = &lookup.orphan_name {
+        writeln!(output, "Orphan candidate: {orphan}")?;
+        writeln!(output, "  Review leftovers with: unis scan \"{orphan}\"")?;
+    }
+    Ok(())
 }
 
 fn format_history_timestamp(unix_seconds: u64, utc_offset_seconds: i64) -> String {
@@ -3936,5 +4085,261 @@ mod tests {
         let backend = FakeSelfUninstallBackend::portable();
         let (result, _, _) = execute(&[], &backend, "", false);
         assert!(result.is_err());
+    }
+
+    struct OwnerBackend {
+        apps: Vec<InstalledApp>,
+        windows: Result<Vec<OwnerWindow>, PlatformError>,
+        owner_windows_calls: RefCell<usize>,
+        runner: FakeRunner,
+        elevation: FakeElevation,
+    }
+
+    impl OwnerBackend {
+        fn new(apps: Vec<InstalledApp>, windows: Result<Vec<OwnerWindow>, PlatformError>) -> Self {
+            Self {
+                apps,
+                windows,
+                owner_windows_calls: RefCell::new(0),
+                runner: FakeRunner::exited(0),
+                elevation: FakeElevation {
+                    result: Ok(ElevatedRunOutcome::Exited { exit_code: 0 }),
+                    calls: RefCell::new(Vec::new()),
+                },
+            }
+        }
+    }
+
+    impl CliBackend for OwnerBackend {
+        fn list_installed(&self) -> Result<Vec<InstalledApp>, AppError> {
+            Ok(self.apps.clone())
+        }
+
+        fn runner(&self) -> &dyn ProcessRunner {
+            &self.runner
+        }
+
+        fn elevation(&self) -> &dyn ElevationBroker {
+            &self.elevation
+        }
+
+        fn scan(&self, _target: &str) -> Result<LeftoverPreviewSession, AppError> {
+            Err(AppError::Platform(PlatformError::Unsupported))
+        }
+
+        fn clean(
+            &self,
+            _session: &LeftoverPreviewSession,
+            _mode: CleanupMode,
+        ) -> Result<CleanupOutcome, AppError> {
+            Err(AppError::Platform(PlatformError::Unsupported))
+        }
+
+        fn prepare_restore(&self, _backup_id: &str) -> Result<RestorePlan, AppError> {
+            Err(AppError::Platform(PlatformError::Unsupported))
+        }
+
+        fn restore(
+            &self,
+            _backup_id: &str,
+            _overwrite_existing: bool,
+        ) -> Result<RestoreReport, AppError> {
+            Err(AppError::Platform(PlatformError::Unsupported))
+        }
+
+        fn list_owner_windows(&self) -> Result<Vec<OwnerWindow>, AppError> {
+            *self.owner_windows_calls.borrow_mut() += 1;
+            self.windows.clone().map_err(AppError::Platform)
+        }
+
+        fn lookup_owner_path(&self, path: &str) -> Result<OwnershipLookup, AppError> {
+            Ok(unis_core::lookup_ownership(
+                &self.apps,
+                &OwnerObservation::path(path, false),
+            ))
+        }
+
+        fn lookup_owner_window(&self, window: &OwnerWindow) -> Result<OwnershipLookup, AppError> {
+            Ok(unis_core::lookup_ownership(
+                &self.apps,
+                &OwnerObservation::from_window(window),
+            ))
+        }
+    }
+
+    fn owner_backend() -> OwnerBackend {
+        let mut contoso = app(InstallScope::Machine);
+        contoso.name = "Contoso Editor".to_string();
+        contoso.version = Some("2.4.1".to_string());
+        contoso.publisher = Some("Contoso Labs".to_string());
+        contoso.install_location = Some(PathBuf::from(r"C:\Program Files\Contoso"));
+        OwnerBackend::new(vec![contoso], Ok(Vec::new()))
+    }
+
+    #[test]
+    fn parses_owner_contract_flags() {
+        assert!(matches!(
+            parse_command(&["owner", "--path", r"C:\Program Files\Contoso"]),
+            Command::Owner {
+                path: Some(path),
+                window: None,
+                windows: false,
+                json: false,
+            } if path == r"C:\Program Files\Contoso"
+        ));
+        assert!(matches!(
+            parse_command(&["owner", "--window", "4242", "--json"]),
+            Command::Owner {
+                path: None,
+                window: Some(4242),
+                windows: false,
+                json: true,
+            }
+        ));
+        assert!(matches!(
+            parse_command(&["owner", "--windows"]),
+            Command::Owner { windows: true, .. }
+        ));
+    }
+
+    #[test]
+    fn owner_path_reports_matches_and_json() {
+        let backend = owner_backend();
+        let (result, output, _) = execute(
+            &["owner", "--path", r"C:\Program Files\Contoso\contoso.exe"],
+            &backend,
+            "",
+            false,
+        );
+        assert_eq!(result.expect("exit code"), 0);
+        assert!(output.contains("Possible owners (1):"), "{output}");
+        assert!(
+            output.contains("Contoso Editor (2.4.1, Contoso Labs)"),
+            "{output}"
+        );
+        assert!(
+            output.contains(r"evidence: registered_install_location - C:\Program Files\Contoso"),
+            "{output}"
+        );
+        assert!(
+            output.contains("app id: registry:hklm:64:Contoso"),
+            "{output}"
+        );
+
+        let (result, output, _) = execute(
+            &[
+                "owner",
+                "--path",
+                r"C:\Program Files\Contoso\contoso.exe",
+                "--json",
+            ],
+            &backend,
+            "",
+            false,
+        );
+        assert_eq!(result.expect("exit code"), 0);
+        let value: serde_json::Value = serde_json::from_str(&output).expect("json");
+        assert_eq!(value["observation"]["kind"], "path");
+        assert_eq!(value["matches"][0]["app_name"], "Contoso Editor");
+        assert_eq!(
+            value["matches"][0]["evidence"],
+            "registered_install_location"
+        );
+        assert_eq!(value["matches"][0]["app_id"], "registry:hklm:64:Contoso");
+    }
+
+    #[test]
+    fn owner_window_lookup_uses_listed_windows() {
+        let window = OwnerWindow {
+            title: "Contoso Editor - Untitled".to_string(),
+            process_id: 4242,
+            executable: Some(PathBuf::from(r"C:\Program Files\Contoso\contoso.exe")),
+        };
+        let backend = {
+            let mut backend = owner_backend();
+            backend.windows = Ok(vec![window]);
+            backend
+        };
+
+        let (result, output, _) = execute(&["owner", "--windows"], &backend, "", false);
+        assert_eq!(result.expect("exit code"), 0);
+        assert!(
+            output.contains(
+                "4242\tContoso Editor - Untitled\tC:\\Program Files\\Contoso\\contoso.exe"
+            ),
+            "{output}"
+        );
+        let (result, output, _) = execute(&["owner", "--windows", "--json"], &backend, "", false);
+        assert_eq!(result.expect("exit code"), 0);
+        let value: serde_json::Value = serde_json::from_str(&output).expect("json");
+        assert_eq!(value[0]["process_id"], 4242);
+        assert_eq!(value[0]["title"], "Contoso Editor - Untitled");
+
+        let (result, output, _) = execute(&["owner", "--window", "4242"], &backend, "", false);
+        assert_eq!(result.expect("exit code"), 0);
+        assert!(
+            output.contains("Window: Contoso Editor - Untitled (contoso.exe)"),
+            "{output}"
+        );
+        assert!(output.contains("Possible owners (1):"), "{output}");
+        assert_eq!(*backend.owner_windows_calls.borrow(), 3);
+
+        let (result, _, _) = execute(&["owner", "--window", "9999"], &backend, "", false);
+        let error = result.expect_err("unknown window");
+        assert!(
+            error
+                .to_string()
+                .contains("no open window belongs to process 9999")
+        );
+    }
+
+    #[test]
+    fn owner_lookup_reports_orphan_candidates_and_errors() {
+        let backend = owner_backend();
+        let (result, output, _) = execute(
+            &["owner", "--path", r"C:\ProgramData\Fabrikam\cache.dat"],
+            &backend,
+            "",
+            false,
+        );
+        assert_eq!(result.expect("exit code"), 0);
+        assert!(
+            output.contains("No installed app matches this item."),
+            "{output}"
+        );
+        assert!(output.contains("Orphan candidate: Fabrikam"), "{output}");
+        assert!(
+            output.contains(r#"Review leftovers with: unis scan "Fabrikam""#),
+            "{output}"
+        );
+
+        let (result, _, _) = execute(&["owner"], &backend, "", false);
+        assert!(
+            result
+                .expect_err("missing selector")
+                .to_string()
+                .contains("pass exactly one of --path, --window, or --windows")
+        );
+        let (result, _, _) = execute(
+            &["owner", "--path", "Contoso", "--windows"],
+            &backend,
+            "",
+            false,
+        );
+        assert!(
+            result
+                .expect_err("conflicting selectors")
+                .to_string()
+                .contains("pass exactly one of --path, --window, or --windows")
+        );
+
+        let backend = OwnerBackend::new(Vec::new(), Err(PlatformError::OwnerLookupWindows));
+        let (result, _, _) = execute(&["owner", "--windows"], &backend, "", false);
+        assert!(
+            result
+                .expect_err("window enumeration failure")
+                .to_string()
+                .contains("open windows could not be listed")
+        );
     }
 }

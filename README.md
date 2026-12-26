@@ -2,7 +2,7 @@
 
 An open-source uninstall utility for Windows 10 and Windows 11, aiming to replace Uninstall Tool in everyday use.
 
-> Status: early development. The native GPUI interface provides an installed-app list, uninstall confirmation and execution, leftover preview and cleanup, quarantine backup management, operation history, and settings; the CLI supports `list`, `uninstall`, `scan`, `restore`, `history`, and `--uninstall` self-uninstall; release scripts produce a portable executable and an Inno Setup installer. Behavior and scope follow `docs/`.
+> Status: early development. The native GPUI interface provides an installed-app list, uninstall confirmation and execution, leftover preview and cleanup, quarantine backup management, operation history, ownership lookup, and settings; the CLI supports `list`, `uninstall`, `scan`, `restore`, `history`, `owner`, and `--uninstall` self-uninstall; release scripts produce a portable executable and an Inno Setup installer. Behavior and scope follow `docs/`.
 
 ## Current capabilities
 
@@ -11,7 +11,8 @@ An open-source uninstall utility for Windows 10 and Windows 11, aiming to replac
 - **Leftover scan**: rule matching plus before/after uninstall snapshots and a global **Scan this PC** scan for orphaned folders and uninstall registry entries; the GUI puts **Scan this PC** first as the primary action and keeps exact-name entry as a secondary option. Scans report phase, location, and item progress and can be cancelled safely: existing results stay unchanged and no partial result is saved. Results cover leftover files, shortcuts, registry keys and values, file associations, COM registrations, services, startup entries, and scheduled tasks; a comparison summary follows a successful uninstall. Scan results are cached for the current window session and can be refreshed with **Rescan**; cleaning always refreshes the scan first so leftovers already removed by the uninstaller disappear instead of causing missing-file errors
 - **Backup and restore**: move files into quarantine and export registry entries before cleanup by default, then restore them later; an explicit no-backup option permanently deletes selected leftovers
 - **Operation history**: a local timeline of uninstall, cleanup, and restore outcomes; restart-pending uninstalls are rechecked on the next launch, and a cleanup can be restored in full or by selected targets
-- **CLI**: list, uninstall, scan, restore, and history, with `--json` and silent modes
+- **Ownership lookup**: point **Find owner** at a file, folder, or open window to see which installed app likely owns it and why; open that app's uninstall confirmation or review the item as an orphan candidate with the existing leftover scan
+- **CLI**: list, uninstall, scan, restore, history, and owner, with `--json` and silent modes
 - **Interface**: GPUI, pure Rust, no WebView; uninstall shows live stages and the process PID with cancellable waiting; scans show live phases, counts, and current location with a cancel button; cleanup shows stages and progress, can be cancelled, and accurately reports restored or preserved staging content; keyboard support, Chinese/English, light/dark themes, and persisted language, theme, system-component/update visibility, and list column widths
 - **Delivery**: `scripts/build-release.ps1` produces a single-file portable executable, an Inno Setup 6.7.4+ installer (with uninstall entry and self-uninstall), a license, and a SHA-256 manifest
 
@@ -50,6 +51,9 @@ unis restore 1700000000-1a2b3c4d --overwrite
 unis restore 1700000000-1a2b3c4d --item 2
 unis history
 unis history --json
+unis owner --path "C:\Program Files\Contoso\Contoso.exe"
+unis owner --windows
+unis owner --window 4242 --json
 unis --uninstall --dry-run
 unis --uninstall
 unis --uninstall --yes --json
@@ -62,6 +66,8 @@ unis --uninstall --yes --json
 `restore <backup id>` validates the backup and all targets first; if a target path already exists, `--overwrite` is required, otherwise nothing is modified and exit code `183` is returned. Repeat `--item <number>` to restore only those 1-based targets shown by the plan; conflicts are then checked only among the selected targets. `--dry-run` only lists targets and conflicts. Exit codes: `0` success, `1602` user cancelled, `183` restore conflict, other errors `1`; uninstall additionally distinguishes `3010`/`1641`/`1602`/`1603` outcomes.
 
 `history` prints the local timeline of uninstall, cleanup, and restore outcomes, newest first; `--json` prints the versioned structure. Confirmed uninstalls, cleanups, and restores are recorded automatically. The GUI **History** page shows the same timeline with a **Restore…** action for cleanup entries whose quarantine backup still exists, rechecks restart-pending uninstalls on the next launch, and lets you choose which targets of a backup to restore. The history file is local to the device and is removed by self-uninstall.
+
+`owner --path <path>` finds which installed apps own a file or folder, and `owner --window <pid>` does the same for an open window listed by `owner --windows` (process id, title, and executable). Results are read-only and rank a registered install location above name matches, showing the evidence for each candidate; when nothing matches, an orphan candidate derived from the folder or window name can be reviewed with `unis scan <name>`. `--json` prints the observation, matches, and orphan candidate. The GUI exposes the same lookup through **Find owner** in the toolbar: a match opens that app's uninstall confirmation, and an orphan candidate opens the exact-name leftover scan.
 
 `--uninstall` removes unis itself: the installed build confirms and then launches the sibling Inno uninstaller, which runs `unis.exe --uninstall --quiet` before deleting program files to clean settings, cache, logs, IPC, and history files; the portable build has no uninstaller, so after confirmation it only removes that owned data and asks you to delete the executable manually. Both keep quarantine backups. Non-interactive calls need `--yes`, declining confirmation returns `1602`, and `--dry-run` only shows the plan; `--quiet` is the silent installer hook and never launches the Inno uninstaller.
 

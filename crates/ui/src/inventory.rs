@@ -36,11 +36,12 @@ use unis_core::{
     EffectiveWindowMaterial, ExitOutcome, HistoryEntry, HistoryKind, INSTALL_DATE_COLUMN_MAX_WIDTH,
     INSTALL_DATE_COLUMN_MIN_WIDTH, InstallScope, InstalledApp, IrreversibleChange, JobState,
     LeftoverTarget, MaterialUnavailableReason, MotionPreference, NAME_COLUMN_MAX_WIDTH,
-    NAME_COLUMN_MIN_WIDTH, OperationHistory, PUBLISHER_COLUMN_MAX_WIDTH,
-    PUBLISHER_COLUMN_MIN_WIDTH, Palette, RemovalState, ResolvedAppearance, SIZE_COLUMN_MAX_WIDTH,
-    SIZE_COLUMN_MIN_WIDTH, SortDirection, SortSpec, SystemAppearance, ThemePreference, UiSettings,
-    UninstallMode, UninstallPlan, UninstallReceipt, UninstallResult, VERSION_COLUMN_MAX_WIDTH,
-    VERSION_COLUMN_MIN_WIDTH, WindowMaterialPreference, mica_unavailable_reason, query_app_indices,
+    NAME_COLUMN_MIN_WIDTH, OperationHistory, OwnerObservation, OwnerWindow, OwnershipLookup,
+    PUBLISHER_COLUMN_MAX_WIDTH, PUBLISHER_COLUMN_MIN_WIDTH, Palette, RemovalState,
+    ResolvedAppearance, SIZE_COLUMN_MAX_WIDTH, SIZE_COLUMN_MIN_WIDTH, SortDirection, SortSpec,
+    SystemAppearance, ThemePreference, UiSettings, UninstallMode, UninstallPlan, UninstallReceipt,
+    UninstallResult, VERSION_COLUMN_MAX_WIDTH, VERSION_COLUMN_MIN_WIDTH, WindowMaterialPreference,
+    mica_unavailable_reason, query_app_indices,
 };
 
 use crate::actions::{AppActions, ScanActionError, SystemActions, UninstallProgress};
@@ -247,6 +248,9 @@ pub struct InventoryView {
     history_generation: u64,
     history_scroll: ScrollHandle,
     restore_origin: RestoreOrigin,
+    owner_windows: Option<Result<Vec<OwnerWindow>, String>>,
+    owner_windows_generation: u64,
+    ownership_generation: u64,
     system_appearance: SystemAppearance,
     resolved_appearance: ResolvedAppearance,
     appearance_source: Arc<dyn AppearanceSource>,
@@ -480,6 +484,14 @@ enum Modal {
         error: Option<String>,
         notice: Option<String>,
     },
+    OwnershipLookup {
+        input: Entity<InputState>,
+        error: Option<String>,
+        busy: bool,
+    },
+    OwnershipResult {
+        lookup: Box<OwnershipLookup>,
+    },
     UninstallConfirm {
         app: Box<InstalledApp>,
         mode: UninstallMode,
@@ -526,6 +538,8 @@ enum Modal {
 fn modal_motion_key(modal: &Modal) -> &'static str {
     match modal {
         Modal::ScanInput { .. } => "scan-input",
+        Modal::OwnershipLookup { .. } => "ownership-lookup",
+        Modal::OwnershipResult { .. } => "ownership-result",
         Modal::UninstallConfirm { .. } => "uninstall-confirm",
         Modal::Busy { .. } => "busy",
         Modal::Notice { .. } => "notice",
@@ -535,6 +549,11 @@ fn modal_motion_key(modal: &Modal) -> &'static str {
         Modal::RestoreConfirm { .. } => "restore-confirm",
         Modal::DeleteBackupConfirm { .. } => "delete-backup-confirm",
     }
+}
+
+enum OwnerQuery {
+    Path(String),
+    Window(OwnerWindow),
 }
 
 #[derive(Clone, Copy)]
@@ -844,6 +863,9 @@ impl InventoryView {
             history_generation: 0,
             history_scroll: ScrollHandle::new(),
             restore_origin: RestoreOrigin::Backups,
+            owner_windows: None,
+            owner_windows_generation: 0,
+            ownership_generation: 0,
             system_appearance: initial_system,
             resolved_appearance: initial_appearance,
             appearance_source,
@@ -1763,6 +1785,149 @@ impl InventoryView {
         cx.notify();
     }
 
+    fn open_ownership_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tasks.active().is_some() {
+            return;
+        }
+        let strings = self.locale.strings();
+        let placeholder = strings.owner_path_placeholder.clone();
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        let subscription = cx.subscribe_in(
+            &input,
+            window,
+            |this: &mut Self, _input, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_ownership_path(cx);
+                }
+            },
+        );
+        self._subscriptions.push(subscription);
+        self.modal = Some(Modal::OwnershipLookup {
+            input: input.clone(),
+            error: None,
+            busy: false,
+        });
+        self.modal_focus.focus(window, cx);
+        input.update(cx, |input, cx| input.focus(window, cx));
+        self.refresh_owner_windows(cx);
+        cx.notify();
+    }
+
+    fn refresh_owner_windows(&mut self, cx: &mut Context<Self>) {
+        self.owner_windows_generation = self.owner_windows_generation.wrapping_add(1);
+        let generation = self.owner_windows_generation;
+        self.owner_windows = None;
+        let actions = self.actions.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { actions.list_owner_windows() });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.owner_windows_generation != generation {
+                    return;
+                }
+                view.owner_windows = Some(result);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn submit_ownership_path(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.modal, Some(Modal::OwnershipLookup { .. })) {
+            return;
+        }
+        let path = {
+            let Some(Modal::OwnershipLookup { input, error, busy }) = &mut self.modal else {
+                return;
+            };
+            if *busy {
+                return;
+            }
+            let value = input.read(cx).value().trim().to_string();
+            if value.is_empty() {
+                *error = Some(self.locale.strings().owner_empty_error.clone());
+                cx.notify();
+                return;
+            }
+            value
+        };
+        self.start_owner_lookup(OwnerQuery::Path(path), cx);
+    }
+
+    fn lookup_owner_window(&mut self, window_info: OwnerWindow, cx: &mut Context<Self>) {
+        let Some(Modal::OwnershipLookup { busy, .. }) = &self.modal else {
+            return;
+        };
+        if *busy {
+            return;
+        }
+        self.start_owner_lookup(OwnerQuery::Window(window_info), cx);
+    }
+
+    fn start_owner_lookup(&mut self, query: OwnerQuery, cx: &mut Context<Self>) {
+        let Some(Modal::OwnershipLookup { busy, error, .. }) = &mut self.modal else {
+            return;
+        };
+        *busy = true;
+        *error = None;
+        self.ownership_generation = self.ownership_generation.wrapping_add(1);
+        let generation = self.ownership_generation;
+        let actions = self.actions.clone();
+        let task = cx.background_executor().spawn(async move {
+            match query {
+                OwnerQuery::Path(path) => actions.lookup_owner_path(&path),
+                OwnerQuery::Window(window) => actions.lookup_owner_window(&window),
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.ownership_generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(lookup) => {
+                        if matches!(view.modal, Some(Modal::OwnershipLookup { .. })) {
+                            view.modal = Some(Modal::OwnershipResult {
+                                lookup: Box::new(lookup),
+                            });
+                        }
+                    }
+                    Err(message) => {
+                        if let Some(Modal::OwnershipLookup { busy, error, .. }) = &mut view.modal {
+                            *busy = false;
+                            *error = Some(message);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn open_owner_uninstall(&mut self, app_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let app = self
+            .snapshot
+            .as_ref()
+            .and_then(|apps| apps.iter().find(|app| app.id == app_id).cloned());
+        if let Some(app) = app {
+            self.open_uninstall_dialog(app, window, cx);
+        }
+    }
+
+    fn review_orphan_candidate(
+        &mut self,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_target_scan(name, window, cx);
+    }
+
     fn submit_scan_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let target = {
             let Some(Modal::ScanInput {
@@ -1782,6 +1947,10 @@ impl InventoryView {
             }
             target
         };
+        self.start_target_scan(target, window, cx);
+    }
+
+    fn start_target_scan(&mut self, target: String, window: &mut Window, cx: &mut Context<Self>) {
         let rescan = LeftoverRescan::Target(target.clone());
         if let Some(session) = self.cached_leftover_session(&rescan) {
             self.show_leftover_preview(target, session, false, rescan, cx);
@@ -3479,6 +3648,19 @@ impl InventoryView {
                     })),
             )
             .child(
+                Button::new("find-owner")
+                    .secondary()
+                    .small()
+                    .icon(IconName::Search)
+                    .label(strings.owner_action.clone())
+                    .tooltip(strings.owner_action_tooltip.clone())
+                    .accessibility_label(strings.owner_action_tooltip.clone())
+                    .disabled(self.tasks.active().is_some())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_ownership_dialog(window, cx);
+                    })),
+            )
+            .child(
                 Button::new("open-backups")
                     .secondary()
                     .small()
@@ -4352,6 +4534,21 @@ impl InventoryView {
                     &tokens,
                     cx,
                 ),
+            ),
+            Modal::OwnershipLookup { input, error, busy } => (
+                px(560.),
+                self.render_ownership_lookup_modal(
+                    input,
+                    error.as_deref(),
+                    *busy,
+                    strings,
+                    &tokens,
+                    cx,
+                ),
+            ),
+            Modal::OwnershipResult { lookup } => (
+                px(580.),
+                self.render_ownership_result_modal(lookup, strings, &tokens, cx),
             ),
             Modal::UninstallConfirm { app, mode, plan } => (
                 px(520.),
@@ -5948,6 +6145,423 @@ impl InventoryView {
         modal_frame(
             strings.scan_dialog_title.clone(),
             IconName::Sparkles,
+            tokens.accent,
+            tokens,
+            true,
+            strings.close.clone(),
+            self.scroll_body(body.into_any_element(), tokens),
+            footer,
+            cx,
+        )
+    }
+
+    fn render_ownership_lookup_modal(
+        &self,
+        input: &Entity<InputState>,
+        error: Option<&str>,
+        busy: bool,
+        strings: &'static Strings,
+        tokens: &theme::Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut body = v_flex().w_full().gap(metrics::SPACE_4).child(
+            div()
+                .text_size(metrics::FONT_SM)
+                .text_color(tokens.text_muted)
+                .child(strings.owner_dialog_body.clone()),
+        );
+        body = body.child(
+            v_flex()
+                .w_full()
+                .gap(metrics::SPACE_2)
+                .child(
+                    div()
+                        .text_size(metrics::FONT_XS)
+                        .text_color(tokens.text_muted)
+                        .child(strings.owner_path_label.clone()),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap(metrics::SPACE_2)
+                        .child(
+                            div()
+                                .id("owner-path-input")
+                                .test_support()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    Input::new(input).aria_label(strings.owner_path_label.clone()),
+                                ),
+                        )
+                        .child(
+                            Button::new("owner-path-submit")
+                                .primary()
+                                .small()
+                                .icon(IconName::Search)
+                                .label(strings.owner_path_action.clone())
+                                .disabled(busy)
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.submit_ownership_path(cx)),
+                                ),
+                        ),
+                ),
+        );
+        if busy {
+            body = body.child(
+                h_flex()
+                    .id("owner-busy")
+                    .test_support()
+                    .items_center()
+                    .gap(metrics::SPACE_2)
+                    .child(loading_spinner(metrics::ICON_SM, tokens.accent))
+                    .child(
+                        div()
+                            .text_size(metrics::FONT_SM)
+                            .text_color(tokens.text_muted)
+                            .child(strings.owner_busy.clone()),
+                    ),
+            );
+        }
+        if let Some(error) = error {
+            body = body.child(
+                h_flex()
+                    .id("owner-lookup-error")
+                    .test_support()
+                    .items_start()
+                    .gap(metrics::SPACE_2)
+                    .rounded(metrics::RADIUS_MD)
+                    .border_1()
+                    .border_color(tokens.danger)
+                    .px(metrics::SPACE_3)
+                    .py(metrics::SPACE_2)
+                    .child(
+                        Icon::new(IconName::CircleAlert)
+                            .with_size(metrics::ICON_SM)
+                            .text_color(tokens.danger),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(metrics::FONT_SM)
+                            .text_color(tokens.danger)
+                            .child(error.to_string()),
+                    ),
+            );
+        }
+        body = body.child(
+            v_flex()
+                .w_full()
+                .gap(metrics::SPACE_2)
+                .pt(metrics::SPACE_3)
+                .border_t_1()
+                .border_color(tokens.border)
+                .child(
+                    div()
+                        .text_size(metrics::FONT_SM)
+                        .font_semibold()
+                        .child(strings.owner_windows_title.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(metrics::FONT_XS)
+                        .text_color(tokens.text_muted)
+                        .child(strings.owner_windows_hint.clone()),
+                ),
+        );
+        let windows = match &self.owner_windows {
+            None => div()
+                .id("owner-windows-loading")
+                .test_support()
+                .text_size(metrics::FONT_SM)
+                .text_color(tokens.text_muted)
+                .child(strings.owner_windows_loading.clone())
+                .into_any_element(),
+            Some(Err(detail)) => div()
+                .id("owner-windows-error")
+                .test_support()
+                .text_size(metrics::FONT_SM)
+                .text_color(tokens.danger)
+                .child(Strings::fill(
+                    &strings.owner_windows_error,
+                    &[("detail", detail)],
+                ))
+                .into_any_element(),
+            Some(Ok(windows)) if windows.is_empty() => div()
+                .id("owner-windows-empty")
+                .test_support()
+                .text_size(metrics::FONT_SM)
+                .text_color(tokens.text_muted)
+                .child(strings.owner_windows_empty.clone())
+                .into_any_element(),
+            Some(Ok(windows)) => v_flex()
+                .id("owner-windows-list")
+                .test_support()
+                .w_full()
+                .gap(metrics::SPACE_1)
+                .children(windows.iter().take(12).enumerate().map(|(index, window)| {
+                    let window_info = window.clone();
+                    Button::new(format!("owner-window-{index}"))
+                        .secondary()
+                        .small()
+                        .label(owner_window_label(window, strings))
+                        .disabled(busy)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.lookup_owner_window(window_info.clone(), cx);
+                        }))
+                }))
+                .into_any_element(),
+        };
+        body = body.child(windows);
+        let footer = h_flex()
+            .gap(metrics::SPACE_2)
+            .child(
+                Button::new("owner-dialog-cancel")
+                    .secondary()
+                    .small()
+                    .label(strings.uninstall_cancel.clone())
+                    .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx))),
+            )
+            .into_any_element();
+        modal_frame(
+            strings.owner_dialog_title.clone(),
+            IconName::Search,
+            tokens.accent,
+            tokens,
+            true,
+            strings.close.clone(),
+            self.scroll_body(body.into_any_element(), tokens),
+            footer,
+            cx,
+        )
+    }
+
+    fn render_ownership_result_modal(
+        &self,
+        lookup: &OwnershipLookup,
+        strings: &'static Strings,
+        tokens: &theme::Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut body = v_flex().w_full().gap(metrics::SPACE_3);
+        match &lookup.observation {
+            OwnerObservation::Path { path, .. } => {
+                let detail = path.to_string_lossy().to_string();
+                body = body.child(
+                    div()
+                        .id("owner-result-observation")
+                        .test_support()
+                        .text_size(metrics::FONT_SM)
+                        .text_color(tokens.text_muted)
+                        .child(Strings::fill(
+                            &strings.owner_result_path,
+                            &[("detail", &detail)],
+                        )),
+                );
+            }
+            OwnerObservation::Window {
+                title,
+                process_id,
+                executable,
+            } => {
+                body = body.child(
+                    div()
+                        .id("owner-result-observation")
+                        .test_support()
+                        .text_size(metrics::FONT_SM)
+                        .text_color(tokens.text_muted)
+                        .child(Strings::fill(
+                            &strings.owner_result_window,
+                            &[("detail", title)],
+                        )),
+                );
+                let process = executable
+                    .as_ref()
+                    .and_then(|path| path.file_name())
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_else(|| format!("PID {process_id}"));
+                body = body.child(
+                    div()
+                        .text_size(metrics::FONT_XS)
+                        .text_color(tokens.text_muted)
+                        .child(Strings::fill(
+                            &strings.owner_result_process,
+                            &[("detail", &process)],
+                        )),
+                );
+            }
+        }
+        if lookup.matches.is_empty() {
+            body = body.child(
+                v_flex()
+                    .id("owner-no-matches")
+                    .test_support()
+                    .gap(metrics::SPACE_1)
+                    .rounded(metrics::RADIUS_MD)
+                    .bg(tokens.muted)
+                    .px(metrics::SPACE_3)
+                    .py(metrics::SPACE_3)
+                    .child(
+                        div()
+                            .text_size(metrics::FONT_MD)
+                            .font_semibold()
+                            .child(strings.owner_no_matches.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(metrics::FONT_SM)
+                            .text_color(tokens.text_muted)
+                            .child(strings.owner_no_matches_body.clone()),
+                    ),
+            );
+        } else {
+            body = body.child(
+                div()
+                    .text_size(metrics::FONT_SM)
+                    .font_semibold()
+                    .text_color(tokens.text_muted)
+                    .child(strings.owner_matches_heading.clone()),
+            );
+            for (index, found) in lookup.matches.iter().take(5).enumerate() {
+                let evidence = crate::leftover::evidence_label(found.evidence, strings);
+                let evidence = Strings::fill(
+                    &strings.owner_match_evidence,
+                    &[("evidence", evidence), ("detail", &found.detail)],
+                );
+                let mut meta = Vec::new();
+                if let Some(version) = found.version.as_deref().filter(|value| !value.is_empty()) {
+                    meta.push(version.to_string());
+                }
+                if let Some(publisher) =
+                    found.publisher.as_deref().filter(|value| !value.is_empty())
+                {
+                    meta.push(publisher.to_string());
+                }
+                let meta = meta.join(" · ");
+                let app_id = found.app_id.clone();
+                let mut card = v_flex().gap(metrics::SPACE_1).flex_1().min_w_0().child(
+                    div()
+                        .text_size(metrics::FONT_MD)
+                        .font_semibold()
+                        .child(found.app_name.clone()),
+                );
+                if !meta.is_empty() {
+                    card = card.child(
+                        div()
+                            .text_size(metrics::FONT_XS)
+                            .text_color(tokens.text_muted)
+                            .child(meta),
+                    );
+                }
+                card = card.child(
+                    div()
+                        .text_size(metrics::FONT_XS)
+                        .text_color(tokens.text_muted)
+                        .child(evidence),
+                );
+                body = body.child(
+                    h_flex()
+                        .id(format!("owner-match-{index}"))
+                        .test_support()
+                        .w_full()
+                        .items_center()
+                        .gap(metrics::SPACE_3)
+                        .rounded(metrics::RADIUS_MD)
+                        .border_1()
+                        .border_color(tokens.border)
+                        .bg(tokens.muted)
+                        .px(metrics::SPACE_3)
+                        .py(metrics::SPACE_3)
+                        .child(card)
+                        .child(
+                            Button::new(format!("owner-match-uninstall-{index}"))
+                                .primary()
+                                .small()
+                                .label(strings.owner_uninstall_action.clone())
+                                .tooltip(Strings::fill(
+                                    &strings.owner_uninstall_tooltip,
+                                    &[("app", &found.app_name)],
+                                ))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_owner_uninstall(&app_id, window, cx);
+                                })),
+                        ),
+                );
+            }
+        }
+        if lookup.confident().is_none()
+            && let Some(orphan) = &lookup.orphan_name
+        {
+            let orphan_name = orphan.clone();
+            body = body.child(
+                v_flex()
+                    .id("owner-orphan")
+                    .test_support()
+                    .w_full()
+                    .gap(metrics::SPACE_2)
+                    .rounded(metrics::RADIUS_MD)
+                    .border_1()
+                    .border_color(tokens.border)
+                    .px(metrics::SPACE_3)
+                    .py(metrics::SPACE_3)
+                    .child(
+                        div()
+                            .text_size(metrics::FONT_MD)
+                            .font_semibold()
+                            .child(strings.owner_orphan_heading.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(metrics::FONT_SM)
+                            .text_color(tokens.text_muted)
+                            .child(Strings::fill(
+                                &strings.owner_orphan_body,
+                                &[("name", orphan)],
+                            )),
+                    )
+                    .child(
+                        h_flex().child(
+                            Button::new("owner-orphan-scan")
+                                .secondary()
+                                .small()
+                                .icon(IconName::Sparkles)
+                                .label(Strings::fill(
+                                    &strings.owner_orphan_action,
+                                    &[("name", orphan)],
+                                ))
+                                .tooltip(Strings::fill(
+                                    &strings.owner_orphan_tooltip,
+                                    &[("name", orphan)],
+                                ))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.review_orphan_candidate(orphan_name.clone(), window, cx);
+                                })),
+                        ),
+                    ),
+            );
+        }
+        let footer = h_flex()
+            .gap(metrics::SPACE_2)
+            .child(
+                Button::new("owner-back")
+                    .secondary()
+                    .small()
+                    .label(strings.owner_back.clone())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_ownership_dialog(window, cx);
+                    })),
+            )
+            .child(
+                Button::new("owner-result-close")
+                    .primary()
+                    .small()
+                    .label(strings.close.clone())
+                    .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx))),
+            )
+            .into_any_element();
+        modal_frame(
+            strings.owner_result_title.clone(),
+            IconName::Search,
             tokens.accent,
             tokens,
             true,
@@ -9274,6 +9888,19 @@ fn render_table_row_exit(
         .into_any_element()
 }
 
+fn owner_window_label(window: &OwnerWindow, strings: &Strings) -> String {
+    let process = window
+        .executable
+        .as_ref()
+        .and_then(|path| path.file_name())
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| format!("PID {}", window.process_id));
+    Strings::fill(
+        &strings.owner_window_item,
+        &[("title", &window.title), ("process", &process)],
+    )
+}
+
 fn modal_scroll_body(
     content: AnyElement,
     _tokens: &theme::Tokens,
@@ -11205,11 +11832,12 @@ mod headless_tests {
         ColorHex, ColumnWidths, EffectiveMotion, EffectiveWindowMaterial, ExitOutcome, HistoryKind,
         InstallScope, InstalledApp, LeftoverCandidate, LeftoverClass, LeftoverReason,
         LeftoverReport, LeftoverSource, LeftoverTarget, MaterialCapabilities,
-        MaterialUnavailableReason, MotionPreference, OperationHistory, OwnershipEvidence,
-        PathFacts, PlannedUninstallCommand, RegistryHive, RegistryKeyRef, RegistryView,
-        RemovalState, ResolvedTheme, SystemAppearance, SystemHighContrastColors, SystemTheme,
-        ThemePreference, UiSettings, UninstallMode, UninstallPlan, UninstallReceipt,
-        UninstallResult, UninstallSnapshot, UninstallVerification, WindowMaterialPreference,
+        MaterialUnavailableReason, MotionPreference, OperationHistory, OwnerMatch,
+        OwnerObservation, OwnerWindow, OwnershipEvidence, OwnershipLookup, PathFacts,
+        PlannedUninstallCommand, RegistryHive, RegistryKeyRef, RegistryView, RemovalState,
+        ResolvedTheme, SystemAppearance, SystemHighContrastColors, SystemTheme, ThemePreference,
+        UiSettings, UninstallMode, UninstallPlan, UninstallReceipt, UninstallResult,
+        UninstallSnapshot, UninstallVerification, WindowMaterialPreference,
         mica_unavailable_reason,
     };
 
@@ -11266,6 +11894,9 @@ mod headless_tests {
         restore: Result<RestoreReport, String>,
         restore_selected_calls: Vec<(String, Vec<String>, bool)>,
         delete: Result<(), String>,
+        owner_windows: Result<Vec<OwnerWindow>, String>,
+        owner_path: Option<Result<OwnershipLookup, String>>,
+        owner_window: Option<Result<OwnershipLookup, String>>,
     }
 
     struct FakeActions {
@@ -11313,6 +11944,9 @@ mod headless_tests {
                     }),
                     restore_selected_calls: Vec::new(),
                     delete: Ok(()),
+                    owner_windows: Ok(Vec::new()),
+                    owner_path: None,
+                    owner_window: None,
                 }),
             }
         }
@@ -11389,6 +12023,18 @@ mod headless_tests {
 
         fn set_delete_result(&self, result: Result<(), String>) {
             self.state.lock().delete = result;
+        }
+
+        fn set_owner_windows(&self, result: Result<Vec<OwnerWindow>, String>) {
+            self.state.lock().owner_windows = result;
+        }
+
+        fn set_owner_path_lookup(&self, result: Result<OwnershipLookup, String>) {
+            self.state.lock().owner_path = Some(result);
+        }
+
+        fn set_owner_window_lookup(&self, result: Result<OwnershipLookup, String>) {
+            self.state.lock().owner_window = Some(result);
         }
     }
 
@@ -11612,6 +12258,40 @@ mod headless_tests {
             let mut state = self.state.lock();
             state.calls.push(format!("delete:{backup_id}"));
             state.delete.clone()
+        }
+
+        fn list_owner_windows(&self) -> Result<Vec<OwnerWindow>, String> {
+            let mut state = self.state.lock();
+            state.calls.push("owner_windows".to_string());
+            state.owner_windows.clone()
+        }
+
+        fn lookup_owner_path(&self, path: &str) -> Result<OwnershipLookup, String> {
+            let mut state = self.state.lock();
+            state.calls.push(format!("owner_path:{path}"));
+            match &state.owner_path {
+                Some(result) => result.clone(),
+                None => Ok(OwnershipLookup {
+                    observation: OwnerObservation::path(path, false),
+                    matches: Vec::new(),
+                    orphan_name: None,
+                }),
+            }
+        }
+
+        fn lookup_owner_window(&self, window: &OwnerWindow) -> Result<OwnershipLookup, String> {
+            let mut state = self.state.lock();
+            state
+                .calls
+                .push(format!("owner_window:{}", window.process_id));
+            match &state.owner_window {
+                Some(result) => result.clone(),
+                None => Ok(OwnershipLookup {
+                    observation: OwnerObservation::from_window(window),
+                    matches: Vec::new(),
+                    orphan_name: None,
+                }),
+            }
         }
     }
 
@@ -19957,5 +20637,236 @@ mod headless_tests {
                 assert_ne!(view.settings.column_widths, ColumnWidths::default());
             });
         }
+    }
+
+    fn owner_window_fixture() -> OwnerWindow {
+        OwnerWindow {
+            title: "Contoso Notes".to_string(),
+            process_id: 4242,
+            executable: Some(PathBuf::from(r"C:\Program Files\Contoso\contoso.exe")),
+        }
+    }
+
+    fn owner_match_fixture() -> OwnerMatch {
+        OwnerMatch {
+            app_id: "contoso".to_string(),
+            app_name: "Contoso Editor".to_string(),
+            version: Some("2.4.1".to_string()),
+            publisher: Some("Contoso Labs".to_string()),
+            evidence: OwnershipEvidence::RegisteredInstallLocation,
+            detail: r"C:\Program Files\Contoso".to_string(),
+            install_location: Some(PathBuf::from(r"C:\Program Files\Contoso")),
+        }
+    }
+
+    #[gpui_kit::test]
+    fn ownership_lookup_matches_a_path_and_opens_uninstall(cx: &mut TestAppContext) {
+        let actions = Arc::new(FakeActions::new());
+        actions.set_owner_path_lookup(Ok(OwnershipLookup {
+            observation: OwnerObservation::path(r"C:\Program Files\Contoso\contoso.exe", false),
+            matches: vec![owner_match_fixture()],
+            orphan_name: Some("Contoso".to_string()),
+        }));
+        let (view, cx) = open_view_with_actions(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            actions.clone(),
+            Locale::En,
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|window, cx| {
+            window.click("find-owner", cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, _| {
+            assert!(matches!(view.modal, Some(Modal::OwnershipLookup { .. })));
+        });
+        cx.simulate_input(r"C:\Program Files\Contoso\contoso.exe");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, _| {
+            assert!(matches!(view.modal, Some(Modal::OwnershipResult { .. })));
+        });
+        cx.update(|window, _| {
+            assert!(window.try_find("owner-match-0").is_some());
+            assert!(window.try_find("owner-match-uninstall-0").is_some());
+            assert!(window.try_find("owner-orphan").is_none());
+        });
+        cx.update(|window, cx| {
+            window.click("owner-match-uninstall-0", cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, _| {
+            assert!(matches!(
+                &view.modal,
+                Some(Modal::UninstallConfirm { app, .. }) if app.id == "contoso"
+            ));
+        });
+        assert!(
+            actions
+                .calls()
+                .iter()
+                .any(|call| call == r"owner_path:C:\Program Files\Contoso\contoso.exe")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn ownership_lookup_lists_open_windows_and_matches_selection(cx: &mut TestAppContext) {
+        let actions = Arc::new(FakeActions::new());
+        let window_info = owner_window_fixture();
+        actions.set_owner_windows(Ok(vec![window_info.clone()]));
+        actions.set_owner_window_lookup(Ok(OwnershipLookup {
+            observation: OwnerObservation::from_window(&window_info),
+            matches: vec![OwnerMatch {
+                evidence: OwnershipEvidence::NameMatch,
+                detail: "contoso".to_string(),
+                install_location: None,
+                ..owner_match_fixture()
+            }],
+            orphan_name: None,
+        }));
+        let (view, cx) = open_view_with_actions(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            actions.clone(),
+            Locale::En,
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|window, cx| {
+            window.click("find-owner", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|window, _| {
+            assert!(window.try_find("owner-windows-list").is_some());
+            assert!(window.try_find("owner-window-0").is_some());
+        });
+        cx.update(|window, cx| {
+            window.click("owner-window-0", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, _| {
+            assert!(matches!(view.modal, Some(Modal::OwnershipResult { .. })));
+        });
+        cx.update(|window, _| {
+            assert!(window.try_find("owner-match-0").is_some());
+            assert!(window.try_find("owner-orphan").is_none());
+        });
+        assert!(
+            actions
+                .calls()
+                .iter()
+                .any(|call| call == "owner_window:4242")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn ownership_lookup_offers_orphan_scan_for_unknown_path(cx: &mut TestAppContext) {
+        let actions = Arc::new(FakeActions::new());
+        actions.set_owner_path_lookup(Ok(OwnershipLookup {
+            observation: OwnerObservation::path(r"C:\ProgramData\Contoso\cache.dat", false),
+            matches: Vec::new(),
+            orphan_name: Some("Contoso".to_string()),
+        }));
+        let (view, cx) = open_view_with_actions(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            actions.clone(),
+            Locale::En,
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|window, cx| {
+            window.click("find-owner", cx);
+            window.render_frame(cx);
+        });
+        cx.simulate_input(r"C:\ProgramData\Contoso\cache.dat");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|window, _| {
+            assert!(window.try_find("owner-no-matches").is_some());
+            assert!(window.try_find("owner-orphan").is_some());
+            assert!(window.try_find("owner-orphan-scan").is_some());
+        });
+        cx.update(|window, cx| {
+            window.click("owner-orphan-scan", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, _| {
+            assert!(matches!(view.modal, Some(Modal::Leftovers { .. })));
+        });
+        assert!(
+            actions
+                .calls()
+                .iter()
+                .any(|call| call == "scan_target:Contoso")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn ownership_lookup_reports_empty_path_and_backend_errors(cx: &mut TestAppContext) {
+        let actions = Arc::new(FakeActions::new());
+        actions.set_owner_windows(Err("window enumeration failed".to_string()));
+        actions.set_owner_path_lookup(Err("cannot inspect path".to_string()));
+        let (view, cx) = open_view_with_actions(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            actions.clone(),
+            Locale::En,
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|window, cx| {
+            window.click("find-owner", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|window, cx| {
+            assert!(window.try_find("owner-windows-error").is_some());
+            window.click("owner-path-submit", cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, _| match &view.modal {
+            Some(Modal::OwnershipLookup { error, busy, .. }) => {
+                assert!(error.is_some());
+                assert!(!busy);
+            }
+            _ => panic!("expected ownership lookup dialog"),
+        });
+        assert!(
+            !actions
+                .calls()
+                .iter()
+                .any(|call| call.starts_with("owner_path:")),
+            "an empty path must not start a lookup"
+        );
+        cx.simulate_input(r"C:\Program Files\Contoso\missing.exe");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, _| match &view.modal {
+            Some(Modal::OwnershipLookup { error, busy, .. }) => {
+                assert_eq!(error.as_deref(), Some("cannot inspect path"));
+                assert!(!busy);
+            }
+            _ => panic!("expected ownership lookup dialog after a backend error"),
+        });
+        cx.update(|window, _| {
+            assert!(window.try_find("owner-lookup-error").is_some());
+        });
+        cx.simulate_keystrokes("escape");
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, _| {
+            assert!(view.modal.is_none());
+        });
     }
 }

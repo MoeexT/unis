@@ -12,6 +12,7 @@ pub mod icons;
 pub mod locations;
 pub mod msi;
 pub mod occupancy;
+pub mod owner;
 pub mod process;
 pub mod registry;
 pub mod self_uninstall;
@@ -44,6 +45,7 @@ pub use icons::{
 pub use locations::current_system_locations;
 pub use msi::{MsiProduct, MsiProductSource, WindowsMsiProducts};
 pub use occupancy::{OccupancyChecker, OccupancyLimits, WindowsOccupancyChecker};
+pub use owner::{PathObservation, list_owner_windows, observe_path};
 pub use process::{
     NoopProcessObserver, ProcessObserver, ProcessRunOutcome, ProcessRunner, ProcessSpec,
     TimeoutDecision, WindowsProcessRunner,
@@ -148,6 +150,10 @@ pub enum PlatformError {
     HistoryUnavailable,
     #[error("reading or writing history failed")]
     HistoryIo,
+    #[error("the file or folder could not be inspected")]
+    OwnerLookupPath,
+    #[error("open windows could not be listed")]
+    OwnerLookupWindows,
     #[error("the unis application data locations are unavailable or invalid")]
     SelfUninstallUnavailable,
     #[error("removing unis application data failed")]
