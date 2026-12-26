@@ -34,7 +34,7 @@ Entry rules:
 - Follow semantic versioning `major.minor.patch`, with optional prerelease suffixes such as `-rc.N`.
 - Before 1.0: breaking changes bump minor; `feat` bumps minor; everything else bumps patch.
 - Breaking changes are changes users must act on after upgrading: incompatible data formats, incompatible CLI arguments or JSON output, uninstall-entry or elevation-protocol changes, removed features.
-- The version is defined in one place only (`Cargo.toml` workspace) and edited by the release script; other places reference it.
+- The version is defined in one place only (`Cargo.toml` workspace); `build-release.ps1` reads it by default and the release workflow requires the tag to match it. `-Version` overrides package metadata only for test packages such as the cross-version smoke fixtures.
 - Optional: untagged builds may use `+<commit count>.<short hash>` build metadata that does not affect version comparison.
 
 ## Release process
@@ -46,9 +46,9 @@ Entry rules:
    - Overwrite-install from the previous version → settings and backups remain → new version launches
    - Portable build runs directly and writes no registry entries (other than settings/logs)
    - CLI `--json` output and exit codes match the contract
-4. **Build**: run `powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1` for x64 (later ARM64) to produce the portable exe and installer under `dist/`: `unis-<version>-x64.exe`, `unis-<version>-x64-setup.exe`, `LICENSE`, and `SHA256SUMS.txt`. Adjust with `-Version`, `-Iscc`, `-OutputDir`, and `-SkipBuild`.
+4. **Build**: run `powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1` for x64 (later ARM64) to produce the portable exe and installer under `dist/`: `unis-<version>-x64.exe`, `unis-<version>-x64-setup.exe`, `LICENSE`, and `SHA256SUMS.txt`. Adjust with `-Version`, `-Iscc`, `-OutputDir`, and `-SkipBuild`. `scripts\verify-release.ps1` checks the expected files, every SHA-256 entry, and that the portable executable reports the package version.
 5. **Sign**: decide whether minisign signs update packages and checksum files before release; an Authenticode certificate is optional to reduce SmartScreen and antivirus false positives.
-6. **Publish**: tag `vX.Y.Z` → release workflow verifies the tag matches the `Cargo.toml` version → runs full checks → builds and smokes → creates a GitHub Release with SHA-256, release notes, and verification instructions.
+6. **Publish**: push a `vX.Y.Z` tag → `.github/workflows/release.yml` verifies the tag matches the `Cargo.toml` version → runs the full checks (fmt, typos, clippy, tests, audit, deny) → installs the pinned Inno Setup 6.7.4 compiler → builds x64 → verifies the artifact checksums and portable `--version` → runs the performance budget check and silent install/upgrade/uninstall smoke → generates release notes from the matching `CHANGELOG.md` section → uploads the package artifact. The publish job then downloads that artifact, verifies it again, and creates the GitHub Release with the portable exe, installer, `LICENSE`, `SHA256SUMS.txt`, release notes, and verification instructions.
 7. **After release**: optionally submit to VirusTotal and link results in the release notes; submit a WinGet manifest when available.
 
 ## Installer
@@ -66,11 +66,11 @@ Use Inno Setup 6.7.4 or later (built-in wizard and localization, dark mode since
 
 ## Release channels
 
-- **nightly/manual**: manually triggered, builds without publishing, for machine verification.
+- **nightly/manual**: manually triggered, builds and uploads the package artifact without publishing, for machine verification.
 - **rc**: release candidates before stable, for upgrade and compatibility verification.
 - **stable**: official releases.
 
-Maintain only stable for now; add nightly/rc once automatic updates land.
+Maintain only stable for now; add nightly/rc once automatic updates land. Run `release.yml` with `workflow_dispatch` to exercise the package job without creating a GitHub Release; only a `v*` tag runs the publish job, and only that job has `contents: write`.
 
 ## Pre-release checklist
 

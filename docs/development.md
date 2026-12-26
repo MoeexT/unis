@@ -149,9 +149,9 @@ Fixture sizes are recorded in the report's `fixtures`. `.github/perf/budgets.jso
 
 ## CI and workflows
 
-- `ci.yml`: on PRs and main, run fmt, clippy, tests, `cargo audit`, `cargo deny`, `typos`, and build.
-- `smoke.yml` (manual or nightly): build two versions on a disposable Windows environment and run `scripts\smoke-install.ps1` to verify silent install, uninstall entry and files, settings/backup preservation on overwrite install, silent uninstall cleanup with backups kept, and the portable build writing no uninstall entry.
+- `ci.yml`: on PRs and main, install the pinned analysis tools, then run fmt, `typos`, clippy, tests, `cargo audit`, and `cargo deny`.
+- `smoke.yml` (manual or nightly): install the pinned Inno Setup 6.7.4 compiler, build two package versions on a disposable Windows environment, and run `scripts\smoke-install.ps1` to verify silent install, uninstall entry and files, settings/backup preservation on overwrite install, silent uninstall cleanup with backups kept, and the portable build writing no uninstall entry.
 - `perf.yml` (manual or nightly): build release, run the `unis-app` `perf` example for synthetic fixture reports, then compare with `.github/perf/budgets.json` via `scripts\check-perf.ps1`; fail on overrun and write the results table to the job summary.
 - Later add machine tests and UI smoke to nightly/manual workflows.
-- Release workflow: verify tag and version, run full checks, build x64 (later ARM64), produce installer and portable build, run install/uninstall smoke, then publish. Details in [releasing.md](releasing.md).
+- `release.yml`: on a `v*` tag verify the tag and workspace version, run full checks, build x64 (later ARM64), verify checksums and reported version, run the performance budget and install/uninstall smoke, then upload the package and publish the GitHub Release; `workflow_dispatch` runs only the package job and uploads an artifact. Details in [releasing.md](releasing.md).
 - Pin workflow actions to commit SHAs; only the release job has write permission.

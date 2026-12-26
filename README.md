@@ -15,7 +15,7 @@ An open-source uninstall utility for Windows 10 and Windows 11, aiming to replac
 - **Store and MSIX apps**: listed on their own **Store apps** tab, separate from desktop software, and managed through Windows Settings — their **Manage in Settings** action opens Apps & features instead of an in-app uninstall
 - **CLI**: list, uninstall, scan, restore, history, and owner, with `--json` and silent modes
 - **Interface**: GPUI, pure Rust, no WebView; uninstall shows live stages and the process PID with cancellable waiting; scans show live phases, counts, and current location with a cancel button; cleanup shows stages and progress, can be cancelled, and accurately reports restored or preserved staging content; keyboard support, Chinese/English, light/dark themes, and persisted language, theme, system-component/update visibility, and list column widths
-- **Delivery**: `scripts/build-release.ps1` produces a single-file portable executable, an Inno Setup 6.7.4+ installer (with uninstall entry and self-uninstall), a license, and a SHA-256 manifest
+- **Delivery**: `scripts/build-release.ps1` produces a single-file portable executable, an Inno Setup 6.7.4+ installer (with uninstall entry and self-uninstall), a license, and a SHA-256 manifest; tagged builds are checked and published as GitHub Releases by the release workflow
 
 ## Out of scope
 

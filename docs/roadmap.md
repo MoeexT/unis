@@ -9,7 +9,7 @@ Only work with an agreed direction is listed. Rejected requests are in [wont-do.
 - [x] Cargo workspace (core / platform / app / ui / cli / unis) and a minimal GPUI window
 - [x] CI skeleton
 - [x] Build and run the minimal window on Windows
-- [ ] Release workflow skeleton
+- [x] Release workflow skeleton
 
 ## M1 List and uninstall
 
