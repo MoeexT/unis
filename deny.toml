@@ -7,6 +7,9 @@ targets = [
 [advisories]
 version = 2
 yanked = "warn"
+# Transitive crates inherited from gpui-kit are reported as warnings, while
+# unmaintained direct workspace dependencies still fail the check.
+unmaintained = "workspace"
 
 [bans]
 multiple-versions = "warn"
