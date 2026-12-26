@@ -1781,7 +1781,9 @@ fn write_owner_lookup(output: &mut dyn Write, lookup: &OwnershipLookup) -> anyho
             writeln!(output, "    app id: {}", found.app_id)?;
         }
     }
-    if let Some(orphan) = &lookup.orphan_name {
+    if lookup.confident().is_none()
+        && let Some(orphan) = &lookup.orphan_name
+    {
         writeln!(output, "Orphan candidate: {orphan}")?;
         writeln!(output, "  Review leftovers with: unis scan \"{orphan}\"")?;
     }
@@ -4225,6 +4227,7 @@ mod tests {
             output.contains("app id: registry:hklm:64:Contoso"),
             "{output}"
         );
+        assert!(!output.contains("Orphan candidate"), "{output}");
 
         let (result, output, _) = execute(
             &[
@@ -4310,6 +4313,27 @@ mod tests {
         assert!(output.contains("Orphan candidate: Fabrikam"), "{output}");
         assert!(
             output.contains(r#"Review leftovers with: unis scan "Fabrikam""#),
+            "{output}"
+        );
+
+        let (result, output, _) = execute(
+            &[
+                "owner",
+                "--path",
+                r"C:\ProgramData\Contoso Editor\cache.dat",
+            ],
+            &backend,
+            "",
+            false,
+        );
+        assert_eq!(result.expect("exit code"), 0);
+        assert!(output.contains("Possible owners (1):"), "{output}");
+        assert!(
+            output.contains("evidence: name_match - Contoso Editor"),
+            "{output}"
+        );
+        assert!(
+            output.contains("Orphan candidate: Contoso Editor"),
             "{output}"
         );
 
