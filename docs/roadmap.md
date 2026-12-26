@@ -62,7 +62,7 @@ Only work with an agreed direction is listed. Rejected requests are in [wont-do.
 ## M6 Modern app coverage (planned)
 
 - [x] AppX/MSIX inventory: list current-user packages alongside desktop apps, filter system and framework packages, and open Windows Settings for management
-- [ ] AppX/MSIX removal design: verify package identity, supported removal behavior, and the boundary between in-app removal and the Windows Settings handoff before committing to in-app uninstall
+- [x] AppX/MSIX removal design: verify package identity, supported removal behavior, and the boundary between in-app removal and the Windows Settings handoff before committing to in-app uninstall
 
 ## Cross-cutting quality gates
 

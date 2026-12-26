@@ -19,7 +19,7 @@ This page lists requests that were evaluated and are either out of scope or not 
 | Request | Reason | Alternative |
 | --- | --- | --- |
 | Install Tracker | Requires USN Journal / ETW / a resident monitor and is complex | v1 uses rules plus before/after uninstall snapshots; re-evaluate later |
-| AppX / MSIX uninstall | Interfaces and experience differ significantly; desktop apps come first | v1 at least identifies them and points users to Windows Settings |
+| AppX / MSIX uninstall | Removal is per-user, takes an exact package full name, can cascade dependencies and delete app data, and Windows Settings is the supported management surface; desktop apps come first | unis lists them and opens Windows Settings at Apps & features; see the boundary in [design.md](design.md) |
 | Automatic System Restore points | Time-consuming with uncontrollable permissions and behavior | Quarantine backup and restore |
 | Plugin system | High maintenance cost for a single maintainer and a compatibility/security burden | Re-evaluate read-only integrations or an external CLI later |
 | Unconfirmed automatic batch cleanup | High risk of accidental deletion | Preview is mandatory; scripts opt in explicitly with `--yes` |
