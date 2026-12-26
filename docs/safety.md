@@ -6,7 +6,7 @@ This page is unis's promise to users: what it changes, what it deletes, how it b
 
 | Location | Content | When written | How removed |
 | --- | --- | --- | --- |
-| `%APPDATA%\unis\settings.json` | Interface language, theme, system-component visibility, column widths | When the user changes settings | Reset in settings or self-uninstall |
+| `%APPDATA%\unis\settings.json` | Interface language, theme, base tone, accent color, window material, motion level, legacy system-component visibility value, column widths | When the user changes settings on the Settings page or title bar | Appearance-only reset, reset all settings, or self-uninstall |
 | `%LOCALAPPDATA%\unis\logs\` | Diagnostic logs (user paths and account names stripped, size-rotated) | At runtime | Self-uninstall |
 | `%LOCALAPPDATA%\unis\cache\` | Icon and program-directory cache | During enumeration | Deletable at any time; removed on self-uninstall |
 | `%LOCALAPPDATA%\unis\backups\<id>\` | Pre-cleanup file quarantine and registry exports | Before cleanup | Deleted or restored by the user in the interface |
@@ -15,6 +15,8 @@ This page is unis's promise to users: what it changes, what it deletes, how it b
 | Start Menu shortcut | Launches unis | At install time (optional) | At uninstall |
 
 Outside these locations unis writes no registry entries, services, or drivers; uninstall restores whatever registry keys and values should be restored.
+
+Appearance and motion settings never change Windows configuration. Reading the system theme, accent color, transparency, animation preference, high-contrast palette, and material capability is read-only; Mica changes only unis's own window surface, and unavailable or accessibility-overridden choices fall back to an opaque, readable window without rewriting the user's saved preferences.
 
 ## Allowed cleanup scope
 

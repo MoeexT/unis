@@ -1,5 +1,5 @@
 {
-  "about": "已安装程序列表的加载、搜索、空结果、清除筛选、系统项开关与键盘焦点。使用内存假数据，不读取真实系统。",
+  "about": "已安装程序列表的加载、搜索、空结果、清除筛选、顶部普通软件/系统组件/更新与补丁导航与键盘焦点。使用内存假数据，不读取真实系统。",
   "window": [1200, 760],
   "fixture": "inventory",
   "steps": [
@@ -9,6 +9,7 @@
       "label": "loaded",
       "expect": {
         "loading": false,
+        "page": "software",
         "rows": 2,
         "total": 4,
         "hidden": 2,
@@ -48,22 +49,38 @@
       }
     },
     {
-      "control": { "showSystemAndUpdates": true },
-      "wait": 100,
+      "control": { "click": "nav-system-components" },
+      "wait": 200,
       "inspect": "inventory",
-      "label": "system-shown",
+      "label": "system-components",
       "expect": {
-        "rows": 4,
-        "includeSystemAndUpdates": true,
-        "visibleIds": ["contoso", "fabrikam", "update", "system"]
+        "page": "system-components",
+        "rows": 1,
+        "visibleIds": ["system"]
       }
     },
     {
-      "control": { "showSystemAndUpdates": false },
-      "wait": 100,
+      "control": { "click": "nav-updates" },
+      "wait": 200,
       "inspect": "inventory",
-      "label": "system-hidden",
-      "expect": { "rows": 2, "includeSystemAndUpdates": false }
+      "label": "updates",
+      "expect": {
+        "page": "updates",
+        "rows": 1,
+        "visibleIds": ["update"]
+      }
+    },
+    {
+      "control": { "click": "nav-software" },
+      "wait": 200,
+      "inspect": "inventory",
+      "label": "software-page",
+      "expect": {
+        "page": "software",
+        "rows": 2,
+        "visibleIds": ["contoso", "fabrikam"],
+        "includeSystemAndUpdates": false
+      }
     },
     {
       "control": { "keys": ["enter"] },
@@ -77,7 +94,10 @@
       "wait": 50,
       "inspect": "inventory",
       "label": "search-focused",
-      "expect": { "focus": "search" }
+      "expect": {
+        "page": "software",
+        "focus": "search"
+      }
     }
   ]
 }

@@ -1,5 +1,5 @@
 {
-  "about": "设置弹窗与持久化：使用内存假设置后端验证打开设置、切换语言与主题、显示系统组件与更新、恢复默认设置、确认与 Esc 关闭后的焦点，以及 100/125/150/200% 缩放下的布局。不读写真实设置。",
+  "about": "顶部导航与持久设置页：使用内存假设置后端验证切换普通软件、系统组件、更新与补丁和设置页，设置页中的语言、主题、列宽重置与恢复默认，Esc 不关闭设置页，键盘切页，以及 100/125/150/200% 缩放下的布局。不读写真实设置。",
   "window": [900, 560],
   "fixture": "settings",
   "steps": [
@@ -8,6 +8,7 @@
       "inspect": "inventory",
       "label": "defaults",
       "expect": {
+        "page": "software",
         "locale": "zh-CN",
         "dark": false,
         "rows": 2,
@@ -15,8 +16,33 @@
       }
     },
     {
-      "control": { "click": "open-settings" },
+      "control": { "click": "nav-system-components" },
       "wait": 200,
+      "inspect": "inventory",
+      "label": "system-components",
+      "expect": {
+        "page": "system-components",
+        "rows": 1,
+        "visibleIds": ["system"]
+      }
+    },
+    {
+      "control": { "click": "nav-updates" },
+      "wait": 200,
+      "inspect": "inventory",
+      "label": "updates",
+      "expect": {
+        "page": "updates",
+        "rows": 1,
+        "visibleIds": ["update"]
+      }
+    },
+    {
+      "control": { "click": "nav-settings" },
+      "wait": 200,
+      "inspect": "inventory",
+      "label": "settings-open",
+      "expect": { "page": "settings" },
       "capture": "settings-zh-light-900x560"
     },
     {
@@ -24,27 +50,23 @@
       "wait": 100,
       "inspect": "inventory",
       "label": "language-en",
-      "expect": { "locale": "en", "dark": false }
+      "expect": {
+        "page": "settings",
+        "locale": "en",
+        "dark": false
+      }
     },
     {
       "control": { "click": "settings-theme-dark" },
       "wait": 100,
       "inspect": "inventory",
       "label": "theme-dark",
-      "expect": { "locale": "en", "dark": true },
-      "capture": "settings-en-dark-900x560"
-    },
-    {
-      "control": { "click": "settings-show-system-and-updates" },
-      "wait": 100,
-      "inspect": "inventory",
-      "label": "system-shown",
       "expect": {
+        "page": "settings",
         "locale": "en",
-        "dark": true,
-        "rows": 4,
-        "includeSystemAndUpdates": true
-      }
+        "dark": true
+      },
+      "capture": "settings-en-dark-900x560"
     },
     {
       "control": { "click": "settings-reset" },
@@ -52,6 +74,7 @@
       "inspect": "inventory",
       "label": "reset",
       "expect": {
+        "page": "settings",
         "locale": "zh-CN",
         "dark": false,
         "rows": 2,
@@ -59,26 +82,39 @@
       }
     },
     {
-      "control": { "click": "settings-done" },
-      "wait": 100,
-      "inspect": "inventory",
-      "label": "done",
-      "expect": { "focus": "search" }
-    },
-    {
-      "control": { "click": "open-settings" },
-      "wait": 200
-    },
-    {
       "control": { "keys": ["escape"] },
       "wait": 100,
       "inspect": "inventory",
-      "label": "escape-closed",
-      "expect": { "focus": "search" }
+      "label": "escape-keeps-settings-page",
+      "expect": { "page": "settings" }
     },
     {
-      "control": { "click": "open-settings" },
+      "control": { "click": "nav-software" },
+      "wait": 200,
+      "inspect": "inventory",
+      "label": "software-page",
+      "expect": {
+        "page": "software",
+        "rows": 2
+      }
+    },
+    {
+      "control": { "click": "nav-settings" },
       "wait": 200
+    },
+    {
+      "control": { "keys": ["ctrl-shift-tab"] },
+      "wait": 200,
+      "inspect": "inventory",
+      "label": "keyboard-previous-page",
+      "expect": { "page": "updates" }
+    },
+    {
+      "control": { "keys": ["ctrl-tab"] },
+      "wait": 200,
+      "inspect": "inventory",
+      "label": "keyboard-next-page",
+      "expect": { "page": "settings" }
     },
     {
       "control": { "windowScale": 1.0 },

@@ -1,0 +1,351 @@
+{
+  "about": "Appearance and motion on the persistent Settings page with a deterministic Windows appearance snapshot and in-memory settings backend. Covers theme modes, base tone and accent presets/custom colors, real Mica versus Windows 10 solid fallback, high-contrast override, all motion levels, reset appearance versus reset all, English/Chinese, and 100-200% scaling. All scenarios use fictional Contoso data only.",
+  "window": [1200, 760],
+  "fixture": "settings-appearance",
+  "steps": [
+    {
+      "wait": 300,
+      "inspect": "inventory",
+      "label": "ready",
+      "expect": {
+        "locale": "zh-CN",
+        "dark": false,
+        "rows": 2,
+        "includeSystemAndUpdates": false
+      }
+    },
+    {
+      "control": { "windowScale": 1.0 },
+      "wait": 100
+    },
+    {
+      "control": { "columnWidths": [340, 220, 120, 100, 130] },
+      "wait": 100
+    },
+    {
+      "control": { "click": "nav-settings" },
+      "wait": 200
+    },
+    {
+      "control": { "scroll": { "target": "settings-scroll-body", "dy": 260 } },
+      "wait": 100,
+      "inspect": "appearance",
+      "label": "zh-light-mica",
+      "expect": {
+        "theme": "system",
+        "resolvedTheme": "light",
+        "baseTone": "neutral",
+        "accent": "system",
+        "material": "system",
+        "effectiveMaterial": "mica",
+        "materialFallback": null,
+        "micaDisabled": false,
+        "motion": "system",
+        "effectiveMotion": "full",
+        "highContrast": false,
+        "appearanceControlsDisabled": false,
+        "motionDisabled": false,
+        "contrastTextMin": 7.0,
+        "contrastMutedMin": 4.5,
+        "contrastControlMin": 3.0,
+        "contrastFocusMin": 3.0,
+        "dangerFollowsTheme": true
+      },
+      "capture": "appearance-zh-light-windows11-mica"
+    },
+    {
+      "control": { "click": "settings-theme-dark" },
+      "wait": 100,
+      "inspect": "appearance",
+      "label": "explicit-dark",
+      "expect": {
+        "theme": "dark",
+        "resolvedTheme": "dark",
+        "effectiveMaterial": "mica",
+        "effectiveMotion": "full"
+      }
+    },
+    {
+      "control": { "click": "settings-base-warm" },
+      "wait": 100
+    },
+    {
+      "control": { "click": "settings-accent-violet" },
+      "wait": 100,
+      "inspect": "appearance",
+      "label": "warm-violet",
+      "expect": {
+        "baseTone": "warm",
+        "accent": "violet",
+        "dangerFollowsTheme": true,
+        "contrastTextMin": 7.0,
+        "contrastMutedMin": 4.5,
+        "contrastControlMin": 3.0,
+        "contrastFocusMin": 3.0
+      },
+      "capture": "appearance-zh-dark-warm-violet"
+    },
+    {
+      "control": { "appearanceColor": { "base": "#8A6A3D" } },
+      "wait": 100
+    },
+    {
+      "control": { "appearanceColor": { "accent": "#FFF800" } },
+      "wait": 100,
+      "inspect": "appearance",
+      "label": "custom-colors",
+      "expect": {
+        "baseTone": "custom",
+        "accent": "custom",
+        "accentAdjusted": true,
+        "dangerFollowsTheme": true,
+        "contrastTextMin": 7.0,
+        "contrastMutedMin": 4.5,
+        "contrastControlMin": 3.0,
+        "contrastFocusMin": 3.0
+      }
+    },
+    {
+      "control": { "locale": "en" },
+      "wait": 100,
+      "capture": "appearance-en-dark-custom-colors"
+    },
+    {
+      "control": { "click": "settings-motion-reduced" },
+      "wait": 100,
+      "inspect": "appearance",
+      "label": "reduced",
+      "expect": {
+        "motion": "reduced",
+        "effectiveMotion": "reduced"
+      },
+      "capture": "appearance-motion-reduced-en-dark"
+    },
+    {
+      "control": { "click": "settings-motion-off" },
+      "wait": 100,
+      "inspect": "appearance",
+      "label": "off",
+      "expect": {
+        "motion": "off",
+        "effectiveMotion": "off"
+      },
+      "capture": "appearance-motion-off-en-dark"
+    },
+    {
+      "control": { "scroll": { "target": "settings-scroll-body", "dy": -1200 } },
+      "wait": 100
+    },
+    {
+      "control": { "click": "settings-language-en" },
+      "wait": 100
+    },
+    {
+      "control": { "scroll": { "target": "settings-scroll-body", "dy": 900 } },
+      "wait": 100
+    },
+    {
+      "control": { "click": "settings-reset-appearance" },
+      "wait": 200,
+      "inspect": "settings",
+      "label": "appearance-reset",
+      "expect": {
+        "locale": "en",
+        "includeSystemAndUpdates": false,
+        "columnWidths": [340, 220, 120, 100, 130],
+        "theme": "system",
+        "baseTone": "neutral",
+        "accent": "system",
+        "material": "system",
+        "motion": "system"
+      },
+      "capture": "appearance-reset-preserves-other-settings-en"
+    },
+    {
+      "control": { "click": "settings-reset" },
+      "wait": 200,
+      "inspect": "settings",
+      "label": "all-reset",
+      "expect": {
+        "locale": "zh-CN",
+        "includeSystemAndUpdates": false,
+        "columnWidths": [260, 180, 100, 92, 112],
+        "theme": "system",
+        "baseTone": "neutral",
+        "accent": "system",
+        "material": "system",
+        "motion": "system"
+      }
+    },
+    {
+      "control": {
+        "systemAppearance": {
+          "theme": "light",
+          "accent": "#0067C0",
+          "transparency": true,
+          "animations": false,
+          "highContrast": false,
+          "micaCapability": "unsupported-version"
+        }
+      },
+      "wait": 300,
+      "inspect": "appearance",
+      "label": "windows10-fallback",
+      "expect": {
+        "material": "system",
+        "effectiveMaterial": "solid",
+        "materialFallback": "unsupported-version",
+        "micaDisabled": true,
+        "micaReasonLabel": "This Windows version doesn't support Mica.",
+        "motion": "system",
+        "effectiveMotion": "off"
+      },
+      "capture": "appearance-windows10-solid-fallback-zh-light"
+    },
+    {
+      "control": {
+        "systemAppearance": {
+          "theme": "light",
+          "accent": "#0067C0",
+          "transparency": true,
+          "animations": true,
+          "highContrast": false,
+          "micaCapability": "available"
+        }
+      },
+      "wait": 300,
+      "inspect": "appearance",
+      "label": "windows11-mica",
+      "expect": {
+        "effectiveMaterial": "mica",
+        "materialFallback": null,
+        "micaDisabled": false,
+        "effectiveMotion": "full"
+      },
+      "capture": "appearance-windows11-real-mica-zh-light"
+    },
+    {
+      "control": {
+        "systemAppearance": {
+          "theme": "light",
+          "accent": "#0067C0",
+          "transparency": true,
+          "animations": true,
+          "highContrast": true,
+          "micaCapability": "available"
+        }
+      },
+      "wait": 300,
+      "inspect": "appearance",
+      "label": "high-contrast",
+      "expect": {
+        "highContrast": true,
+        "effectiveMaterial": "solid",
+        "materialFallback": "high-contrast",
+        "micaDisabled": true,
+        "appearanceControlsDisabled": true,
+        "motionDisabled": false,
+        "contrastTextMin": 7.0,
+        "contrastMutedMin": 4.5,
+        "contrastControlMin": 3.0,
+        "contrastFocusMin": 3.0
+      },
+      "capture": "appearance-high-contrast-override-zh"
+    },
+    {
+      "control": { "click": "settings-motion-reduced" },
+      "wait": 100,
+      "inspect": "appearance",
+      "label": "high-contrast-motion",
+      "expect": {
+        "highContrast": true,
+        "motion": "reduced",
+        "effectiveMotion": "reduced",
+        "appearanceControlsDisabled": true,
+        "motionDisabled": false
+      },
+      "capture": "appearance-high-contrast-motion-adjusted-zh"
+    },
+    {
+      "control": {
+        "systemAppearance": {
+          "theme": "light",
+          "accent": "#0067C0",
+          "transparency": true,
+          "animations": false,
+          "highContrast": false,
+          "micaCapability": "available"
+        }
+      },
+      "wait": 300
+    },
+    {
+      "control": { "click": "settings-motion-system" },
+      "wait": 100,
+      "inspect": "appearance",
+      "label": "follow-windows-animation-off",
+      "expect": {
+        "highContrast": false,
+        "motion": "system",
+        "effectiveMotion": "off",
+        "micaDisabled": false
+      },
+      "capture": "appearance-follow-windows-animation-off-zh-light"
+    },
+    {
+      "control": {
+        "systemAppearance": {
+          "theme": "light",
+          "accent": "#0067C0",
+          "transparency": true,
+          "animations": true,
+          "highContrast": false,
+          "micaCapability": "available"
+        }
+      },
+      "wait": 300
+    },
+    {
+      "control": { "click": "settings-motion-full" },
+      "wait": 100
+    },
+    {
+      "control": { "scroll": { "target": "settings-scroll-body", "dy": -1200 } },
+      "wait": 100
+    },
+    {
+      "control": { "click": "settings-language-en" },
+      "wait": 100
+    },
+    {
+      "control": { "scroll": { "target": "settings-scroll-body", "dy": 260 } },
+      "wait": 100
+    },
+    {
+      "control": { "windowScale": 1.0 },
+      "wait": 100,
+      "inspect": "appearance",
+      "label": "en-100",
+      "expect": {
+        "effectiveMotion": "full",
+        "appearanceControlsDisabled": false
+      },
+      "capture": "appearance-en-100"
+    },
+    {
+      "control": { "windowScale": 1.25 },
+      "wait": 100,
+      "capture": "appearance-en-125"
+    },
+    {
+      "control": { "windowScale": 1.5 },
+      "wait": 100,
+      "capture": "appearance-en-150"
+    },
+    {
+      "control": { "windowScale": 2.0 },
+      "wait": 100,
+      "capture": "appearance-en-200"
+    }
+  ]
+}
