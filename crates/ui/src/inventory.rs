@@ -5344,6 +5344,20 @@ impl InventoryView {
                     .text_color(tokens.text_muted)
                     .child(strings.uninstall_dialog_intro.clone()),
             )
+            .child(uninstall_guide_step(
+                "uninstall-guide-vendor",
+                "1",
+                strings.uninstall_guide_vendor_title.clone(),
+                strings.uninstall_guide_vendor_body.clone(),
+                tokens,
+            ))
+            .child(uninstall_guide_step(
+                "uninstall-guide-unis",
+                "2",
+                strings.uninstall_guide_unis_title.clone(),
+                strings.uninstall_guide_unis_body.clone(),
+                tokens,
+            ))
             .child(
                 v_flex()
                     .w_full()
@@ -5485,6 +5499,36 @@ impl InventoryView {
                             .text_size(metrics::FONT_SM)
                             .text_color(tokens.text_muted)
                             .child(strings.leftover_global_notice.clone()),
+                    )
+                    .into_any_element(),
+            );
+        } else if matches!(rescan, LeftoverRescan::AfterUninstall { .. }) {
+            alerts.push(
+                h_flex()
+                    .id("leftover-after-uninstall-guide")
+                    .test_support()
+                    .items_start()
+                    .gap(metrics::SPACE_2)
+                    .rounded(metrics::RADIUS_MD)
+                    .border_1()
+                    .border_color(tokens.accent)
+                    .bg(tokens.muted)
+                    .px(metrics::SPACE_3)
+                    .py(metrics::SPACE_2)
+                    .child(
+                        Icon::new(IconName::CircleCheck)
+                            .with_size(metrics::ICON_SM)
+                            .text_color(tokens.success),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(metrics::FONT_SM)
+                            .text_color(tokens.text)
+                            .child(Strings::fill(
+                                &strings.leftover_after_uninstall_notice,
+                                &[("app", app_name)],
+                            )),
                     )
                     .into_any_element(),
             );
@@ -8188,6 +8232,46 @@ fn modal_scroll_body(
                 .child(content),
             smooth,
         ))
+        .into_any_element()
+}
+
+fn uninstall_guide_step(
+    id: &'static str,
+    marker: &'static str,
+    title: String,
+    body: String,
+    tokens: &theme::Tokens,
+) -> AnyElement {
+    v_flex()
+        .id(id)
+        .test_support()
+        .w_full()
+        .gap(metrics::SPACE_1)
+        .rounded(metrics::RADIUS_MD)
+        .border_1()
+        .border_color(tokens.border)
+        .bg(tokens.muted)
+        .px(metrics::SPACE_3)
+        .py(metrics::SPACE_2)
+        .child(
+            h_flex()
+                .items_center()
+                .gap(metrics::SPACE_2)
+                .child(pill(marker.to_string(), tokens.accent, tokens.surface))
+                .child(
+                    div()
+                        .text_size(metrics::FONT_SM)
+                        .font_semibold()
+                        .text_color(tokens.text)
+                        .child(title),
+                ),
+        )
+        .child(
+            div()
+                .text_size(metrics::FONT_XS)
+                .text_color(tokens.text_muted)
+                .child(body),
+        )
         .into_any_element()
 }
 
@@ -13942,6 +14026,12 @@ mod headless_tests {
         });
         cx.update(|window, _| {
             assert!(window.try_find("uninstall-confirm").is_some());
+            assert_eq!(
+                window.find("uninstall-confirm").label(),
+                Some("卸载并检查残留")
+            );
+            assert!(window.try_find("uninstall-guide-vendor").is_some());
+            assert!(window.try_find("uninstall-guide-unis").is_some());
             assert!(window.try_find("uninstall-mode-interactive").is_some());
             assert!(window.try_find("uninstall-mode-silent").is_some());
         });
@@ -15257,6 +15347,12 @@ mod headless_tests {
                 assert_eq!(preview.read(cx).session().summary().selected_count, 2);
             }
             _ => panic!("expected leftovers preview"),
+        });
+        cx.update(|window, _| {
+            assert!(
+                window.try_find("leftover-after-uninstall-guide").is_some(),
+                "the guided flow keeps its uninstall context in the cleanup review"
+            );
         });
         let calls = actions.calls();
         let baseline_index = calls
