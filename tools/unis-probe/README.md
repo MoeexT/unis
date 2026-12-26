@@ -13,7 +13,7 @@ $env:UNIS_SCREENSHOT_DIR = (Join-Path $PWD 'target\appearance-screens-test')
 cargo test -p unis-ui --locked render_appearance_screenshots -- --ignored --nocapture
 ```
 
-Review the resulting PNGs before replacing committed baselines. They cover the top navigation and Settings page in Chinese and English, 100/125/150/200% scale, custom colors, reset preservation, high contrast, reduced and off motion, the base-tone preview cards, the Windows 10 solid fallback, the UI state reported when the snapshot exposes real Mica support, the installed list, and the System components tab. Because the Windows snapshots are injected, these images verify the settings UI and capability/fallback presentation, not that DWM attached a live Mica backdrop. The ignored machine test `unis_platform::appearance::tests::reads_real_system_appearance` covers real-system signal reads; checking the actual backdrop still requires running unis on supported Windows 11 hardware.
+Review the resulting PNG images before replacing committed baselines. They cover the top navigation and Settings page in Chinese and English, 100/125/150/200% scale, custom colors, reset preservation, high contrast, reduced and off motion, the base-tone preview cards, the Windows 10 solid fallback, the UI state reported when the snapshot exposes real Mica support, the installed list, and the System components tab. Because the Windows snapshots are injected, these images verify the settings UI and capability/fallback presentation, not that DWM attached a live Mica backdrop. The ignored machine test `unis_platform::appearance::tests::reads_real_system_appearance` covers real-system signal reads; checking the actual backdrop still requires running unis on supported Windows 11 hardware.
 
 ## Current fields
 
