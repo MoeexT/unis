@@ -1,0 +1,158 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    name: check · build · smoke
+    runs-on: windows-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: install unzip
+        shell: pwsh
+        run: choco install unzip --version 6.0 -y --no-progress
+      - name: install typos
+        uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: typos-cli
+      - name: install cargo-audit
+        uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: cargo-audit
+      - name: install cargo-deny
+        uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: cargo-deny
+      - name: install Inno Setup
+        uses: ./.github/actions/install-inno-setup
+      - name: verify tag matches workspace version
+        id: version
+        shell: pwsh
+        run: |
+          $manifest = Get-Content -LiteralPath Cargo.toml -Raw
+          $match = [regex]::Match(
+              $manifest,
+              '(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"'
+          )
+          if (-not $match.Success) {
+              throw 'Unable to read the workspace version from Cargo.toml.'
+          }
+          $version = $match.Groups[1].Value
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+              $expectedTag = "v$version"
+              if ($env:GITHUB_REF_NAME -ne $expectedTag) {
+                  throw "Tag $($env:GITHUB_REF_NAME) does not match workspace version $version (expected $expectedTag)."
+              }
+          }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Output "Packaging unis $version."
+      - name: fmt
+        run: cargo fmt --all --check
+      - name: typos
+        run: typos
+      - name: clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: test
+        run: cargo test --locked --workspace
+      - name: audit
+        run: cargo audit
+      - name: deny
+        run: cargo deny check
+      - name: build release package
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-release.ps1 -OutputDir dist\release
+      - name: verify release artifacts
+        shell: pwsh
+        env:
+          APP_VERSION: ${{ steps.version.outputs.version }}
+        run: pwsh -NoProfile -File scripts\verify-release.ps1 -Version $env:APP_VERSION -Directory dist\release
+      - name: run synthetic performance check
+        run: >-
+          cargo run --release --locked -p unis-app --example perf --
+          --unis-exe target\release\unis.exe
+          --output target\perf-report.json
+      - name: check performance budgets
+        shell: powershell
+        run: >-
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\check-perf.ps1
+          -ReportPath target\perf-report.json
+          -SummaryPath $env:GITHUB_STEP_SUMMARY
+      - name: run install smoke
+        shell: powershell
+        env:
+          APP_VERSION: ${{ steps.version.outputs.version }}
+          UNIS_DISPOSABLE_MACHINE: '1'
+        run: >-
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\smoke-install.ps1
+          -SetupPath "dist\release\unis-${env:APP_VERSION}-x64-setup.exe"
+          -PortablePath "dist\release\unis-${env:APP_VERSION}-x64.exe"
+      - name: generate release notes
+        shell: pwsh
+        env:
+          APP_VERSION: ${{ steps.version.outputs.version }}
+        run: pwsh -NoProfile -File scripts\release-notes.ps1 -Version $env:APP_VERSION -OutputPath dist\release\RELEASE_NOTES.md
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unis-${{ steps.version.outputs.version }}-x64
+          path: dist/release/*
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: publish GitHub release
+    needs: package
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unis-${{ needs.package.outputs.version }}-x64
+          path: dist\release
+      - name: verify downloaded artifacts
+        shell: pwsh
+        env:
+          APP_VERSION: ${{ needs.package.outputs.version }}
+        run: pwsh -NoProfile -File scripts\verify-release.ps1 -Version $env:APP_VERSION -Directory dist\release
+      - name: publish GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP_VERSION: ${{ needs.package.outputs.version }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $notes = 'dist\release\RELEASE_NOTES.md'
+          if (-not (Test-Path -LiteralPath $notes -PathType Leaf)) {
+              throw "Release notes are missing: $notes"
+          }
+          & gh release create $env:RELEASE_TAG `
+              "dist\release\unis-$($env:APP_VERSION)-x64.exe" `
+              "dist\release\unis-$($env:APP_VERSION)-x64-setup.exe" `
+              "dist\release\LICENSE" `
+              "dist\release\SHA256SUMS.txt" `
+              --verify-tag `
+              --title "unis $($env:APP_VERSION)" `
+              --notes-file $notes
+          if ($LASTEXITCODE -ne 0) {
+              throw "gh release create failed with exit code $LASTEXITCODE."
+          }

@@ -1,0 +1,37 @@
+name: Install Inno Setup
+description: Install the pinned Inno Setup 6.7.4 compiler for packaging and smoke tests.
+
+runs:
+  using: composite
+  steps:
+    - name: Install Inno Setup 6.7.4
+      shell: pwsh
+      run: |
+        $version = '6.7.4'
+        $expectedSha256 = 'a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c'
+        $url = 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe'
+        $installer = Join-Path $env:RUNNER_TEMP "innosetup-$version.exe"
+
+        Invoke-WebRequest -Uri $url -OutFile $installer
+
+        $actualSha256 = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actualSha256 -ne $expectedSha256) {
+            throw "Inno Setup $version checksum mismatch: $actualSha256"
+        }
+
+        $signature = Get-AuthenticodeSignature -LiteralPath $installer
+        if ($signature.Status -ne 'Valid') {
+            throw "Inno Setup $version signature is not valid: $($signature.Status)"
+        }
+        if ($signature.SignerCertificate.Subject -notlike '*O=Pyrsys B.V.*') {
+            throw "Inno Setup $version was signed by an unexpected publisher: $($signature.SignerCertificate.Subject)"
+        }
+
+        $process = Start-Process -FilePath $installer `
+            -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-') `
+            -Wait -PassThru
+        if ($process.ExitCode -ne 0) {
+            throw "Inno Setup $version installation failed with exit code $($process.ExitCode)."
+        }
+
+        Write-Output "Inno Setup $version installed."
