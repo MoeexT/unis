@@ -9,6 +9,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     progress::Progress,
+    spinner::Spinner,
     v_flex,
 };
 use gpui_kit::*;
@@ -31,11 +32,48 @@ pub fn action_button(id: &'static str, label: impl Into<SharedString>, tone: Act
     let button = Button::new(id).small().label(label.into());
     match tone {
         ActionTone::Primary => button.primary(),
-        ActionTone::Secondary => button.outline(),
+        ActionTone::Secondary => button.secondary(),
         ActionTone::Quiet => button.ghost(),
         ActionTone::Warning => button.warning(),
         ActionTone::Danger => button.danger(),
     }
+}
+
+/// Shared loading indicator; the toolkit stops its rotation under reduced
+/// motion, leaving a clear static activity icon next to the task copy.
+pub fn loading_spinner(size: Pixels, color: Hsla) -> Spinner {
+    Spinner::new().with_size(size).color(color)
+}
+
+/// Centered loading state with an animated indicator.
+pub fn loading_state_view(
+    color: Hsla,
+    tokens: &theme::Tokens,
+    title: impl Into<SharedString>,
+    body: impl Into<SharedString>,
+) -> Div {
+    v_flex()
+        .flex_1()
+        .size_full()
+        .items_center()
+        .justify_center()
+        .gap(metrics::SPACE_2)
+        .px(metrics::SPACE_6)
+        .child(loading_spinner(metrics::ICON_XL, color))
+        .child(
+            div()
+                .text_size(metrics::FONT_LG)
+                .font_semibold()
+                .child(title.into()),
+        )
+        .child(
+            div()
+                .max_w(px(440.))
+                .text_center()
+                .text_size(metrics::FONT_MD)
+                .text_color(tokens.text_muted)
+                .child(body.into()),
+        )
 }
 
 /// Icon used for a notice or outcome tone, together with its semantic color.

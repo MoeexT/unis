@@ -1,17 +1,20 @@
 //! Installed-application list, search, sorting, and details view.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::StyledExt as _;
+use gpui_kit::base::{Radio as BaseRadio, Tab, Tabs};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, FocusTrapElement as _, Icon, SelectionKey, Sizable as _,
-    TITLE_BAR_HEIGHT, Theme, ThemeMode, TitleBar,
+    TITLE_BAR_HEIGHT, TitleBar,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     clipboard::Clipboard,
+    color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState},
     h_flex,
     input::{Input, InputEvent, InputState},
     radio::Radio,
@@ -28,28 +31,47 @@ use unis_app::{
     RestorePlan, RestoreReport, describe_uninstall_command,
 };
 use unis_core::{
-    AppFilter, AppLanguage, AppSortKey, AppSource, BackupSummary, ColumnWidths, ExitOutcome,
-    INSTALL_DATE_COLUMN_MAX_WIDTH, INSTALL_DATE_COLUMN_MIN_WIDTH, InstallScope, InstalledApp,
-    JobState, NAME_COLUMN_MAX_WIDTH, NAME_COLUMN_MIN_WIDTH, PUBLISHER_COLUMN_MAX_WIDTH,
-    PUBLISHER_COLUMN_MIN_WIDTH, SIZE_COLUMN_MAX_WIDTH, SIZE_COLUMN_MIN_WIDTH, SortDirection,
-    SortSpec, ThemePreference, UiSettings, UninstallMode, UninstallPlan, UninstallResult,
-    VERSION_COLUMN_MAX_WIDTH, VERSION_COLUMN_MIN_WIDTH, query_app_indices,
+    AccentPreference, AccentPreset, AppCategory, AppFilter, AppLanguage, AppSortKey, AppSource,
+    AppearanceSettings, BackupSummary, BasePalettePreference, ColumnWidths, EffectiveMotion,
+    EffectiveWindowMaterial, ExitOutcome, INSTALL_DATE_COLUMN_MAX_WIDTH,
+    INSTALL_DATE_COLUMN_MIN_WIDTH, InstallScope, InstalledApp, JobState, MaterialUnavailableReason,
+    MotionPreference, NAME_COLUMN_MAX_WIDTH, NAME_COLUMN_MIN_WIDTH, PUBLISHER_COLUMN_MAX_WIDTH,
+    PUBLISHER_COLUMN_MIN_WIDTH, Palette, ResolvedAppearance, SIZE_COLUMN_MAX_WIDTH,
+    SIZE_COLUMN_MIN_WIDTH, SortDirection, SortSpec, SystemAppearance, ThemePreference, UiSettings,
+    UninstallMode, UninstallPlan, UninstallResult, VERSION_COLUMN_MAX_WIDTH,
+    VERSION_COLUMN_MIN_WIDTH, WindowMaterialPreference, mica_unavailable_reason, query_app_indices,
 };
 
 use crate::actions::{AppActions, ScanActionError, SystemActions, UninstallProgress};
 use crate::components::{
-    ActionTone, action_button, app_icon, disclosure_toggle, fact_line, flag_badge, notice_panel,
-    notice_presentation, pane_heading, pill, progress_meter, state_icon, state_view,
+    ActionTone, action_button, app_icon, disclosure_toggle, fact_line, flag_badge, loading_spinner,
+    loading_state_view, notice_panel, notice_presentation, pane_heading, pill, progress_meter,
+    state_icon, state_view,
 };
 use crate::format::{format_install_date, format_size_bytes, format_size_kb};
 use crate::i18n::{Locale, Strings};
 use crate::leftover::{LeftoverPreviewView, target_label};
+use crate::row_motion::{self, RowFrame};
+use crate::scroll_motion::SmoothScroll;
 use crate::task::{
     CancelEffect, NoticeTone, ScanRetry, TaskBoard, TaskOutcome, TaskOutcomeAction, TaskStage,
 };
 use crate::theme::{self, metrics};
 
-actions!(unis_inventory, [FocusSearch, CloseModal, UninstallSelected]);
+actions!(
+    unis_inventory,
+    [
+        FocusSearch,
+        CloseModal,
+        UninstallSelected,
+        NextPage,
+        PreviousPage,
+        ShowSoftware,
+        ShowSystemComponents,
+        ShowUpdates,
+        ShowSettings
+    ]
+);
 
 /// Background source for the installed-application snapshot.
 pub trait InventorySource: Send + Sync + 'static {
@@ -114,6 +136,36 @@ impl SettingsBackend for SystemSettingsBackend {
     }
 }
 
+/// Background source for current Windows appearance and capability state.
+pub trait AppearanceSource: Send + Sync + 'static {
+    fn snapshot(&self) -> SystemAppearance;
+}
+
+/// Reads Windows state through the application layer, never on the UI thread.
+pub struct SystemAppearanceSource;
+
+impl AppearanceSource for SystemAppearanceSource {
+    fn snapshot(&self) -> SystemAppearance {
+        unis_app::system_appearance()
+    }
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct FixedAppearanceSource(SystemAppearance);
+
+#[cfg(test)]
+impl AppearanceSource for FixedAppearanceSource {
+    fn snapshot(&self) -> SystemAppearance {
+        self.0
+    }
+}
+
+struct ViewBackends {
+    settings: Arc<dyn SettingsBackend>,
+    appearance: Arc<dyn AppearanceSource>,
+}
+
 #[cfg(test)]
 struct NoopSettingsBackend;
 
@@ -140,6 +192,11 @@ pub struct InventoryView {
     settings_backend: Arc<dyn SettingsBackend>,
     settings_revision: u64,
     settings_error: Option<SettingsError>,
+    system_appearance: SystemAppearance,
+    resolved_appearance: ResolvedAppearance,
+    appearance_source: Arc<dyn AppearanceSource>,
+    base_picker: Entity<ColorPickerState>,
+    accent_picker: Entity<ColorPickerState>,
     source: Arc<dyn InventorySource>,
     icon_source: Arc<dyn IconSource>,
     actions: Arc<dyn AppActions>,
@@ -148,6 +205,9 @@ pub struct InventoryView {
     column_resize: Option<LiveColumnResize>,
     snapshot: Option<Arc<[InstalledApp]>>,
     icons: Arc<BTreeMap<String, Arc<RenderImage>>>,
+    page: InventoryPage,
+    page_selection: HashMap<InventoryPage, String>,
+    page_motion: Option<PageMotion>,
     filter: AppFilter,
     selected_id: Option<String>,
     loading: bool,
@@ -160,15 +220,74 @@ pub struct InventoryView {
     tasks: TaskBoard,
     detached_review: Option<DetachedReview>,
     modal: Option<Modal>,
+    modal_motion: Option<ModalMotion>,
+    modal_scroll: ScrollHandle,
+    settings_scroll: ScrollHandle,
+    #[cfg(test)]
+    capture_viewport: Option<Size<Pixels>>,
+    table_exits: Vec<TableRowExit>,
+    page_focus: FocusHandle,
     modal_focus: FocusHandle,
     task_focus: FocusHandle,
+    task_details_generation: u64,
     _load_task: Option<Task<()>>,
     _icon_task: Option<Task<()>>,
     _flow_task: Option<Task<()>>,
     _backup_task: Option<Task<()>>,
     _settings_load_task: Option<Task<()>>,
     _settings_save_task: Option<Task<()>>,
+    _appearance_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+enum InventoryPage {
+    #[default]
+    Software,
+    SystemComponents,
+    Updates,
+    Settings,
+}
+
+impl InventoryPage {
+    const ALL: [Self; 4] = [
+        Self::Software,
+        Self::SystemComponents,
+        Self::Updates,
+        Self::Settings,
+    ];
+
+    fn category(self) -> Option<AppCategory> {
+        match self {
+            Self::Software => Some(AppCategory::Software),
+            Self::SystemComponents => Some(AppCategory::SystemComponents),
+            Self::Updates => Some(AppCategory::Updates),
+            Self::Settings => None,
+        }
+    }
+
+    fn index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|page| *page == self)
+            .unwrap_or_default()
+    }
+
+    fn step(self, backwards: bool) -> Self {
+        let index = self.index();
+        let next = if backwards {
+            (index + Self::ALL.len() - 1) % Self::ALL.len()
+        } else {
+            (index + 1) % Self::ALL.len()
+        };
+        Self::ALL[next]
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PageMotion {
+    started_at: Instant,
+    direction: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -281,7 +400,6 @@ fn scan_for_rescan(
 }
 
 enum Modal {
-    Settings,
     ScanInput {
         input: Entity<InputState>,
         error: Option<String>,
@@ -328,6 +446,38 @@ enum Modal {
     },
 }
 
+fn modal_motion_key(modal: &Modal) -> &'static str {
+    match modal {
+        Modal::ScanInput { .. } => "scan-input",
+        Modal::UninstallConfirm { .. } => "uninstall-confirm",
+        Modal::Busy { .. } => "busy",
+        Modal::Notice { .. } => "notice",
+        Modal::Leftovers { .. } => "leftovers",
+        Modal::CleanupConfirm { .. } => "cleanup-confirm",
+        Modal::Backups { .. } => "backups",
+        Modal::RestoreConfirm { .. } => "restore-confirm",
+        Modal::DeleteBackupConfirm { .. } => "delete-backup-confirm",
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ModalMotion {
+    kind: &'static str,
+    opened_at: Instant,
+    replaced_at: Option<Instant>,
+    content_fade: Duration,
+    spec: theme::MotionSpec,
+}
+
+#[derive(Clone)]
+struct TableRowExit {
+    app: InstalledApp,
+    selected: bool,
+    top: Pixels,
+    scroll_offset: Pixels,
+    removed_at: Instant,
+}
+
 enum UninstallFlowEvent {
     Progress(UninstallProgress),
     Finished {
@@ -356,7 +506,10 @@ impl InventoryView {
             Arc::new(SystemIconSource),
             Arc::new(SystemActions),
             Locale::preferred(),
-            Arc::new(SystemSettingsBackend),
+            ViewBackends {
+                settings: Arc::new(SystemSettingsBackend),
+                appearance: Arc::new(SystemAppearanceSource),
+            },
         )
     }
 
@@ -394,7 +547,10 @@ impl InventoryView {
             icon_source,
             actions,
             locale,
-            Arc::new(NoopSettingsBackend),
+            ViewBackends {
+                settings: Arc::new(NoopSettingsBackend),
+                appearance: Arc::new(FixedAppearanceSource::default()),
+            },
         )
     }
 
@@ -415,7 +571,35 @@ impl InventoryView {
             icon_source,
             actions,
             locale,
-            settings_backend,
+            ViewBackends {
+                settings: settings_backend,
+                appearance: Arc::new(FixedAppearanceSource::default()),
+            },
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_settings_and_appearance(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        source: Arc<dyn InventorySource>,
+        icon_source: Arc<dyn IconSource>,
+        actions: Arc<dyn AppActions>,
+        locale: Locale,
+        settings_backend: Arc<dyn SettingsBackend>,
+        appearance_source: Arc<dyn AppearanceSource>,
+    ) -> Self {
+        Self::build(
+            window,
+            cx,
+            source,
+            icon_source,
+            actions,
+            locale,
+            ViewBackends {
+                settings: settings_backend,
+                appearance: appearance_source,
+            },
         )
     }
 
@@ -426,8 +610,12 @@ impl InventoryView {
         icon_source: Arc<dyn IconSource>,
         actions: Arc<dyn AppActions>,
         locale: Locale,
-        settings_backend: Arc<dyn SettingsBackend>,
+        backends: ViewBackends,
     ) -> Self {
+        let ViewBackends {
+            settings: settings_backend,
+            appearance: appearance_source,
+        } = backends;
         let default_locale = locale;
         let settings = UiSettings::default();
         let strings = locale.strings();
@@ -437,12 +625,50 @@ impl InventoryView {
             let mut delegate = AppTable::new(locale);
             delegate.set_column_widths(settings.column_widths);
             TableState::new(delegate, window, cx)
-                .sortable(true)
+                .sortable(false)
                 .col_movable(false)
                 .col_resizable(true)
         });
         let modal_focus = cx.focus_handle();
         let task_focus = cx.focus_handle();
+        let page_focus = cx.focus_handle();
+        let initial_system = SystemAppearance::default();
+        let initial_appearance = settings.appearance().resolve(&initial_system);
+        let base_picker = cx.new(|cx| {
+            ColorPickerState::new(window, cx)
+                .default_value(theme::color(settings.base_palette.seed().rgb()))
+        });
+        let accent_picker = cx.new(|cx| {
+            ColorPickerState::new(window, cx).default_value(theme::color(
+                settings.accent.seed(initial_system.accent).rgb(),
+            ))
+        });
+        let base_picker_subscription = cx.subscribe_in(
+            &base_picker,
+            window,
+            |this: &mut Self, _picker, event: &ColorPickerEvent, window, cx| {
+                if let ColorPickerEvent::Change(Some(value)) = event {
+                    this.set_base_palette_preference(
+                        BasePalettePreference::Custom(theme::color_hex(*value)),
+                        window,
+                        cx,
+                    );
+                }
+            },
+        );
+        let accent_picker_subscription = cx.subscribe_in(
+            &accent_picker,
+            window,
+            |this: &mut Self, _picker, event: &ColorPickerEvent, window, cx| {
+                if let ColorPickerEvent::Change(Some(value)) = event {
+                    this.set_accent_preference(
+                        AccentPreference::Custom(theme::color_hex(*value)),
+                        window,
+                        cx,
+                    );
+                }
+            },
+        );
 
         let search_subscription = cx.subscribe_in(
             &search,
@@ -474,10 +700,12 @@ impl InventoryView {
                         .delegate()
                         .app_id_at(*row)
                         .map(str::to_string);
+                    this.sync_delegate_selection(cx);
                     cx.notify();
                 }
                 TableEvent::ClearSelection => {
                     this.selected_id = None;
+                    this.sync_delegate_selection(cx);
                     cx.notify();
                 }
                 TableEvent::ColumnWidthsChanged(widths) => {
@@ -492,12 +720,6 @@ impl InventoryView {
                 this.reconcile_live_column_resize(&table, cx);
             },
         );
-        let appearance_subscription = cx.observe_window_appearance(window, |this, window, cx| {
-            if this.settings.theme == ThemePreference::System {
-                apply_theme_preference(ThemePreference::System, Some(window), cx);
-                cx.notify();
-            }
-        });
         let bounds_subscription = cx.observe_window_bounds(window, |this, window, cx| {
             this.update_column_fit(window, cx);
         });
@@ -509,6 +731,11 @@ impl InventoryView {
             settings_backend,
             settings_revision: 0,
             settings_error: None,
+            system_appearance: initial_system,
+            resolved_appearance: initial_appearance,
+            appearance_source,
+            base_picker,
+            accent_picker,
             source,
             icon_source,
             actions,
@@ -517,6 +744,9 @@ impl InventoryView {
             column_resize: None,
             snapshot: None,
             icons: Arc::new(BTreeMap::new()),
+            page: InventoryPage::Software,
+            page_selection: HashMap::new(),
+            page_motion: None,
             filter: AppFilter::new(),
             selected_id: None,
             loading: false,
@@ -529,23 +759,35 @@ impl InventoryView {
             tasks: TaskBoard::default(),
             detached_review: None,
             modal: None,
+            modal_motion: None,
+            modal_scroll: ScrollHandle::new(),
+            settings_scroll: ScrollHandle::new(),
+            #[cfg(test)]
+            capture_viewport: None,
+            table_exits: Vec::new(),
+            page_focus,
             modal_focus,
             task_focus,
+            task_details_generation: 0,
             _load_task: None,
             _icon_task: None,
             _flow_task: None,
             _backup_task: None,
             _settings_load_task: None,
             _settings_save_task: None,
+            _appearance_task: None,
             _subscriptions: vec![
                 search_subscription,
                 table_subscription,
                 table_resize_observation,
-                appearance_subscription,
+                base_picker_subscription,
+                accent_picker_subscription,
                 bounds_subscription,
             ],
         };
         view.update_column_fit(window, cx);
+        view.apply_resolved_appearance(window, cx);
+        view.start_appearance_watch(window, cx);
         view.load_settings(window, cx);
         view.reload(cx);
         view.refresh_backups(cx);
@@ -618,11 +860,29 @@ impl InventoryView {
     fn apply_snapshot(&mut self, snapshot: Arc<[InstalledApp]>, cx: &mut Context<Self>) {
         let previous_id = self.selected_id.clone();
         let filter = self.filter.clone();
+        let motion = theme::motion_spec(theme::effective_motion(cx));
+        let now = cx.background_executor().now();
+        let (visible_before, scroll_offset) = {
+            let table = self.table.read(cx);
+            (
+                table.delegate().visible_rows_snapshot(),
+                table
+                    .vertical_scroll_handle
+                    .0
+                    .borrow()
+                    .base_handle
+                    .offset()
+                    .y,
+            )
+        };
         self.snapshot = Some(snapshot.clone());
         self.table.update(cx, |table, cx| {
-            table
-                .delegate_mut()
-                .replace_snapshot(snapshot.clone(), filter);
+            table.delegate_mut().replace_snapshot_with_motion(
+                snapshot.clone(),
+                filter,
+                motion,
+                now,
+            );
             table.refresh(cx);
             let target = previous_id
                 .as_deref()
@@ -633,6 +893,7 @@ impl InventoryView {
                 None => table.clear_selection(cx),
             }
         });
+        self.record_table_exits(visible_before, scroll_offset, motion, now, cx);
         self.normalize_selection(cx);
         self.reload_icons(snapshot, cx);
         cx.notify();
@@ -674,11 +935,82 @@ impl InventoryView {
 
     fn rebuild_rows(&mut self, cx: &mut Context<Self>) {
         let filter = self.filter.clone();
+        let preferred_id = self.selected_id.clone();
+        let motion = theme::motion_spec(theme::effective_motion(cx));
+        let now = cx.background_executor().now();
+        let (visible_before, scroll_offset) = {
+            let table = self.table.read(cx);
+            (
+                table.delegate().visible_rows_snapshot(),
+                table
+                    .vertical_scroll_handle
+                    .0
+                    .borrow()
+                    .base_handle
+                    .offset()
+                    .y,
+            )
+        };
         self.table.update(cx, |table, cx| {
-            table.delegate_mut().set_filter(filter);
+            table
+                .delegate_mut()
+                .set_filter_with_motion(filter, motion, now);
             table.refresh(cx);
+            let target = preferred_id
+                .as_deref()
+                .and_then(|id| table.delegate().row_of_id(id))
+                .or_else(|| (table.delegate().rows_count(cx) > 0).then_some(0));
+            match target {
+                Some(row) => table.set_selected_row(row, cx),
+                None => table.clear_selection(cx),
+            }
         });
+        self.record_table_exits(visible_before, scroll_offset, motion, now, cx);
         self.normalize_selection(cx);
+    }
+
+    fn record_table_exits(
+        &mut self,
+        previous_visible: Vec<(usize, InstalledApp)>,
+        scroll_offset: Pixels,
+        motion: theme::MotionSpec,
+        now: Instant,
+        cx: &mut Context<Self>,
+    ) {
+        if motion.row_fade.is_zero() {
+            self.table_exits.clear();
+            return;
+        }
+        self.table_exits
+            .retain(|exit| now.saturating_duration_since(exit.removed_at) < motion.row_fade);
+        if previous_visible.is_empty() {
+            return;
+        }
+        let current_ids = {
+            let table = self.table.read(cx);
+            let delegate = table.delegate();
+            (0..delegate.rows_count(cx))
+                .filter_map(|row| delegate.app_id_at(row))
+                .map(str::to_string)
+                .collect::<std::collections::HashSet<_>>()
+        };
+        for (row, app) in previous_visible {
+            self.table_exits.retain(|exit| exit.app.id != app.id);
+            if current_ids.contains(&app.id) {
+                continue;
+            }
+            let top = metrics::TABLE_HEADER_HEIGHT
+                + px(row as f32 * f32::from(metrics::TABLE_ROW_HEIGHT))
+                + scroll_offset;
+            let selected = self.selected_id.as_deref() == Some(app.id.as_str());
+            self.table_exits.push(TableRowExit {
+                selected,
+                app,
+                top,
+                scroll_offset,
+                removed_at: now,
+            });
+        }
     }
 
     fn normalize_selection(&mut self, cx: &mut Context<Self>) {
@@ -697,6 +1029,17 @@ impl InventoryView {
                 .and_then(|row| table.delegate().app_id_at(row))
                 .map(str::to_string)
         };
+        self.sync_delegate_selection(cx);
+    }
+
+    fn sync_delegate_selection(&mut self, cx: &mut Context<Self>) {
+        let selected = self.selected_id.clone();
+        self.table.update(cx, |table, cx| {
+            if table.delegate().selected_id != selected {
+                table.delegate_mut().selected_id = selected;
+                cx.notify();
+            }
+        });
     }
 
     fn load_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -728,6 +1071,49 @@ impl InventoryView {
         }));
     }
 
+    fn start_appearance_watch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let source = self.appearance_source.clone();
+        self._appearance_task = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                let source = source.clone();
+                let snapshot = cx
+                    .background_executor()
+                    .spawn(async move { source.snapshot() })
+                    .await;
+                let alive = this.update_in(cx, |view, window, cx| {
+                    if view.system_appearance != snapshot {
+                        view.system_appearance = snapshot;
+                        view.apply_resolved_appearance(window, cx);
+                        view.sync_color_pickers(window, cx);
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(150))
+                    .await;
+            }
+        }));
+    }
+
+    fn apply_resolved_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.resolved_appearance = self.settings.appearance().resolve(&self.system_appearance);
+        theme::apply_appearance(&self.resolved_appearance, Some(window), cx);
+    }
+
+    fn sync_color_pickers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let base = self.settings.base_palette.seed();
+        let accent = self.settings.accent.seed(self.system_appearance.accent);
+        self.base_picker.update(cx, |picker, cx| {
+            picker.set_value(theme::color(base.rgb()), window, cx);
+        });
+        self.accent_picker.update(cx, |picker, cx| {
+            picker.set_value(theme::color(accent.rgb()), window, cx);
+        });
+    }
+
     fn apply_settings(
         &mut self,
         settings: UiSettings,
@@ -739,16 +1125,11 @@ impl InventoryView {
             .language
             .map(Locale::from)
             .unwrap_or(self.default_locale);
-        let filter_changed =
-            self.settings.include_system_and_updates != settings.include_system_and_updates;
         let widths_changed = self.settings.column_widths != settings.column_widths;
         self.settings = settings;
         self.update_locale(locale, window, cx);
-        apply_theme_preference(self.settings.theme, Some(window), cx);
-        self.filter.include_system_and_updates = self.settings.include_system_and_updates;
-        if filter_changed {
-            self.rebuild_rows(cx);
-        }
+        self.apply_resolved_appearance(window, cx);
+        self.sync_color_pickers(window, cx);
         if widths_changed {
             let widths = self.settings.column_widths;
             self.table.update(cx, |table, cx| {
@@ -806,20 +1187,78 @@ impl InventoryView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.settings.theme = theme;
-        apply_theme_preference(theme, Some(window), cx);
+        let mut appearance = self.settings.appearance();
+        appearance.theme = theme;
+        self.set_appearance_preference(appearance, window, cx);
+    }
+
+    fn set_base_palette_preference(
+        &mut self,
+        base_palette: BasePalettePreference,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut appearance = self.settings.appearance();
+        appearance.base_palette = base_palette;
+        self.set_appearance_preference(appearance, window, cx);
+    }
+
+    fn set_accent_preference(
+        &mut self,
+        accent: AccentPreference,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut appearance = self.settings.appearance();
+        appearance.accent = accent;
+        self.set_appearance_preference(appearance, window, cx);
+    }
+
+    fn set_material_preference(
+        &mut self,
+        material: WindowMaterialPreference,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut appearance = self.settings.appearance();
+        appearance.material = material;
+        self.set_appearance_preference(appearance, window, cx);
+    }
+
+    fn set_motion_preference(
+        &mut self,
+        motion: MotionPreference,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut appearance = self.settings.appearance();
+        appearance.motion = motion;
+        self.set_appearance_preference(appearance, window, cx);
+    }
+
+    fn set_appearance_preference(
+        &mut self,
+        appearance: AppearanceSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.appearance() == appearance {
+            return;
+        }
+        self.settings.set_appearance(appearance);
+        self.apply_resolved_appearance(window, cx);
+        self.sync_color_pickers(window, cx);
         self.note_settings_changed(cx);
     }
 
-    fn set_include_system_and_updates(&mut self, checked: bool, cx: &mut Context<Self>) {
-        if self.filter.include_system_and_updates == checked
-            && self.settings.include_system_and_updates == checked
-        {
+    fn reset_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let defaults = AppearanceSettings::default();
+        if self.settings.appearance() == defaults {
             return;
         }
-        self.filter.include_system_and_updates = checked;
-        self.settings.include_system_and_updates = checked;
-        self.rebuild_rows(cx);
+        self.settings.set_appearance(defaults);
+        self.apply_resolved_appearance(window, cx);
+        self.sync_color_pickers(window, cx);
         self.note_settings_changed(cx);
     }
 
@@ -1020,19 +1459,10 @@ impl InventoryView {
 
     fn clear_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.filter.query.clear();
-        let include_changed =
-            self.filter.include_system_and_updates || self.settings.include_system_and_updates;
-        self.filter.include_system_and_updates = false;
-        if include_changed {
-            self.settings.include_system_and_updates = false;
-        }
         self.search.update(cx, |input, cx| {
             input.set_value("", window, cx);
         });
         self.rebuild_rows(cx);
-        if include_changed {
-            self.note_settings_changed(cx);
-        }
         self.search.update(cx, |input, cx| {
             input.focus(window, cx);
         });
@@ -1046,13 +1476,44 @@ impl InventoryView {
         cx.notify();
     }
 
-    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.modal.is_some() {
+    fn select_page(&mut self, page: InventoryPage, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page == page {
             return;
         }
-        self.modal = Some(Modal::Settings);
-        self.modal_focus.focus(window, cx);
+        let content_focused = self.search.read(cx).focus_handle(cx).is_focused(window)
+            || self.table.read(cx).focus_handle(cx).is_focused(window);
+        let previous = self.page;
+        if previous.category().is_some()
+            && let Some(selected) = &self.selected_id
+        {
+            self.page_selection.insert(previous, selected.clone());
+        }
+        let preferred = self.page_selection.get(&page).cloned();
+        let direction = (page.index() as f32 - previous.index() as f32).signum();
+        let spec = theme::motion_spec(theme::effective_motion(cx));
+        let now = cx.background_executor().now();
+        self.page = page;
+        self.page_motion = (!spec.page_fade.is_zero()).then_some(PageMotion {
+            started_at: now,
+            direction,
+        });
+        if let Some(category) = page.category() {
+            self.filter.category = category;
+            self.selected_id = preferred;
+            self.rebuild_rows(cx);
+        }
+        // The search field and table unmount on the settings page; hand focus
+        // to the page root so shortcuts keep working without stealing focus
+        // from the tab that was just clicked.
+        if page == InventoryPage::Settings && content_focused {
+            self.page_focus.focus(window, cx);
+        }
         cx.notify();
+    }
+
+    fn step_page(&mut self, backwards: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let next = self.page.step(backwards);
+        self.select_page(next, window, cx);
     }
 
     fn cached_leftover_session(&self, rescan: &LeftoverRescan) -> Option<LeftoverPreviewSession> {
@@ -2553,14 +3014,18 @@ impl InventoryView {
         &self,
         strings: &'static Strings,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> impl IntoElement + use<> {
         let tokens = theme::tokens(cx);
         let theme_icon = if cx.theme().is_dark() {
             IconName::Sun
         } else {
             IconName::Moon
         };
-        TitleBar::new().child(
+        let high_contrast_reason = self
+            .resolved_appearance
+            .high_contrast
+            .then_some(strings.settings_high_contrast.as_str());
+        TitleBar::new().bg(tokens.chrome).child(
             h_flex()
                 .flex_1()
                 .items_center()
@@ -2605,24 +3070,22 @@ impl InventoryView {
                             Button::new("theme-toggle")
                                 .ghost()
                                 .small()
-                                .disabled(self.modal.is_some())
+                                .disabled(
+                                    self.modal.is_some()
+                                        || self.resolved_appearance.high_contrast,
+                                )
                                 .icon(theme_icon)
-                                .tooltip(strings.toggle_theme.clone())
-                                .accessibility_label(strings.toggle_theme.clone())
+                                .tooltip(if self.resolved_appearance.high_contrast {
+                                    strings.settings_high_contrast.clone()
+                                } else {
+                                    strings.toggle_theme.clone()
+                                })
+                                .accessibility_label(option_accessibility_label(
+                                    &strings.toggle_theme,
+                                    high_contrast_reason,
+                                ))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.toggle_theme(window, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("open-settings")
-                                .ghost()
-                                .small()
-                                .disabled(self.modal.is_some())
-                                .icon(IconName::Settings)
-                                .tooltip(strings.settings_tooltip.clone())
-                                .accessibility_label(strings.settings.clone())
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_settings(window, cx);
                                 })),
                         ),
                 ),
@@ -2633,7 +3096,7 @@ impl InventoryView {
         &self,
         strings: &'static Strings,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> impl IntoElement + use<> {
         let tokens = theme::tokens(cx);
         let backup_label = match self.backups.items.as_deref() {
             Some(items) if !items.is_empty() => Strings::fill(
@@ -2652,7 +3115,7 @@ impl InventoryView {
             .px(metrics::SPACE_4)
             .border_b_1()
             .border_color(tokens.border)
-            .bg(tokens.surface)
+            .bg(tokens.chrome)
             .child(
                 div()
                     .id("search-container")
@@ -2672,18 +3135,10 @@ impl InventoryView {
                             ),
                     ),
             )
-            .child(
-                Checkbox::new("show-system-and-updates")
-                    .label(strings.show_system_and_updates.clone())
-                    .checked(self.filter.include_system_and_updates)
-                    .on_click(cx.listener(|this, checked, _window, cx| {
-                        this.set_include_system_and_updates(*checked, cx);
-                    })),
-            )
             .child(div().flex_1())
             .child(
                 Button::new("scan-uninstalled")
-                    .outline()
+                    .secondary()
                     .small()
                     .icon(IconName::Sparkles)
                     .label(strings.scan_uninstalled.clone())
@@ -2696,7 +3151,7 @@ impl InventoryView {
             )
             .child(
                 Button::new("open-backups")
-                    .outline()
+                    .secondary()
                     .small()
                     .icon(IconName::ArchiveRestore)
                     .label(backup_label)
@@ -2706,7 +3161,7 @@ impl InventoryView {
             )
             .child(
                 Button::new("refresh-list")
-                    .outline()
+                    .secondary()
                     .small()
                     .icon(IconName::RefreshCw)
                     .label(strings.refresh.clone())
@@ -2719,19 +3174,123 @@ impl InventoryView {
             )
     }
 
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_navigation(
+        &self,
+        strings: &'static Strings,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let tokens = theme::tokens(cx);
+        let entity = cx.entity();
+        let entries = [
+            (
+                InventoryPage::Software,
+                "nav-software",
+                IconName::Package,
+                strings.page_software.clone(),
+            ),
+            (
+                InventoryPage::SystemComponents,
+                "nav-system-components",
+                IconName::Cpu,
+                strings.page_system_components.clone(),
+            ),
+            (
+                InventoryPage::Updates,
+                "nav-updates",
+                IconName::RefreshCw,
+                strings.page_updates.clone(),
+            ),
+            (
+                InventoryPage::Settings,
+                "nav-settings",
+                IconName::Settings,
+                strings.settings.clone(),
+            ),
+        ];
+        let total = entries.len();
+        h_flex()
+            .id("top-navigation")
+            .test_support()
+            .h(metrics::NAVIGATION_HEIGHT)
+            .flex_shrink_0()
+            .items_center()
+            .px(metrics::SPACE_4)
+            .bg(tokens.chrome)
+            .child(
+                Tabs::new("inventory-navigation")
+                    .flex()
+                    .items_center()
+                    .gap(metrics::SPACE_1)
+                    .children(entries.into_iter().enumerate().map(
+                        |(index, (page, id, icon, label))| {
+                            let selected = self.page == page;
+                            let entity = entity.clone();
+                            Tab::new(id)
+                                .selected(selected)
+                                .set_position(index + 1, total)
+                                .accessibility_label(label.clone())
+                                .h(metrics::NAVIGATION_TAB_HEIGHT)
+                                .px(metrics::SPACE_3)
+                                .gap(metrics::SPACE_2)
+                                .rounded(metrics::RADIUS_MD)
+                                .text_size(metrics::FONT_SM)
+                                .font_weight(if selected {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if selected {
+                                    tokens.accent_text
+                                } else {
+                                    tokens.text_muted
+                                })
+                                .when(selected, |this| this.bg(tokens.accent_subtle))
+                                .cursor_pointer()
+                                .hover(move |style| {
+                                    style.bg(if selected {
+                                        tokens.accent_subtle
+                                    } else {
+                                        tokens.hover
+                                    })
+                                })
+                                .focus_visible(|style| style.bg(tokens.accent_subtle))
+                                .on_click(move |_, window, cx| {
+                                    entity.update(cx, |this, cx| {
+                                        this.select_page(page, window, cx);
+                                    });
+                                })
+                                .child(Icon::new(icon).with_size(metrics::ICON_SM).text_color(
+                                    if selected {
+                                        tokens.accent_text
+                                    } else {
+                                        tokens.text_muted
+                                    },
+                                ))
+                                .child(label)
+                        },
+                    )),
+            )
+    }
+
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let strings = self.locale.strings();
         let tokens = theme::tokens(cx);
-        let modal = self.render_modal(strings, cx);
+        let modal = self.render_modal(strings, window, cx);
         let review_strip =
             (self.detached_review.is_some() && self.modal.is_none() && !self.tasks.has_bar())
                 .then(|| self.render_review_strip(strings, cx));
         let task_bar = self
             .tasks
             .has_bar()
-            .then(|| self.render_task_bar(strings, cx));
+            .then(|| self.render_task_bar(strings, window, cx));
+        let toolbar = if self.page.category().is_some() {
+            Some(self.render_toolbar(strings, cx))
+        } else {
+            None
+        };
         v_flex()
             .id("unis-inventory")
+            .track_focus(&self.page_focus)
             .key_context("UnisInventory")
             .test_support()
             .relative()
@@ -2744,18 +3303,49 @@ impl InventoryView {
             .on_action(cx.listener(|this, _: &UninstallSelected, window, cx| {
                 this.uninstall_selected(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &NextPage, window, cx| {
+                if this.modal.is_none() {
+                    this.step_page(false, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &PreviousPage, window, cx| {
+                if this.modal.is_none() {
+                    this.step_page(true, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ShowSoftware, window, cx| {
+                if this.modal.is_none() {
+                    this.select_page(InventoryPage::Software, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ShowSystemComponents, window, cx| {
+                if this.modal.is_none() {
+                    this.select_page(InventoryPage::SystemComponents, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ShowUpdates, window, cx| {
+                if this.modal.is_none() {
+                    this.select_page(InventoryPage::Updates, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ShowSettings, window, cx| {
+                if this.modal.is_none() {
+                    this.select_page(InventoryPage::Settings, window, cx);
+                }
+            }))
             .size_full()
-            .bg(tokens.background)
+            .bg(theme::root_background(&self.resolved_appearance, &tokens))
             .text_color(tokens.text)
             .child(self.render_title_bar(strings, cx))
-            .child(self.render_toolbar(strings, cx))
+            .child(self.render_navigation(strings, cx))
+            .when_some(toolbar, |this, toolbar| this.child(toolbar))
             .child(
                 div()
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .flex()
-                    .child(self.render_content(strings, cx)),
+                    .child(self.render_active_page(strings, window, cx)),
             )
             .when_some(review_strip, |this, strip| this.child(strip))
             .when_some(task_bar, |this, bar| this.child(bar))
@@ -2763,7 +3353,44 @@ impl InventoryView {
             .when_some(modal, |this, modal| this.child(modal))
     }
 
-    fn render_content(&mut self, strings: &'static Strings, cx: &mut Context<Self>) -> AnyElement {
+    fn render_active_page(
+        &mut self,
+        strings: &'static Strings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let content = match self.page {
+            InventoryPage::Settings => self.render_settings_page(strings, cx),
+            _ => self.render_content(strings, window, cx),
+        };
+        let spec = theme::motion_spec(theme::effective_motion(cx));
+        let now = cx.background_executor().now();
+        let Some(motion) = self.page_motion else {
+            return content;
+        };
+        let progress = theme::motion_progress(motion.started_at, now, spec.page_fade);
+        if progress >= 1.0 || spec.page_fade.is_zero() {
+            self.page_motion = None;
+            return content;
+        }
+        theme::request_render_frame(window, cx.entity().entity_id());
+        let eased = theme::ease_out_cubic(progress);
+        v_flex()
+            .size_full()
+            .overflow_hidden()
+            .opacity(theme::entrance_opacity(eased))
+            .relative()
+            .left(spec.page_offset * (1.0 - eased) * motion.direction)
+            .child(content)
+            .into_any_element()
+    }
+
+    fn render_content(
+        &mut self,
+        strings: &'static Strings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let Some(snapshot) = self.snapshot.clone() else {
             return if let Some(error) = self.error.clone() {
                 self.render_error_state(strings, &error, cx)
@@ -2781,7 +3408,7 @@ impl InventoryView {
             .flex_1()
             .min_h_0()
             .w_full()
-            .child(self.render_list_area(strings, cx))
+            .child(self.render_list_area(strings, window, cx))
             .child(self.render_details(strings, cx))
             .into_any_element()
     }
@@ -2789,10 +3416,59 @@ impl InventoryView {
     fn render_list_area(
         &mut self,
         strings: &'static Strings,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let tokens = theme::tokens(cx);
+        let motion = theme::motion_spec(theme::effective_motion(cx));
+        let now = cx.background_executor().now();
+        let view_id = cx.entity().entity_id();
+        self.table.update(cx, |table, _| {
+            table.delegate_mut().begin_render_frame(motion, now);
+        });
+        self.table_exits
+            .retain(|exit| now.saturating_duration_since(exit.removed_at) < motion.row_fade);
+        let scroll_handle = self
+            .table
+            .read(cx)
+            .vertical_scroll_handle
+            .0
+            .borrow()
+            .base_handle
+            .clone();
+        let current_scroll = scroll_handle.offset().y;
+        let column_widths = self
+            .table
+            .read(cx)
+            .delegate()
+            .display_column_widths()
+            .to_array();
+        let exit_elements = self
+            .table_exits
+            .iter()
+            .filter_map(|exit| {
+                let frame = row_motion::leave(motion, exit.removed_at, now);
+                frame.active.then(|| {
+                    let local_top = exit.top - metrics::TABLE_HEADER_HEIGHT
+                        + (current_scroll - exit.scroll_offset);
+                    render_table_row_exit(
+                        exit,
+                        frame.opacity,
+                        local_top,
+                        column_widths,
+                        &self.icons,
+                        strings,
+                        &tokens,
+                        cx,
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        if !exit_elements.is_empty() {
+            theme::request_render_frame(window, view_id);
+        }
         let rows_count = self.table.read(cx).delegate().rows_count(cx);
+        let smooth_scroll = matches!(self.resolved_appearance.motion, EffectiveMotion::Full);
         v_flex()
             .id("list-area")
             .test_support()
@@ -2805,6 +3481,7 @@ impl InventoryView {
             })
             .child(
                 div()
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .w_full()
@@ -2812,11 +3489,29 @@ impl InventoryView {
                         this.child(self.render_no_results(strings, cx))
                     })
                     .when(rows_count > 0, |this| {
-                        this.child(
+                        this.child(SmoothScroll::new(
+                            "inventory-smooth-scroll",
+                            scroll_handle,
                             DataTable::new(&self.table)
-                                .stripe(true)
+                                .with_size(gpui_kit::component::Size::Size(
+                                    metrics::TABLE_ROW_HEIGHT,
+                                ))
+                                .stripe(false)
                                 .bordered(false)
                                 .header_row_height(metrics::TABLE_HEADER_HEIGHT),
+                            smooth_scroll,
+                        ))
+                    })
+                    .when(!exit_elements.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .top(metrics::TABLE_HEADER_HEIGHT)
+                                .left_0()
+                                .right_0()
+                                .bottom_0()
+                                .overflow_hidden()
+                                .children(exit_elements),
                         )
                     }),
             )
@@ -2829,8 +3524,7 @@ impl InventoryView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let tokens = theme::tokens(cx);
-        state_view(
-            IconName::LoaderCircle,
+        loading_state_view(
             tokens.text_muted,
             &tokens,
             strings.loading_title.clone(),
@@ -2935,30 +3629,37 @@ impl InventoryView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let tokens = theme::tokens(cx);
-        state_view(
+        let searching = !self.filter.query.trim().is_empty();
+        let state = state_view(
             IconName::Search,
             tokens.text_muted,
             &tokens,
-            strings.no_results_title.clone(),
-            strings.no_results_body.clone(),
-        )
-        .child(
-            action_button(
-                "clear-filters",
-                strings.clear_filters.clone(),
-                ActionTone::Secondary,
+            if searching {
+                strings.no_results_title.clone()
+            } else {
+                strings.empty_category_title.clone()
+            },
+            if searching {
+                strings.no_results_body.clone()
+            } else {
+                strings.empty_category_body.clone()
+            },
+        );
+        state.when(searching, |this| {
+            this.child(
+                action_button(
+                    "clear-filters",
+                    strings.clear_filters.clone(),
+                    ActionTone::Secondary,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.clear_filters(window, cx);
+                })),
             )
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.clear_filters(window, cx);
-            })),
-        )
+        })
     }
 
-    fn render_details(
-        &mut self,
-        strings: &'static Strings,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn render_details(&mut self, strings: &'static Strings, cx: &mut Context<Self>) -> AnyElement {
         let tokens = theme::tokens(cx);
         let selected = {
             let table = self.table.read(cx);
@@ -2966,6 +3667,19 @@ impl InventoryView {
                 .selected_row()
                 .and_then(|row| table.delegate().app_at(row))
                 .cloned()
+        };
+        let content = match selected {
+            Some(app) => {
+                let animation_id = format!("app-details-enter-{}", app.id);
+                let body = v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(self.render_app_details(strings, &app, cx))
+                    .child(self.render_details_actions(strings, &app, cx));
+                theme::with_entrance(body, animation_id, cx, theme::MOTION_FAST, px(0.))
+            }
+            None => self.render_details_empty(strings, cx).into_any_element(),
         };
         v_flex()
             .id("details-pane")
@@ -2986,16 +3700,8 @@ impl InventoryView {
                     .border_color(tokens.border)
                     .child(pane_heading(strings.details_title.clone(), cx)),
             )
-            .child(match selected {
-                Some(app) => v_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .child(self.render_app_details(strings, &app, cx))
-                    .child(self.render_details_actions(strings, &app, cx))
-                    .into_any_element(),
-                None => self.render_details_empty(strings, cx).into_any_element(),
-            })
+            .child(content)
+            .into_any_element()
     }
 
     fn render_details_empty(
@@ -3231,18 +3937,66 @@ impl InventoryView {
     }
 
     fn render_modal(
-        &self,
+        &mut self,
         strings: &'static Strings,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let modal = self.modal.as_ref()?;
+        let now = cx.background_executor().now();
+        let Some(current) = self.modal.as_ref() else {
+            self.modal_motion = None;
+            return None;
+        };
+        let key = modal_motion_key(current);
+        let view_id = cx.entity().entity_id();
+        let level = self.resolved_appearance.motion;
+        let spec = theme::motion_spec(level);
+        let motion = match self.modal_motion {
+            Some(mut motion) if motion.kind == key => {
+                motion.spec = spec;
+                if motion.replaced_at.is_some() {
+                    motion.content_fade = theme::MOTION_FAST.min(spec.modal_fade);
+                }
+                motion
+            }
+            Some(mut motion) => {
+                motion.kind = key;
+                motion.spec = spec;
+                motion.replaced_at =
+                    (!theme::MOTION_FAST.is_zero() && !spec.modal_fade.is_zero()).then_some(now);
+                motion.content_fade = theme::MOTION_FAST.min(spec.modal_fade);
+                motion
+            }
+            None => ModalMotion {
+                kind: key,
+                opened_at: now,
+                replaced_at: None,
+                content_fade: theme::MOTION_FAST.min(spec.modal_fade),
+                spec,
+            },
+        };
+        self.modal_motion = Some(motion);
+        let open_progress = theme::motion_progress(motion.opened_at, now, motion.spec.modal_fade);
+        let content_progress = match motion.replaced_at {
+            Some(replaced_at) => theme::motion_progress(replaced_at, now, motion.content_fade),
+            None => 1.0,
+        };
+        if open_progress < 1.0 || content_progress < 1.0 {
+            theme::request_render_frame(window, view_id);
+        }
+        let open_eased = theme::ease_out_cubic(open_progress);
+        let opacity = if motion.spec.modal_fade.is_zero() {
+            1.0
+        } else {
+            theme::entrance_opacity(open_eased)
+        };
         let tokens = theme::tokens(cx);
+        let modal = self.modal.as_ref()?;
         let tall_leftover_preview = matches!(
             modal,
             Modal::Leftovers { view, .. } if !view.read(cx).session().preview().is_empty()
         );
         let (width, card): (Pixels, AnyElement) = match modal {
-            Modal::Settings => (px(560.), self.render_settings_modal(strings, &tokens, cx)),
             Modal::ScanInput {
                 input,
                 error,
@@ -3324,59 +4078,110 @@ impl InventoryView {
                 self.render_delete_backup_confirm(backup, strings, &tokens, cx),
             ),
         };
-        Some(
+        let viewport = self.layout_viewport(window);
+        let backdrop_height = f32::from(viewport.height)
+            - f32::from(TITLE_BAR_HEIGHT)
+            - f32::from(self.workspace_footer_height());
+        let content_height = (backdrop_height - 2.0 * f32::from(metrics::SPACE_4)).max(1.0);
+        let available_width = f32::from(viewport.width) - 2.0 * f32::from(metrics::SPACE_4);
+        let card_width = px((f32::from(width)).min(available_width * 0.94).max(1.0));
+        let card_height_limit = px(content_height * 0.92);
+        let content_opacity = match motion.replaced_at {
+            Some(_) if !motion.content_fade.is_zero() => theme::ease_out_cubic(content_progress),
+            _ => 1.0,
+        };
+        let card_content = if content_opacity < 1.0 {
             div()
-                .id("modal-backdrop")
-                .test_support()
-                .track_focus(&self.modal_focus)
-                .key_context("UnisModal")
-                .absolute()
-                .top(TITLE_BAR_HEIGHT)
-                .left_0()
-                .right_0()
-                .bottom(self.workspace_footer_height())
-                .flex()
-                .items_center()
-                .justify_center()
-                .p(metrics::SPACE_4)
-                .bg(tokens.overlay)
-                .occlude()
-                .child(
-                    div()
-                        .id("modal-card")
-                        .test_support()
-                        .w(width)
-                        .max_w(relative(0.94))
-                        .when(tall_leftover_preview, |this| this.h(relative(0.88)))
-                        .max_h(relative(0.92))
-                        .min_h_0()
-                        .overflow_hidden()
-                        .rounded(metrics::RADIUS_LG)
-                        .border_1()
-                        .border_color(tokens.border)
-                        .bg(tokens.surface)
-                        .text_color(tokens.text)
-                        .flex()
-                        .flex_col()
-                        .child(card),
-                )
-                .focus_trap("modal-backdrop", &self.modal_focus)
-                .into_any_element(),
+                .size_full()
+                .opacity(content_opacity)
+                .child(card)
+                .into_any_element()
+        } else {
+            card
+        };
+        let card = div()
+            .id("modal-card")
+            .test_support()
+            .w(card_width)
+            .flex_shrink_0()
+            .when(tall_leftover_preview, |this| {
+                this.h(px(content_height * 0.88))
+            })
+            .max_h(card_height_limit)
+            .min_h_0()
+            .overflow_hidden()
+            .rounded(metrics::RADIUS_LG)
+            .border_1()
+            .border_color(tokens.border)
+            .bg(tokens.surface)
+            .text_color(tokens.text)
+            .flex()
+            .flex_col()
+            .child(card_content);
+        // Full motion reveals the whole card (surface, border, shadow, and
+        // content) inside a centered clip that grows from `modal_scale` to
+        // 100%. GPUI has no subtree transform, so growing the clip keeps the
+        // text sharp and its layout unchanged while still reading as a
+        // short scale-up instead of a hard cut.
+        let reveal = 1.0 - (1.0 - motion.spec.modal_scale) * (1.0 - open_eased);
+        let clip_width = px(f32::from(card_width) * reveal);
+        let offset = motion.spec.modal_offset * (1.0 - open_eased);
+        let card = div()
+            .id("modal-entrance")
+            .test_support()
+            .relative()
+            .top(offset)
+            .w(clip_width)
+            .flex()
+            .justify_center()
+            .rounded(metrics::RADIUS_LG)
+            .bg(tokens.surface)
+            .shadow(theme::modal_shadow(&tokens))
+            .when(reveal < 1.0, |this| this.overflow_hidden())
+            .child(card);
+        let mut backdrop = div()
+            .id("modal-backdrop")
+            .test_support()
+            .track_focus(&self.modal_focus)
+            .key_context("UnisModal")
+            .absolute()
+            .top(TITLE_BAR_HEIGHT)
+            .left_0()
+            .right_0()
+            .bottom(self.workspace_footer_height())
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(metrics::SPACE_4)
+            .bg(tokens.overlay)
+            .occlude()
+            .child(card)
+            .focus_trap("modal-backdrop", &self.modal_focus);
+        if opacity < 1.0 {
+            backdrop = backdrop.opacity(opacity);
+        }
+        Some(backdrop.into_any_element())
+    }
+
+    fn scroll_body(&self, content: AnyElement, tokens: &theme::Tokens) -> AnyElement {
+        modal_scroll_body(
+            content,
+            tokens,
+            self.modal_scroll.clone(),
+            matches!(self.resolved_appearance.motion, EffectiveMotion::Full),
         )
     }
 
-    fn render_settings_modal(
+    fn render_settings_page(
         &self,
         strings: &'static Strings,
-        tokens: &theme::Tokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mut body = v_flex().w_full().gap(metrics::SPACE_4).child(
-            div()
-                .text_size(metrics::FONT_SM)
-                .text_color(tokens.text_muted)
-                .child(strings.settings_intro.clone()),
-        );
+        let tokens = theme::tokens(cx);
+        let mut body = v_flex()
+            .w_full()
+            .max_w(metrics::SETTINGS_CONTENT_WIDTH)
+            .gap(metrics::SPACE_6);
         if let Some(error) = &self.settings_error {
             let template = match error.kind {
                 SettingsErrorKind::Load => &strings.settings_load_error,
@@ -3406,8 +4211,109 @@ impl InventoryView {
                     )),
             );
         }
+        body = body
+            .child(self.render_settings_language(strings, &tokens, cx))
+            .child(self.render_settings_appearance(strings, &tokens, cx))
+            .child(self.render_settings_columns(strings, &tokens, cx));
+        let scroll_handle = self.settings_scroll.clone();
+        let smooth = matches!(self.resolved_appearance.motion, EffectiveMotion::Full);
+        let scroll_body = v_flex()
+            .id("settings-scroll-body")
+            .test_support()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(SmoothScroll::new(
+                "settings-smooth-scroll",
+                self.settings_scroll.clone(),
+                v_flex()
+                    .id("settings-scroll-area")
+                    .size_full()
+                    .track_scroll(&scroll_handle)
+                    .overflow_y_scroll()
+                    .vertical_scrollbar(&scroll_handle)
+                    .items_center()
+                    .px(metrics::SPACE_5)
+                    .py(metrics::SPACE_5)
+                    .child(body.into_any_element()),
+                smooth,
+            ));
+        let header = h_flex()
+            .flex_shrink_0()
+            .w_full()
+            .justify_center()
+            .border_b_1()
+            .border_color(tokens.border)
+            .bg(tokens.surface)
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(metrics::SETTINGS_CONTENT_WIDTH)
+                    .gap(metrics::SPACE_1)
+                    .px(metrics::SPACE_5)
+                    .py(metrics::SPACE_4)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(metrics::SPACE_2)
+                            .child(
+                                Icon::new(IconName::Settings)
+                                    .with_size(metrics::ICON_MD)
+                                    .text_color(tokens.accent),
+                            )
+                            .child(
+                                div()
+                                    .text_size(metrics::FONT_XL)
+                                    .font_semibold()
+                                    .text_color(tokens.text)
+                                    .child(strings.settings.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(metrics::FONT_SM)
+                            .text_color(tokens.text_muted)
+                            .child(strings.settings_intro.clone()),
+                    ),
+            );
+        let footer = h_flex()
+            .id("settings-footer")
+            .test_support()
+            .flex_shrink_0()
+            .w_full()
+            .justify_center()
+            .border_t_1()
+            .border_color(tokens.border)
+            .bg(tokens.chrome)
+            .child(
+                h_flex()
+                    .w_full()
+                    .max_w(metrics::SETTINGS_CONTENT_WIDTH)
+                    .justify_end()
+                    .px(metrics::SPACE_5)
+                    .py(metrics::SPACE_3)
+                    .child(self.render_settings_footer(strings, cx)),
+            );
+        v_flex()
+            .id("settings-page")
+            .test_support()
+            .size_full()
+            .min_h_0()
+            .bg(tokens.surface)
+            .child(header)
+            .child(scroll_body)
+            .child(footer)
+            .into_any_element()
+    }
 
-        let language_controls = h_flex()
+    #[inline(never)]
+    fn render_settings_language(
+        &self,
+        strings: &'static Strings,
+        tokens: &theme::Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let controls = h_flex()
             .flex_wrap()
             .gap(metrics::SPACE_4)
             .child(
@@ -3427,68 +4333,619 @@ impl InventoryView {
                     })),
             )
             .into_any_element();
-        body = body.child(settings_section(
+        settings_section(
             strings.settings_language.clone(),
             strings.settings_language_hint.clone(),
-            language_controls,
+            controls,
             tokens,
-        ));
+        )
+    }
 
-        let theme_controls = h_flex()
-            .flex_wrap()
+    #[inline(never)]
+    fn render_settings_appearance(
+        &self,
+        strings: &'static Strings,
+        tokens: &theme::Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut panel = v_flex().w_full().gap(metrics::SPACE_5);
+        if self.resolved_appearance.high_contrast {
+            panel = panel.child(notice_panel(
+                NoticeTone::Warning,
+                strings.settings_high_contrast.clone(),
+                strings.settings_high_contrast_hint.clone(),
+                tokens,
+            ));
+        }
+        panel = panel
+            .child(settings_group(
+                strings.settings_group_theme_colors.clone(),
+                strings.settings_group_theme_colors_hint.clone(),
+                v_flex()
+                    .w_full()
+                    .gap(metrics::SPACE_4)
+                    .child(self.settings_theme_block(strings, tokens, cx))
+                    .child(settings_separator(tokens))
+                    .child(self.settings_accent_block(strings, tokens, cx))
+                    .child(settings_separator(tokens))
+                    .child(self.settings_base_block(strings, tokens, cx))
+                    .into_any_element(),
+                tokens,
+            ))
+            .child(settings_group(
+                strings.settings_group_window.clone(),
+                strings.settings_group_window_hint.clone(),
+                self.settings_material_block(strings, tokens, cx),
+                tokens,
+            ))
+            .child(settings_group(
+                strings.settings_group_motion.clone(),
+                strings.settings_group_motion_hint.clone(),
+                self.settings_motion_block(strings, tokens, cx),
+                tokens,
+            ));
+        v_flex()
+            .w_full()
             .gap(metrics::SPACE_4)
             .child(
-                Radio::new("settings-theme-system")
-                    .label(strings.theme_system.clone())
-                    .checked(self.settings.theme == ThemePreference::System)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.set_theme_preference(ThemePreference::System, window, cx);
-                    })),
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(metrics::SPACE_3)
+                    .child(
+                        div()
+                            .text_size(metrics::FONT_LG)
+                            .font_semibold()
+                            .text_color(tokens.text)
+                            .child(strings.settings_appearance.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(metrics::FONT_SM)
+                            .text_color(tokens.text_muted)
+                            .child(strings.settings_appearance_hint.clone()),
+                    ),
+            )
+            .child(panel)
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn settings_theme_block(
+        &self,
+        strings: &'static Strings,
+        tokens: &theme::Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let appearance = self.settings.appearance();
+        let resolved = self.resolved_appearance;
+        let high_contrast = resolved.high_contrast;
+        let high_contrast_reason = high_contrast.then_some(strings.settings_high_contrast.as_str());
+        let theme_value = if resolved.theme.is_dark() {
+            strings.theme_dark.clone()
+        } else {
+            strings.theme_light.clone()
+        };
+        let theme_current = if appearance.theme == ThemePreference::System {
+            format!(
+                "{} · {theme_value}",
+                theme_preference_label(appearance.theme, strings)
+            )
+        } else {
+            theme_value
+        };
+        let light_preview =
+            settings_preview_palette(self.system_appearance, appearance, ThemePreference::Light);
+        let dark_preview =
+            settings_preview_palette(self.system_appearance, appearance, ThemePreference::Dark);
+        let tile_width = metrics::SETTINGS_THEME_TILE_WIDTH;
+        let half_width = px(f32::from(tile_width) / 2.0);
+        let light_window = settings_preview_window(light_preview, tile_width).into_any_element();
+        let dark_window = settings_preview_window(dark_preview, tile_width).into_any_element();
+        let system_window = h_flex()
+            .w(tile_width)
+            .h_full()
+            .child(
+                div()
+                    .w(half_width)
+                    .h_full()
+                    .overflow_hidden()
+                    .child(settings_preview_window(light_preview, tile_width)),
             )
             .child(
-                Radio::new("settings-theme-light")
-                    .label(strings.theme_light.clone())
-                    .checked(self.settings.theme == ThemePreference::Light)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.set_theme_preference(ThemePreference::Light, window, cx);
-                    })),
-            )
-            .child(
-                Radio::new("settings-theme-dark")
-                    .label(strings.theme_dark.clone())
-                    .checked(self.settings.theme == ThemePreference::Dark)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.set_theme_preference(ThemePreference::Dark, window, cx);
-                    })),
+                div()
+                    .w(half_width)
+                    .h_full()
+                    .relative()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left(px(-f32::from(half_width)))
+                            .child(settings_preview_window(dark_preview, tile_width)),
+                    ),
             )
             .into_any_element();
-        body = body.child(settings_section(
+        let controls = h_flex()
+            .flex_wrap()
+            .gap(metrics::SPACE_3)
+            .child(settings_theme_tile(
+                "settings-theme-light",
+                strings.theme_light.clone(),
+                option_accessibility_label(&strings.theme_light, high_contrast_reason),
+                appearance.theme == ThemePreference::Light,
+                high_contrast,
+                light_window,
+                tokens,
+                settings_choice_handler(cx, |this, window, cx| {
+                    this.set_theme_preference(ThemePreference::Light, window, cx);
+                }),
+            ))
+            .child(settings_theme_tile(
+                "settings-theme-dark",
+                strings.theme_dark.clone(),
+                option_accessibility_label(&strings.theme_dark, high_contrast_reason),
+                appearance.theme == ThemePreference::Dark,
+                high_contrast,
+                dark_window,
+                tokens,
+                settings_choice_handler(cx, |this, window, cx| {
+                    this.set_theme_preference(ThemePreference::Dark, window, cx);
+                }),
+            ))
+            .child(settings_theme_tile(
+                "settings-theme-system",
+                strings.theme_system.clone(),
+                option_accessibility_label(&strings.theme_system, high_contrast_reason),
+                appearance.theme == ThemePreference::System,
+                high_contrast,
+                system_window,
+                tokens,
+                settings_choice_handler(cx, |this, window, cx| {
+                    this.set_theme_preference(ThemePreference::System, window, cx);
+                }),
+            ))
+            .into_any_element();
+        settings_option_block(
+            "settings-theme-current",
             strings.settings_theme.clone(),
             strings.settings_theme_hint.clone(),
-            theme_controls,
+            Strings::fill(
+                &strings.appearance_current,
+                &[("value", theme_current.as_str())],
+            ),
+            controls,
             tokens,
-        ));
+        )
+        .into_any_element()
+    }
 
-        let list_controls = Checkbox::new("settings-show-system-and-updates")
-            .label(strings.show_system_and_updates.clone())
-            .checked(self.settings.include_system_and_updates)
-            .on_click(cx.listener(|this, checked, _window, cx| {
-                this.set_include_system_and_updates(*checked, cx);
-            }))
+    #[inline(never)]
+    fn settings_base_block(
+        &self,
+        strings: &'static Strings,
+        tokens: &theme::Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let appearance = self.settings.appearance();
+        let high_contrast = self.resolved_appearance.high_contrast;
+        let high_contrast_reason = high_contrast.then_some(strings.settings_high_contrast.as_str());
+        let mut choices = h_flex().flex_wrap().items_center().gap(metrics::SPACE_2);
+        for (id, preference, label) in [
+            (
+                "settings-base-neutral",
+                BasePalettePreference::Neutral,
+                strings.base_palette_neutral.clone(),
+            ),
+            (
+                "settings-base-cool",
+                BasePalettePreference::Cool,
+                strings.base_palette_cool.clone(),
+            ),
+            (
+                "settings-base-warm",
+                BasePalettePreference::Warm,
+                strings.base_palette_warm.clone(),
+            ),
+            (
+                "settings-base-sage",
+                BasePalettePreference::Sage,
+                strings.base_palette_sage.clone(),
+            ),
+        ] {
+            choices = choices.child(settings_choice_chip(
+                id,
+                label.clone(),
+                option_accessibility_label(&label, high_contrast_reason),
+                appearance.base_palette == preference,
+                high_contrast,
+                tokens,
+                settings_choice_handler(cx, move |this, window, cx| {
+                    this.set_base_palette_preference(preference, window, cx);
+                }),
+            ));
+        }
+        let custom_selected = matches!(appearance.base_palette, BasePalettePreference::Custom(_));
+        choices = choices.child(settings_choice_chip(
+            "settings-base-custom",
+            strings.base_palette_custom.clone(),
+            option_accessibility_label(&strings.base_palette_custom, high_contrast_reason),
+            custom_selected,
+            high_contrast,
+            tokens,
+            settings_choice_handler(cx, |this, window, cx| {
+                let color = this.settings.base_palette.seed();
+                this.set_base_palette_preference(BasePalettePreference::Custom(color), window, cx);
+            }),
+        ));
+        let controls = v_flex()
+            .w_full()
+            .gap(metrics::SPACE_3)
+            .child(choices)
+            .when(custom_selected && !high_contrast, |this| {
+                this.child(
+                    ColorPicker::new(&self.base_picker)
+                        .small()
+                        .label(strings.base_palette_custom.clone())
+                        .accessibility_label(strings.base_palette_custom.clone()),
+                )
+            })
             .into_any_element();
-        body = body.child(settings_section(
-            strings.settings_list.clone(),
-            strings.settings_show_system_hint.clone(),
-            list_controls,
+        settings_option_block(
+            "settings-base-current",
+            strings.settings_base_palette.clone(),
+            strings.settings_base_palette_hint.clone(),
+            Strings::fill(
+                &strings.appearance_current,
+                &[(
+                    "value",
+                    base_palette_label(appearance.base_palette, strings).as_str(),
+                )],
+            ),
+            controls,
+            tokens,
+        )
+        .into_any_element()
+    }
+
+    #[inline(never)]
+    fn settings_accent_block(
+        &self,
+        strings: &'static Strings,
+        tokens: &theme::Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let appearance = self.settings.appearance();
+        let resolved = self.resolved_appearance;
+        let high_contrast = resolved.high_contrast;
+        let high_contrast_reason = high_contrast.then_some(strings.settings_high_contrast.as_str());
+        let preview_system = SystemAppearance {
+            high_contrast: None,
+            ..self.system_appearance
+        };
+        let resolve_accent = |accent: AccentPreference| {
+            let resolved = AppearanceSettings {
+                accent,
+                ..appearance
+            }
+            .resolve(&preview_system);
+            (
+                theme::color(resolved.palette.accent),
+                theme::color(resolved.palette.accent_foreground),
+            )
+        };
+        let mut swatches = h_flex().flex_wrap().items_center().gap(metrics::SPACE_2);
+        let (system_fill, system_foreground) = resolve_accent(AccentPreference::System);
+        swatches = swatches.child(settings_accent_swatch(
+            "settings-accent-system",
+            option_accessibility_label(&strings.accent_system, high_contrast_reason),
+            appearance.accent == AccentPreference::System,
+            high_contrast,
+            system_fill,
+            system_foreground,
+            Some(IconName::Monitor),
+            tokens,
+            settings_choice_handler(cx, |this, window, cx| {
+                this.set_accent_preference(AccentPreference::System, window, cx);
+            }),
+        ));
+        for (id, preset, label) in [
+            (
+                "settings-accent-blue",
+                AccentPreset::Blue,
+                strings.accent_blue.clone(),
+            ),
+            (
+                "settings-accent-teal",
+                AccentPreset::Teal,
+                strings.accent_teal.clone(),
+            ),
+            (
+                "settings-accent-violet",
+                AccentPreset::Violet,
+                strings.accent_violet.clone(),
+            ),
+            (
+                "settings-accent-amber",
+                AccentPreset::Amber,
+                strings.accent_amber.clone(),
+            ),
+            (
+                "settings-accent-rose",
+                AccentPreset::Rose,
+                strings.accent_rose.clone(),
+            ),
+        ] {
+            let (fill, foreground) = resolve_accent(AccentPreference::Preset(preset));
+            swatches = swatches.child(settings_accent_swatch(
+                id,
+                option_accessibility_label(&label, high_contrast_reason),
+                appearance.accent == AccentPreference::Preset(preset),
+                high_contrast,
+                fill,
+                foreground,
+                None,
+                tokens,
+                settings_choice_handler(cx, move |this, window, cx| {
+                    this.set_accent_preference(AccentPreference::Preset(preset), window, cx);
+                }),
+            ));
+        }
+        let custom_seed = appearance.accent.seed(self.system_appearance.accent);
+        let (custom_fill, custom_foreground) =
+            resolve_accent(AccentPreference::Custom(custom_seed));
+        let custom_selected = matches!(appearance.accent, AccentPreference::Custom(_));
+        swatches = swatches.child(settings_accent_swatch(
+            "settings-accent-custom",
+            option_accessibility_label(&strings.accent_custom, high_contrast_reason),
+            custom_selected,
+            high_contrast,
+            custom_fill,
+            custom_foreground,
+            Some(IconName::Pipette),
+            tokens,
+            settings_choice_handler(cx, |this, window, cx| {
+                let color = this.settings.accent.seed(this.system_appearance.accent);
+                this.set_accent_preference(AccentPreference::Custom(color), window, cx);
+            }),
+        ));
+        let controls = v_flex()
+            .w_full()
+            .gap(metrics::SPACE_3)
+            .child(swatches)
+            .when(custom_selected && !high_contrast, |this| {
+                this.child(
+                    ColorPicker::new(&self.accent_picker)
+                        .small()
+                        .label(strings.accent_custom.clone())
+                        .accessibility_label(strings.accent_custom.clone()),
+                )
+            })
+            .into_any_element();
+        let actual_accent = resolved.resolved_accent.to_string();
+        let accent_template = if resolved.accent_adjusted {
+            &strings.accent_derived
+        } else {
+            &strings.accent_applied
+        };
+        let accent_detail = Strings::fill(accent_template, &[("color", actual_accent.as_str())]);
+        let accent_current = format!(
+            "{} · {}",
+            accent_preference_label(appearance.accent, strings),
+            accent_detail
+        );
+        settings_option_block(
+            "settings-accent-current",
+            strings.settings_accent.clone(),
+            strings.settings_accent_hint.clone(),
+            Strings::fill(
+                &strings.appearance_current,
+                &[("value", accent_current.as_str())],
+            ),
+            controls,
+            tokens,
+        )
+        .into_any_element()
+    }
+
+    #[inline(never)]
+    fn settings_material_block(
+        &self,
+        strings: &'static Strings,
+        tokens: &theme::Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let appearance = self.settings.appearance();
+        let resolved = self.resolved_appearance;
+        let high_contrast = resolved.high_contrast;
+        let high_contrast_reason = high_contrast.then_some(strings.settings_high_contrast.as_str());
+        let material_reason = mica_unavailable_reason(&self.system_appearance);
+        let material_reason_text = material_reason
+            .map(|reason| material_reason_label(reason, strings))
+            .unwrap_or_default();
+        let mica_disabled = high_contrast || material_reason.is_some();
+        let mica_reason_for_reader = if high_contrast {
+            high_contrast_reason
+        } else {
+            material_reason.map(|_| material_reason_text.as_str())
+        };
+        let controls = h_flex()
+            .flex_wrap()
+            .gap(metrics::SPACE_2)
+            .child(settings_choice_chip(
+                "settings-material-system",
+                strings.material_system.clone(),
+                option_accessibility_label(&strings.material_system, high_contrast_reason),
+                appearance.material == WindowMaterialPreference::System,
+                high_contrast,
+                tokens,
+                settings_choice_handler(cx, |this, window, cx| {
+                    this.set_material_preference(WindowMaterialPreference::System, window, cx);
+                }),
+            ))
+            .child(settings_choice_chip(
+                "settings-material-solid",
+                strings.material_solid.clone(),
+                option_accessibility_label(&strings.material_solid, high_contrast_reason),
+                appearance.material == WindowMaterialPreference::Solid,
+                high_contrast,
+                tokens,
+                settings_choice_handler(cx, |this, window, cx| {
+                    this.set_material_preference(WindowMaterialPreference::Solid, window, cx);
+                }),
+            ))
+            .child(settings_choice_chip(
+                "settings-material-mica",
+                strings.material_mica.clone(),
+                option_accessibility_label(&strings.material_mica, mica_reason_for_reader),
+                appearance.material == WindowMaterialPreference::Mica,
+                mica_disabled,
+                tokens,
+                settings_choice_handler(cx, |this, window, cx| {
+                    this.set_material_preference(WindowMaterialPreference::Mica, window, cx);
+                }),
+            ))
+            .into_any_element();
+        let mut material_current = if resolved.material == EffectiveWindowMaterial::Mica {
+            strings.material_current_mica.clone()
+        } else {
+            strings.material_current_solid.clone()
+        };
+        if resolved.material_fallback.is_some()
+            && let Some(reason) = material_reason
+        {
+            material_current.push(' ');
+            material_current.push_str(&material_reason_label(reason, strings));
+        }
+        let mut block = v_flex().w_full().gap(metrics::SPACE_2);
+        block = block.child(settings_option_block(
+            "settings-material-current",
+            strings.settings_material.clone(),
+            strings.settings_material_hint.clone(),
+            material_current,
+            controls,
             tokens,
         ));
+        if let Some(reason) = mica_reason_for_reader {
+            block = block.child(
+                div()
+                    .id("settings-material-unavailable")
+                    .test_support()
+                    .text_size(metrics::FONT_XS)
+                    .text_color(tokens.text_muted)
+                    .child(reason.to_string()),
+            );
+        }
+        block.into_any_element()
+    }
 
+    #[inline(never)]
+    fn settings_motion_block(
+        &self,
+        strings: &'static Strings,
+        tokens: &theme::Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let appearance = self.settings.appearance();
+        let resolved = self.resolved_appearance;
+        let controls = h_flex()
+            .flex_wrap()
+            .gap(metrics::SPACE_2)
+            .child(settings_choice_chip(
+                "settings-motion-system",
+                strings.motion_system.clone(),
+                strings.motion_system.clone(),
+                appearance.motion == MotionPreference::System,
+                false,
+                tokens,
+                settings_choice_handler(cx, |this, window, cx| {
+                    this.set_motion_preference(MotionPreference::System, window, cx);
+                }),
+            ))
+            .child(settings_choice_chip(
+                "settings-motion-full",
+                strings.motion_full.clone(),
+                strings.motion_full.clone(),
+                appearance.motion == MotionPreference::Full,
+                false,
+                tokens,
+                settings_choice_handler(cx, |this, window, cx| {
+                    this.set_motion_preference(MotionPreference::Full, window, cx);
+                }),
+            ))
+            .child(settings_choice_chip(
+                "settings-motion-reduced",
+                strings.motion_reduced.clone(),
+                strings.motion_reduced.clone(),
+                appearance.motion == MotionPreference::Reduced,
+                false,
+                tokens,
+                settings_choice_handler(cx, |this, window, cx| {
+                    this.set_motion_preference(MotionPreference::Reduced, window, cx);
+                }),
+            ))
+            .child(settings_choice_chip(
+                "settings-motion-off",
+                strings.motion_off.clone(),
+                strings.motion_off.clone(),
+                appearance.motion == MotionPreference::Off,
+                false,
+                tokens,
+                settings_choice_handler(cx, |this, window, cx| {
+                    this.set_motion_preference(MotionPreference::Off, window, cx);
+                }),
+            ))
+            .into_any_element();
+        let effective_motion = match resolved.motion {
+            EffectiveMotion::Full => &strings.motion_full,
+            EffectiveMotion::Reduced => &strings.motion_reduced,
+            EffectiveMotion::Off => &strings.motion_off,
+        };
+        let motion_hint = match resolved.motion {
+            EffectiveMotion::Full => &strings.motion_full_hint,
+            EffectiveMotion::Reduced => &strings.motion_reduced_hint,
+            EffectiveMotion::Off => &strings.motion_off_hint,
+        };
+        let motion_preference = motion_preference_label(appearance.motion, strings);
+        let motion_value = if motion_preference.as_str() == effective_motion.as_str() {
+            effective_motion.clone()
+        } else {
+            format!("{motion_preference} · {effective_motion}")
+        };
+        let motion_current = Strings::fill(
+            &strings.appearance_current,
+            &[("value", motion_value.as_str())],
+        );
+        let motion_block_hint = format!("{motion_hint} {}", strings.settings_motion_hint);
+        settings_option_block(
+            "settings-motion-current",
+            strings.settings_motion.clone(),
+            motion_block_hint,
+            motion_current,
+            controls,
+            tokens,
+        )
+        .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_settings_columns(
+        &self,
+        strings: &'static Strings,
+        tokens: &theme::Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let column_controls = h_flex()
             .w_full()
             .justify_end()
             .child(
                 Button::new("settings-reset-columns")
-                    .outline()
+                    .secondary()
                     .xsmall()
                     .icon(IconName::RefreshCw)
                     .label(strings.settings_reset_columns.clone())
@@ -3497,50 +4954,48 @@ impl InventoryView {
                     })),
             )
             .into_any_element();
-        body = body.child(settings_section(
+        settings_section(
             strings.settings_columns.clone(),
             strings.settings_columns_hint.clone(),
             column_controls,
             tokens,
-        ));
+        )
+    }
 
-        let footer = h_flex()
+    #[inline(never)]
+    fn render_settings_footer(
+        &self,
+        strings: &'static Strings,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        h_flex()
             .w_full()
             .items_center()
-            .justify_between()
+            .justify_end()
             .gap(metrics::SPACE_2)
+            .flex_wrap()
+            .child(
+                Button::new("settings-reset-appearance")
+                    .secondary()
+                    .small()
+                    .icon(IconName::RefreshCw)
+                    .label(strings.settings_reset_appearance.clone())
+                    .tooltip(strings.settings_reset_appearance_hint.clone())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.reset_appearance(window, cx);
+                    })),
+            )
             .child(
                 Button::new("settings-reset")
-                    .outline()
+                    .secondary()
                     .small()
                     .label(strings.settings_reset.clone())
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.reset_settings(window, cx);
                     })),
             )
-            .child(
-                Button::new("settings-done")
-                    .primary()
-                    .small()
-                    .label(strings.settings_done.clone())
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.close_modal(window, cx);
-                    })),
-            )
-            .into_any_element();
-        modal_frame(
-            strings.settings.clone(),
-            IconName::Settings,
-            tokens.accent,
-            tokens,
-            true,
-            strings.close.clone(),
-            scroll_body(body.into_any_element(), tokens),
-            footer,
-            cx,
-        )
+            .into_any_element()
     }
-
     fn render_scan_modal(
         &self,
         input: &Entity<InputState>,
@@ -3698,14 +5153,14 @@ impl InventoryView {
             .gap(metrics::SPACE_2)
             .child(
                 Button::new("scan-dialog-cancel")
-                    .outline()
+                    .secondary()
                     .small()
                     .label(strings.uninstall_cancel.clone())
                     .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx))),
             )
             .child(
                 Button::new("scan-dialog-start")
-                    .outline()
+                    .primary()
                     .small()
                     .icon(IconName::Search)
                     .label(strings.scan_start.clone())
@@ -3721,7 +5176,7 @@ impl InventoryView {
             tokens,
             true,
             strings.close.clone(),
-            scroll_body(body.into_any_element(), tokens),
+            self.scroll_body(body.into_any_element(), tokens),
             footer,
             cx,
         )
@@ -3811,7 +5266,7 @@ impl InventoryView {
                 .label(strings.uninstall_mode_interactive.clone())
         } else {
             Button::new("uninstall-mode-interactive")
-                .outline()
+                .secondary()
                 .small()
                 .label(strings.uninstall_mode_interactive.clone())
         }
@@ -3825,7 +5280,7 @@ impl InventoryView {
                 .label(strings.uninstall_mode_silent.clone())
         } else {
             Button::new("uninstall-mode-silent")
-                .outline()
+                .secondary()
                 .small()
                 .label(strings.uninstall_mode_silent.clone())
         }
@@ -3895,7 +5350,7 @@ impl InventoryView {
             tokens,
             true,
             strings.close.clone(),
-            scroll_body(body.into_any_element(), tokens),
+            self.scroll_body(body.into_any_element(), tokens),
             footer,
             cx,
         )
@@ -3939,7 +5394,7 @@ impl InventoryView {
             tokens,
             true,
             strings.close.clone(),
-            scroll_body(content, tokens),
+            self.scroll_body(content, tokens),
             footer,
             cx,
         )
@@ -4471,7 +5926,7 @@ impl InventoryView {
             tokens,
             true,
             strings.close.clone(),
-            scroll_body(body.into_any_element(), tokens),
+            self.scroll_body(body.into_any_element(), tokens),
             footer,
             cx,
         )
@@ -4522,11 +5977,7 @@ impl InventoryView {
                         .items_center()
                         .gap(metrics::SPACE_2)
                         .py(metrics::SPACE_6)
-                        .child(
-                            Icon::new(IconName::LoaderCircle)
-                                .with_size(metrics::ICON_LG)
-                                .text_color(tokens.text_muted),
-                        )
+                        .child(loading_spinner(metrics::ICON_LG, tokens.text_muted))
                         .child(
                             div()
                                 .text_size(metrics::FONT_MD)
@@ -4567,7 +6018,7 @@ impl InventoryView {
                         )
                         .child(
                             Button::new("backups-retry")
-                                .outline()
+                                .secondary()
                                 .small()
                                 .label(strings.backups_retry.clone())
                                 .on_click(cx.listener(|this, _, _, cx| this.refresh_backups(cx))),
@@ -4716,7 +6167,7 @@ impl InventoryView {
                                     .gap(metrics::SPACE_2)
                                     .child(
                                         Button::new(format!("backup-restore-{index}"))
-                                            .outline()
+                                            .secondary()
                                             .small()
                                             .icon(IconName::ArchiveRestore)
                                             .label(strings.backup_restore.clone())
@@ -4754,7 +6205,7 @@ impl InventoryView {
             .gap(metrics::SPACE_2)
             .child(
                 Button::new("backups-refresh")
-                    .outline()
+                    .secondary()
                     .small()
                     .icon(IconName::RefreshCw)
                     .label(strings.backups_refresh.clone())
@@ -4777,7 +6228,7 @@ impl InventoryView {
             tokens,
             true,
             strings.close.clone(),
-            scroll_body(body.into_any_element(), tokens),
+            self.scroll_body(body.into_any_element(), tokens),
             footer,
             cx,
         )
@@ -4955,7 +6406,7 @@ impl InventoryView {
             .gap(metrics::SPACE_2)
             .child(
                 Button::new("restore-back")
-                    .outline()
+                    .secondary()
                     .small()
                     .label(strings.back_to_backups.clone())
                     .on_click(cx.listener(|this, _, _, cx| this.back_to_backups(cx))),
@@ -4973,7 +6424,7 @@ impl InventoryView {
             tokens,
             true,
             strings.close.clone(),
-            scroll_body(body.into_any_element(), tokens),
+            self.scroll_body(body.into_any_element(), tokens),
             footer,
             cx,
         )
@@ -5029,7 +6480,7 @@ impl InventoryView {
             .gap(metrics::SPACE_2)
             .child(
                 Button::new("delete-backup-back")
-                    .outline()
+                    .secondary()
                     .small()
                     .label(strings.back_to_backups.clone())
                     .on_click(cx.listener(|this, _, _, cx| this.back_to_backups(cx))),
@@ -5049,10 +6500,18 @@ impl InventoryView {
             tokens,
             true,
             strings.close.clone(),
-            scroll_body(body, tokens),
+            self.scroll_body(body, tokens),
             footer,
             cx,
         )
+    }
+
+    fn layout_viewport(&self, window: &Window) -> Size<Pixels> {
+        #[cfg(test)]
+        if let Some(viewport) = self.capture_viewport {
+            return viewport;
+        }
+        window.viewport_size()
     }
 
     fn workspace_footer_height(&self) -> Pixels {
@@ -5090,6 +6549,9 @@ impl InventoryView {
 
     fn toggle_task_details(&mut self, cx: &mut Context<Self>) {
         if self.tasks.toggle_details() {
+            if self.tasks.details_open() {
+                self.task_details_generation = self.task_details_generation.wrapping_add(1);
+            }
             cx.notify();
         }
     }
@@ -5213,7 +6675,7 @@ impl InventoryView {
             return div().into_any_element();
         };
         let title = Strings::fill(&strings.review_resume_title, &[("app", &review.app_name)]);
-        h_flex()
+        let strip = h_flex()
             .id("review-strip")
             .test_support()
             .h(metrics::REVIEW_STRIP_HEIGHT)
@@ -5256,18 +6718,56 @@ impl InventoryView {
                 )
                 .disabled(self.tasks.active().is_some())
                 .on_click(cx.listener(|this, _, _, cx| this.discard_review(cx))),
-            )
-            .into_any_element()
+            );
+        theme::with_entrance(
+            strip,
+            format!("review-strip-enter-{}", review.app_name),
+            cx,
+            theme::MOTION_NORMAL,
+            px(6.),
+        )
     }
 
-    fn render_task_bar(&self, strings: &'static Strings, cx: &mut Context<Self>) -> AnyElement {
-        if let Some(outcome) = self.tasks.outcome() {
-            return self.render_task_outcome(outcome, strings, cx);
-        }
-        if self.tasks.dock_visible() {
-            return self.render_task_dock(strings, cx);
-        }
-        self.render_task_strip(strings, cx)
+    fn render_task_bar(
+        &self,
+        strings: &'static Strings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let tokens = theme::tokens(cx);
+        let target_height = if self.tasks.outcome().is_some() || self.tasks.dock_visible() {
+            metrics::TASK_DOCK_HEIGHT
+        } else {
+            metrics::TASK_STRIP_HEIGHT
+        };
+        let duration = cx.theme().motion.duration_normal;
+        let height = gpui_kit::base::transition(
+            "task-bar-height",
+            target_height,
+            gpui_kit::base::Transition::new(duration),
+            window,
+            cx,
+        );
+        let content = if let Some(outcome) = self.tasks.outcome() {
+            self.render_task_outcome(outcome, strings, cx)
+        } else if self.tasks.dock_visible() {
+            self.render_task_dock(strings, cx)
+        } else {
+            self.render_task_strip(strings, cx)
+        };
+        v_flex()
+            .id("task-bar")
+            .test_support()
+            .w_full()
+            .h(height)
+            .flex_shrink_0()
+            .justify_end()
+            .overflow_hidden()
+            .border_t_1()
+            .border_color(tokens.border)
+            .bg(tokens.surface)
+            .child(content)
+            .into_any_element()
     }
 
     fn render_task_dock(&self, strings: &'static Strings, cx: &mut Context<Self>) -> AnyElement {
@@ -5281,13 +6781,22 @@ impl InventoryView {
         let effect = cancel_effect_copy(task.cancel_effect(), strings);
         let details_open = self.tasks.details_open();
         let details = self.render_task_details(task.stage(), strings, &tokens);
+        let details = details_open.then(|| {
+            theme::with_entrance(
+                div().w_full().child(details),
+                format!("task-details-enter-{}", self.task_details_generation),
+                cx,
+                theme::MOTION_FAST,
+                px(0.),
+            )
+        });
         let stage_body = self.render_task_stage(task.stage(), cancelling, strings, &tokens);
         let accent = if task.cancel_effect() == CancelEffect::CleanupPermanent {
             tokens.danger
         } else {
             tokens.accent
         };
-        v_flex()
+        let dock = v_flex()
             .id("task-dock")
             .track_focus(&self.task_focus)
             .test_support()
@@ -5295,9 +6804,6 @@ impl InventoryView {
             .flex_shrink_0()
             .w_full()
             .overflow_hidden()
-            .border_t_1()
-            .border_color(tokens.border)
-            .bg(tokens.surface)
             .child(
                 h_flex()
                     .flex_shrink_0()
@@ -5305,11 +6811,7 @@ impl InventoryView {
                     .gap(metrics::SPACE_2)
                     .px(metrics::SPACE_4)
                     .pt(metrics::SPACE_3)
-                    .child(
-                        Icon::new(IconName::LoaderCircle)
-                            .with_size(metrics::ICON_MD)
-                            .text_color(accent),
-                    )
+                    .child(loading_spinner(metrics::ICON_MD, accent))
                     .child(
                         div()
                             .id("task-title")
@@ -5345,7 +6847,7 @@ impl InventoryView {
                     )
                     .child(
                         Button::new(cancel_id)
-                            .outline()
+                            .secondary()
                             .small()
                             .label(cancel_label)
                             .disabled(cancelling)
@@ -5381,9 +6883,15 @@ impl InventoryView {
                             .text_color(tokens.text_muted)
                             .child(effect),
                     )
-                    .when(details_open, |this| this.child(details)),
-            )
-            .into_any_element()
+                    .when_some(details, |this, details| this.child(details)),
+            );
+        theme::with_entrance(
+            dock,
+            ("task-dock-enter", task.id()),
+            cx,
+            theme::MOTION_NORMAL,
+            px(8.),
+        )
     }
 
     fn render_task_strip(&self, strings: &'static Strings, cx: &mut Context<Self>) -> AnyElement {
@@ -5392,7 +6900,7 @@ impl InventoryView {
             return div().into_any_element();
         };
         let summary = task_strip_summary(task.stage(), task.is_cancelling(), strings);
-        h_flex()
+        let strip = h_flex()
             .id("task-strip")
             .test_support()
             .h(metrics::TASK_STRIP_HEIGHT)
@@ -5401,14 +6909,7 @@ impl InventoryView {
             .items_center()
             .gap(metrics::SPACE_2)
             .px(metrics::SPACE_4)
-            .border_t_1()
-            .border_color(tokens.border)
-            .bg(tokens.surface)
-            .child(
-                Icon::new(IconName::LoaderCircle)
-                    .with_size(metrics::ICON_SM)
-                    .text_color(tokens.accent),
-            )
+            .child(loading_spinner(metrics::ICON_SM, tokens.accent))
             .child(
                 div()
                     .id("task-strip-title")
@@ -5439,8 +6940,14 @@ impl InventoryView {
                 )
                 .icon(IconName::ChevronUp)
                 .on_click(cx.listener(|this, _, window, cx| this.show_task_view(window, cx))),
-            )
-            .into_any_element()
+            );
+        theme::with_entrance(
+            strip,
+            ("task-strip-enter", task.id()),
+            cx,
+            theme::MOTION_NORMAL,
+            px(6.),
+        )
     }
 
     fn render_task_stage(
@@ -5605,7 +7112,7 @@ impl InventoryView {
             )
             .on_click(cx.listener(|this, _, window, cx| this.dismiss_task_outcome(window, cx))),
         );
-        v_flex()
+        let outcome_view = v_flex()
             .id("task-outcome")
             .track_focus(&self.task_focus)
             .test_support()
@@ -5613,9 +7120,6 @@ impl InventoryView {
             .flex_shrink_0()
             .w_full()
             .overflow_hidden()
-            .border_t_1()
-            .border_color(tokens.border)
-            .bg(tokens.surface)
             .child(
                 v_flex()
                     .id("task-outcome-scroll")
@@ -5660,24 +7164,31 @@ impl InventoryView {
                                     .child(actions),
                             ),
                     ),
-            )
-            .into_any_element()
+            );
+        theme::with_entrance(
+            outcome_view,
+            format!("task-outcome-enter-{}-{}", outcome.title, outcome.body),
+            cx,
+            theme::MOTION_NORMAL,
+            px(6.),
+        )
     }
 
     fn render_status_bar(
         &self,
         strings: &'static Strings,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> impl IntoElement + use<> {
         let tokens = theme::tokens(cx);
-        let total = self.snapshot.as_ref().map_or(0, |apps| apps.len());
         let shown = self.table.read(cx).delegate().rows_count(cx);
-        let hidden = self.snapshot.as_ref().map_or(0, |apps| {
+        let total = self.snapshot.as_ref().map_or(0, |apps| {
             apps.iter()
-                .filter(|app| app.system_component || app.is_update)
+                .filter(|app| self.filter.category.contains(app))
                 .count()
         });
-        let left = if self.loading && self.snapshot.is_none() {
+        let left = if self.page == InventoryPage::Settings {
+            strings.settings.clone()
+        } else if self.loading && self.snapshot.is_none() {
             strings.status_loading.clone()
         } else {
             Strings::fill(
@@ -5687,10 +7198,6 @@ impl InventoryView {
         };
         let right = if self.error.is_some() && self.snapshot.is_some() {
             strings.status_error.clone()
-        } else if self.filter.include_system_and_updates {
-            strings.status_all_shown.clone()
-        } else if hidden > 0 {
-            Strings::fill(&strings.status_hidden, &[("count", &hidden.to_string())])
         } else {
             String::new()
         };
@@ -5720,7 +7227,7 @@ impl InventoryView {
             .px(metrics::SPACE_4)
             .border_t_1()
             .border_color(tokens.border)
-            .bg(tokens.surface)
+            .bg(tokens.chrome)
             .left(
                 div()
                     .text_size(metrics::FONT_XS)
@@ -5751,14 +7258,6 @@ fn supports_silent_uninstall(app: &InstalledApp) -> bool {
             .quiet_uninstall_string
             .as_deref()
             .is_some_and(|value| !value.trim().is_empty())
-}
-
-fn apply_theme_preference(preference: ThemePreference, window: Option<&mut Window>, cx: &mut App) {
-    match preference {
-        ThemePreference::System => Theme::sync_system_appearance(window, cx),
-        ThemePreference::Light => Theme::change(ThemeMode::Light, window, cx),
-        ThemePreference::Dark => Theme::change(ThemeMode::Dark, window, cx),
-    }
 }
 
 fn pixel_to_width(pixels: Pixels) -> u16 {
@@ -5994,11 +7493,7 @@ fn render_busy_modal(title: &str, message: &str, tokens: &theme::Tokens) -> AnyE
                 .py(metrics::SPACE_4)
                 .border_b_1()
                 .border_color(tokens.border)
-                .child(
-                    Icon::new(IconName::LoaderCircle)
-                        .with_size(metrics::ICON_MD)
-                        .text_color(tokens.accent),
-                )
+                .child(loading_spinner(metrics::ICON_MD, tokens.accent))
                 .child(
                     div()
                         .flex_1()
@@ -6500,24 +7995,152 @@ fn task_strip_summary(stage: &TaskStage, cancelling: bool, strings: &Strings) ->
     }
 }
 
-fn scroll_body(content: AnyElement, _tokens: &theme::Tokens) -> AnyElement {
+fn installed_app_cell_text(app: &InstalledApp, col: usize, strings: &Strings) -> String {
+    let missing = || strings.table_missing.clone();
+    match col {
+        0 => app.name.clone(),
+        1 => app.publisher.clone().unwrap_or_else(missing),
+        2 => app.version.clone().unwrap_or_else(missing),
+        3 => app
+            .estimated_size_kb
+            .map(format_size_kb)
+            .unwrap_or_else(missing),
+        _ => app
+            .install_date
+            .as_deref()
+            .and_then(format_install_date)
+            .unwrap_or_else(missing),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_table_row_exit(
+    exit: &TableRowExit,
+    opacity: f32,
+    top: Pixels,
+    column_widths: [u16; 5],
+    icons: &BTreeMap<String, Arc<RenderImage>>,
+    strings: &'static Strings,
+    tokens: &theme::Tokens,
+    cx: &App,
+) -> AnyElement {
+    let cell_width = |col: usize| px(f32::from(column_widths[col]));
+    h_flex()
+        .absolute()
+        .left_0()
+        .right_0()
+        .top(top)
+        .h(metrics::TABLE_ROW_HEIGHT)
+        .items_center()
+        .overflow_hidden()
+        .bg(if exit.selected {
+            tokens.accent_subtle
+        } else {
+            tokens.surface
+        })
+        .opacity(opacity)
+        .when(exit.selected, |this| {
+            this.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(metrics::TABLE_SELECTION_MARKER)
+                    .bg(tokens.accent),
+            )
+        })
+        .child(
+            h_flex()
+                .w(cell_width(0))
+                .h_full()
+                .flex_shrink_0()
+                .items_center()
+                .gap(metrics::SPACE_2)
+                .overflow_hidden()
+                .px(metrics::TABLE_CELL_PAD_X)
+                .child(app_icon(
+                    &exit.app.name,
+                    icons.get(&exit.app.id),
+                    metrics::AVATAR_SM,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .text_size(metrics::FONT_MD)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(tokens.text)
+                        .child(exit.app.name.clone()),
+                )
+                .when(exit.app.system_component, |this| {
+                    this.child(flag_badge(
+                        strings.badge_system_component.clone(),
+                        tokens.warning,
+                        tokens.muted,
+                    ))
+                })
+                .when(exit.app.is_update, |this| {
+                    this.child(flag_badge(
+                        strings.badge_update.clone(),
+                        tokens.warning,
+                        tokens.muted,
+                    ))
+                }),
+        )
+        .children((1..5).map(|col| {
+            h_flex()
+                .w(cell_width(col))
+                .h_full()
+                .flex_shrink_0()
+                .items_center()
+                .overflow_hidden()
+                .px(metrics::TABLE_CELL_PAD_X)
+                .min_w_0()
+                .text_size(metrics::FONT_MD)
+                .text_color(tokens.text_muted)
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .child(installed_app_cell_text(&exit.app, col, strings)),
+                )
+        }))
+        .into_any_element()
+}
+
+fn modal_scroll_body(
+    content: AnyElement,
+    _tokens: &theme::Tokens,
+    handle: ScrollHandle,
+    smooth: bool,
+) -> AnyElement {
+    let scroll_handle = handle.clone();
     v_flex()
         .id("modal-scroll-body")
         .test_support()
         .flex_1()
         .min_h_0()
         .w_full()
-        .child(
+        .child(SmoothScroll::new(
+            "modal-smooth-scroll",
+            handle.clone(),
             v_flex()
                 .id("modal-scroll-area")
                 .flex_1()
                 .min_h_0()
+                .h_full()
                 .w_full()
-                .overflow_y_scrollbar()
+                .track_scroll(&scroll_handle)
+                .overflow_y_scroll()
+                .vertical_scrollbar(&scroll_handle)
                 .px(metrics::SPACE_5)
                 .py(metrics::SPACE_4)
                 .child(content),
-        )
+            smooth,
+        ))
         .into_any_element()
 }
 
@@ -6588,6 +8211,478 @@ fn modal_frame(
         .into_any_element()
 }
 
+fn option_accessibility_label(label: &str, disabled_reason: Option<&str>) -> String {
+    match disabled_reason.filter(|reason| !reason.is_empty()) {
+        Some(reason) => format!("{label}. {reason}"),
+        None => label.to_string(),
+    }
+}
+
+fn base_palette_label(preference: BasePalettePreference, strings: &Strings) -> String {
+    match preference {
+        BasePalettePreference::Neutral => strings.base_palette_neutral.clone(),
+        BasePalettePreference::Cool => strings.base_palette_cool.clone(),
+        BasePalettePreference::Warm => strings.base_palette_warm.clone(),
+        BasePalettePreference::Sage => strings.base_palette_sage.clone(),
+        BasePalettePreference::Custom(color) => {
+            format!("{} ({color})", strings.base_palette_custom)
+        }
+    }
+}
+
+fn theme_preference_label(preference: ThemePreference, strings: &Strings) -> String {
+    match preference {
+        ThemePreference::System => strings.theme_system.clone(),
+        ThemePreference::Light => strings.theme_light.clone(),
+        ThemePreference::Dark => strings.theme_dark.clone(),
+    }
+}
+
+fn accent_preference_label(preference: AccentPreference, strings: &Strings) -> String {
+    match preference {
+        AccentPreference::System => strings.accent_system.clone(),
+        AccentPreference::Preset(preset) => match preset {
+            AccentPreset::Blue => strings.accent_blue.clone(),
+            AccentPreset::Teal => strings.accent_teal.clone(),
+            AccentPreset::Violet => strings.accent_violet.clone(),
+            AccentPreset::Amber => strings.accent_amber.clone(),
+            AccentPreset::Rose => strings.accent_rose.clone(),
+        },
+        AccentPreference::Custom(_) => strings.accent_custom.clone(),
+    }
+}
+
+fn motion_preference_label(preference: MotionPreference, strings: &Strings) -> String {
+    match preference {
+        MotionPreference::System => strings.motion_system.clone(),
+        MotionPreference::Full => strings.motion_full.clone(),
+        MotionPreference::Reduced => strings.motion_reduced.clone(),
+        MotionPreference::Off => strings.motion_off.clone(),
+    }
+}
+
+fn material_reason_label(reason: MaterialUnavailableReason, strings: &Strings) -> String {
+    match reason {
+        MaterialUnavailableReason::UnsupportedWindowsVersion => {
+            strings.material_reason_unsupported_version.clone()
+        }
+        MaterialUnavailableReason::CompositionDisabled => {
+            strings.material_reason_composition.clone()
+        }
+        MaterialUnavailableReason::RendererUnsupported => strings.material_reason_renderer.clone(),
+        MaterialUnavailableReason::TransparencyDisabled => {
+            strings.material_reason_transparency.clone()
+        }
+        MaterialUnavailableReason::HighContrast => strings.material_reason_high_contrast.clone(),
+    }
+}
+
+fn settings_choice_handler(
+    cx: &mut Context<InventoryView>,
+    action: impl Fn(&mut InventoryView, &mut Window, &mut Context<InventoryView>) + 'static,
+) -> impl Fn(bool, &ClickEvent, &mut Window, &mut App) + 'static {
+    let listener = cx.listener(move |this: &mut InventoryView, _: &bool, window, cx| {
+        action(this, window, cx);
+    });
+    move |_checked, _event, window, cx| listener(&true, window, cx)
+}
+
+fn settings_preview_palette(
+    system: SystemAppearance,
+    appearance: AppearanceSettings,
+    theme: ThemePreference,
+) -> Palette {
+    let mut preview_system = system;
+    preview_system.high_contrast = None;
+    AppearanceSettings {
+        theme,
+        ..appearance
+    }
+    .resolve(&preview_system)
+    .palette
+}
+
+fn settings_preview_window(palette: Palette, width: Pixels) -> impl IntoElement {
+    let frame = theme::color(palette.background);
+    let paper = theme::color(palette.surface);
+    let ink = theme::color(palette.text);
+    let faint = theme::color(palette.text_muted);
+    let accent = theme::color(palette.accent);
+    let accent_subtle = theme::color(palette.accent_subtle);
+    let bar = |fraction: f32, color: Hsla| {
+        div()
+            .h(metrics::SPACE_1)
+            .w(relative(fraction))
+            .rounded(metrics::RADIUS_PILL)
+            .bg(color)
+    };
+    h_flex()
+        .w(width)
+        .h_full()
+        .flex_shrink_0()
+        .flex_col()
+        .bg(frame)
+        .child(
+            h_flex()
+                .h(metrics::SPACE_4)
+                .w_full()
+                .flex_shrink_0()
+                .items_center()
+                .gap(metrics::SPACE_1)
+                .px(metrics::SPACE_2)
+                .child(
+                    div()
+                        .size(metrics::SPACE_1)
+                        .rounded(metrics::RADIUS_PILL)
+                        .bg(accent),
+                )
+                .child(bar(0.16, faint))
+                .child(bar(0.10, faint)),
+        )
+        .child(
+            h_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .gap(metrics::SPACE_1)
+                .px(metrics::SPACE_1)
+                .pb(metrics::SPACE_1)
+                .child(
+                    v_flex()
+                        .w(metrics::SETTINGS_PREVIEW_SIDEBAR)
+                        .h_full()
+                        .flex_shrink_0()
+                        .rounded(metrics::RADIUS_SM)
+                        .bg(paper)
+                        .p(metrics::SPACE_1)
+                        .gap(metrics::SPACE_1)
+                        .child(bar(1.0, faint))
+                        .child(bar(0.7, faint))
+                        .child(bar(0.85, faint)),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .rounded(metrics::RADIUS_SM)
+                        .bg(paper)
+                        .p(metrics::SPACE_1)
+                        .gap(metrics::SPACE_1)
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .h(metrics::SPACE_4)
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap(metrics::SPACE_1)
+                                .px(metrics::SPACE_1)
+                                .rounded(metrics::RADIUS_SM)
+                                .bg(accent_subtle)
+                                .child(
+                                    div()
+                                        .size(metrics::SPACE_1)
+                                        .rounded(metrics::RADIUS_PILL)
+                                        .bg(accent),
+                                )
+                                .child(bar(0.55, ink)),
+                        )
+                        .child(bar(0.7, faint))
+                        .child(
+                            h_flex().flex_1().items_end().justify_end().child(
+                                div()
+                                    .w(metrics::SPACE_5)
+                                    .h(metrics::SPACE_2)
+                                    .rounded(metrics::RADIUS_PILL)
+                                    .bg(accent),
+                            ),
+                        ),
+                ),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn settings_theme_tile(
+    id: &'static str,
+    label: String,
+    accessibility_label: String,
+    selected: bool,
+    disabled: bool,
+    preview: AnyElement,
+    tokens: &theme::Tokens,
+    on_change: impl Fn(bool, &ClickEvent, &mut Window, &mut App) + 'static,
+) -> BaseRadio {
+    BaseRadio::new(id)
+        .checked(selected)
+        .disabled(disabled)
+        .accessibility_label(accessibility_label)
+        .on_change(on_change)
+        .w(metrics::SETTINGS_THEME_TILE_WIDTH)
+        .flex()
+        .flex_col()
+        .gap(metrics::SPACE_1)
+        .rounded(metrics::RADIUS_LG)
+        .border_2()
+        .border_color(tokens.clear)
+        .focus_visible(|style| style.border_color(tokens.focus))
+        .p(metrics::SPACE_1)
+        .when(!disabled, |this| {
+            this.cursor_pointer().hover(|style| style.bg(tokens.hover))
+        })
+        .child(
+            div()
+                .w_full()
+                .h(metrics::SETTINGS_THEME_PREVIEW_HEIGHT)
+                .rounded(metrics::RADIUS_MD)
+                .border_2()
+                .border_color(if selected {
+                    tokens.accent
+                } else {
+                    tokens.clear
+                })
+                .overflow_hidden()
+                .child(preview),
+        )
+        .child(
+            h_flex()
+                .h(metrics::SETTINGS_THEME_LABEL_HEIGHT)
+                .w_full()
+                .items_center()
+                .justify_center()
+                .gap(metrics::SPACE_1)
+                .text_size(metrics::FONT_SM)
+                .when(selected && !disabled, |this| {
+                    this.font_semibold().text_color(tokens.text)
+                })
+                .when(!selected || disabled, |this| {
+                    this.text_color(tokens.text_muted)
+                })
+                .when(selected, |this| {
+                    this.child(
+                        Icon::new(IconName::Check)
+                            .with_size(metrics::ICON_SM)
+                            .text_color(if disabled {
+                                tokens.text_muted
+                            } else {
+                                tokens.accent_text
+                            }),
+                    )
+                })
+                .child(label),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn settings_accent_swatch(
+    id: &'static str,
+    accessibility_label: String,
+    selected: bool,
+    disabled: bool,
+    fill: Hsla,
+    foreground: Hsla,
+    glyph: Option<IconName>,
+    tokens: &theme::Tokens,
+    on_change: impl Fn(bool, &ClickEvent, &mut Window, &mut App) + 'static,
+) -> BaseRadio {
+    BaseRadio::new(id)
+        .checked(selected)
+        .disabled(disabled)
+        .accessibility_label(accessibility_label)
+        .on_change(on_change)
+        .size(metrics::SETTINGS_SWATCH)
+        .rounded(metrics::RADIUS_PILL)
+        .border_2()
+        .border_color(if selected {
+            tokens.accent
+        } else {
+            tokens.clear
+        })
+        .focus_visible(|style| style.border_color(tokens.focus))
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(!disabled, |this| {
+            this.cursor_pointer().hover(|style| style.bg(tokens.hover))
+        })
+        .child(
+            div()
+                .size(metrics::SETTINGS_SWATCH_DOT)
+                .rounded(metrics::RADIUS_PILL)
+                .bg(fill)
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(selected, |this| {
+                    this.child(
+                        Icon::new(IconName::Check)
+                            .with_size(metrics::ICON_SM)
+                            .text_color(foreground),
+                    )
+                })
+                .when(!selected, |this| {
+                    this.when_some(glyph, |this, glyph| {
+                        this.child(
+                            Icon::new(glyph)
+                                .with_size(metrics::ICON_SM)
+                                .text_color(foreground),
+                        )
+                    })
+                }),
+        )
+}
+
+fn settings_choice_chip(
+    id: &'static str,
+    label: String,
+    accessibility_label: String,
+    selected: bool,
+    disabled: bool,
+    tokens: &theme::Tokens,
+    on_change: impl Fn(bool, &ClickEvent, &mut Window, &mut App) + 'static,
+) -> BaseRadio {
+    BaseRadio::new(id)
+        .checked(selected)
+        .disabled(disabled)
+        .accessibility_label(accessibility_label)
+        .on_change(on_change)
+        .h(metrics::SETTINGS_CHOICE_HEIGHT)
+        .flex()
+        .items_center()
+        .gap(metrics::SPACE_2)
+        .px(metrics::SPACE_3)
+        .rounded(metrics::RADIUS_PILL)
+        .border_2()
+        .border_color(tokens.clear)
+        .focus_visible(|style| style.border_color(tokens.focus))
+        .text_size(metrics::FONT_SM)
+        .when(selected, |this| {
+            this.bg(tokens.accent_subtle)
+                .text_color(tokens.accent_text)
+                .font_semibold()
+        })
+        .when(!selected, |this| {
+            this.text_color(if disabled {
+                tokens.text_muted
+            } else {
+                tokens.text
+            })
+        })
+        .when(!disabled, |this| {
+            this.cursor_pointer().hover(|style| style.bg(tokens.hover))
+        })
+        .child(
+            div()
+                .w(metrics::ICON_SM)
+                .flex_shrink_0()
+                .when(selected, |this| {
+                    this.child(
+                        Icon::new(IconName::Check)
+                            .with_size(metrics::ICON_SM)
+                            .text_color(if disabled {
+                                tokens.text_muted
+                            } else {
+                                tokens.accent_text
+                            }),
+                    )
+                }),
+        )
+        .child(label)
+}
+
+fn settings_group(
+    title: String,
+    hint: String,
+    content: AnyElement,
+    tokens: &theme::Tokens,
+) -> AnyElement {
+    v_flex()
+        .w_full()
+        .gap(metrics::SPACE_2)
+        .child(
+            h_flex()
+                .w_full()
+                .flex_wrap()
+                .items_center()
+                .gap(metrics::SPACE_2)
+                .child(
+                    div()
+                        .text_size(metrics::FONT_MD)
+                        .font_semibold()
+                        .text_color(tokens.text)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(metrics::FONT_XS)
+                        .text_color(tokens.text_muted)
+                        .child(hint),
+                ),
+        )
+        .child(
+            v_flex()
+                .w_full()
+                .rounded(metrics::RADIUS_LG)
+                .bg(tokens.muted)
+                .p(metrics::SPACE_4)
+                .child(content),
+        )
+        .into_any_element()
+}
+
+fn settings_option_block(
+    id: &'static str,
+    title: String,
+    hint: String,
+    current: String,
+    controls: AnyElement,
+    tokens: &theme::Tokens,
+) -> impl IntoElement {
+    v_flex()
+        .w_full()
+        .gap(metrics::SPACE_1)
+        .child(
+            h_flex()
+                .w_full()
+                .items_start()
+                .gap(metrics::SPACE_4)
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(metrics::FONT_MD)
+                        .font_semibold()
+                        .text_color(tokens.text)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .id(id)
+                        .test_support()
+                        .aria_label(current.clone())
+                        .flex_1()
+                        .min_w_0()
+                        .text_right()
+                        .text_size(metrics::FONT_XS)
+                        .text_color(tokens.text_muted)
+                        .child(current),
+                ),
+        )
+        .child(
+            div()
+                .text_size(metrics::FONT_SM)
+                .text_color(tokens.text_muted)
+                .child(hint),
+        )
+        .child(div().w_full().pt(metrics::SPACE_1).child(controls))
+}
+
+fn settings_separator(tokens: &theme::Tokens) -> impl IntoElement {
+    div()
+        .w_full()
+        .h(metrics::DIVIDER)
+        .flex_shrink_0()
+        .bg(tokens.border)
+}
+
 fn settings_section(
     title: String,
     hint: String,
@@ -6598,26 +8693,34 @@ fn settings_section(
         .w_full()
         .gap(metrics::SPACE_2)
         .child(
-            div()
-                .text_size(metrics::FONT_SM)
-                .font_semibold()
-                .child(title),
+            h_flex()
+                .w_full()
+                .flex_wrap()
+                .items_center()
+                .gap(metrics::SPACE_3)
+                .child(
+                    div()
+                        .text_size(metrics::FONT_LG)
+                        .font_semibold()
+                        .text_color(tokens.text)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(metrics::FONT_SM)
+                        .text_color(tokens.text_muted)
+                        .child(hint),
+                ),
         )
         .child(
             v_flex()
                 .w_full()
-                .gap(metrics::SPACE_2)
-                .rounded(metrics::RADIUS_MD)
-                .border_1()
-                .border_color(tokens.border)
-                .px(metrics::SPACE_3)
-                .py(metrics::SPACE_3)
-                .child(
-                    div()
-                        .text_size(metrics::FONT_XS)
-                        .text_color(tokens.text_muted)
-                        .child(hint),
-                )
+                .gap(metrics::SPACE_1)
+                .rounded(metrics::RADIUS_LG)
+                .bg(tokens.muted)
+                .p(metrics::SPACE_3)
                 .child(controls),
         )
         .into_any_element()
@@ -6776,6 +8879,11 @@ pub(crate) struct AppTable {
     filter: AppFilter,
     sort: SortSpec,
     sort_explicit: bool,
+    row_entries: HashMap<String, Instant>,
+    pending_row_entries: HashMap<String, Instant>,
+    last_visible_ids: Vec<String>,
+    current_visible_ids: Vec<String>,
+    selected_id: Option<String>,
 }
 
 impl AppTable {
@@ -6790,6 +8898,11 @@ impl AppTable {
             filter: AppFilter::new(),
             sort: SortSpec::default(),
             sort_explicit: false,
+            row_entries: HashMap::new(),
+            pending_row_entries: HashMap::new(),
+            last_visible_ids: Vec::new(),
+            current_visible_ids: Vec::new(),
+            selected_id: None,
         }
     }
 
@@ -6864,19 +8977,148 @@ impl AppTable {
         self.icons = icons;
     }
 
+    #[cfg(test)]
     fn replace_snapshot(&mut self, snapshot: Arc<[InstalledApp]>, filter: AppFilter) {
+        self.replace_snapshot_with_motion(
+            snapshot,
+            filter,
+            theme::motion_spec(EffectiveMotion::Off),
+            Instant::now(),
+        );
+    }
+
+    fn replace_snapshot_with_motion(
+        &mut self,
+        snapshot: Arc<[InstalledApp]>,
+        filter: AppFilter,
+        motion: theme::MotionSpec,
+        now: Instant,
+    ) {
+        let old_ids = self
+            .rows
+            .iter()
+            .map(|&index| self.snapshot[index].id.clone())
+            .collect::<Vec<_>>();
         self.snapshot = snapshot;
         self.filter = filter;
-        self.rebuild_rows();
+        self.rebuild_rows_from_ids(old_ids, motion, now);
     }
 
+    #[cfg(test)]
     fn set_filter(&mut self, filter: AppFilter) {
-        self.filter = filter;
-        self.rebuild_rows();
+        self.set_filter_with_motion(
+            filter,
+            theme::motion_spec(EffectiveMotion::Off),
+            Instant::now(),
+        );
     }
 
-    fn rebuild_rows(&mut self) {
+    fn set_filter_with_motion(
+        &mut self,
+        filter: AppFilter,
+        motion: theme::MotionSpec,
+        now: Instant,
+    ) {
+        self.filter = filter;
+        self.rebuild_rows(motion, now);
+    }
+
+    fn rebuild_rows(&mut self, motion: theme::MotionSpec, now: Instant) {
+        let old_ids = self
+            .rows
+            .iter()
+            .map(|&index| self.snapshot[index].id.clone())
+            .collect::<Vec<_>>();
+        self.rebuild_rows_from_ids(old_ids, motion, now);
+    }
+
+    fn rebuild_rows_from_ids(
+        &mut self,
+        old_ids: Vec<String>,
+        motion: theme::MotionSpec,
+        now: Instant,
+    ) {
         self.rows = query_app_indices(&self.snapshot, &self.filter, self.sort);
+        if motion.row_fade.is_zero() {
+            self.row_entries.clear();
+            self.pending_row_entries.clear();
+            return;
+        }
+        let new_ids = self
+            .rows
+            .iter()
+            .map(|&index| self.snapshot[index].id.clone())
+            .collect::<std::collections::HashSet<_>>();
+        self.row_entries.retain(|id, started| {
+            new_ids.contains(id) && now.saturating_duration_since(*started) < motion.row_fade
+        });
+        self.pending_row_entries.retain(|id, started| {
+            new_ids.contains(id) && now.saturating_duration_since(*started) < motion.row_fade
+        });
+        let old_ids = old_ids
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>();
+        for &index in &self.rows {
+            let id = &self.snapshot[index].id;
+            if !old_ids.contains(id) && !self.row_entries.contains_key(id) {
+                self.pending_row_entries.entry(id.clone()).or_insert(now);
+            }
+        }
+    }
+
+    fn begin_render_frame(&mut self, motion: theme::MotionSpec, now: Instant) {
+        self.last_visible_ids = std::mem::take(&mut self.current_visible_ids);
+        self.row_entries.retain(|_, started| {
+            !motion.row_fade.is_zero() && now.saturating_duration_since(*started) < motion.row_fade
+        });
+        self.pending_row_entries.retain(|_, started| {
+            !motion.row_fade.is_zero() && now.saturating_duration_since(*started) < motion.row_fade
+        });
+    }
+
+    fn visible_rows_snapshot(&self) -> Vec<(usize, InstalledApp)> {
+        let ids = if self.current_visible_ids.is_empty() {
+            &self.last_visible_ids
+        } else {
+            &self.current_visible_ids
+        };
+        ids.iter()
+            .filter_map(|id| {
+                let row = self.row_of_id(id)?;
+                Some((row, self.snapshot[self.rows[row]].clone()))
+            })
+            .collect()
+    }
+
+    fn row_frame(&mut self, row: usize, motion: theme::MotionSpec, now: Instant) -> RowFrame {
+        let Some(id) = self.app_id_at(row) else {
+            return RowFrame {
+                opacity: 1.0,
+                offset: px(0.),
+                active: false,
+            };
+        };
+        let id = id.to_string();
+        if !self.current_visible_ids.contains(&id) {
+            self.current_visible_ids.push(id.clone());
+        }
+        let started_at = self.row_entries.get(&id).copied().or_else(|| {
+            let started = self.pending_row_entries.remove(&id)?;
+            self.row_entries.insert(id.clone(), started);
+            Some(started)
+        });
+        let Some(started_at) = started_at else {
+            return RowFrame {
+                opacity: 1.0,
+                offset: px(0.),
+                active: false,
+            };
+        };
+        let frame = row_motion::enter(motion, started_at, now);
+        if !frame.active {
+            self.row_entries.remove(&id);
+        }
+        frame
     }
 
     fn app_at(&self, row: usize) -> Option<&InstalledApp> {
@@ -6906,16 +9148,48 @@ impl AppTable {
         }
     }
 
-    fn set_sort(&mut self, key: AppSortKey, direction: SortDirection) {
-        self.sort = SortSpec::new(key, direction);
-        self.sort_explicit = true;
-        self.rebuild_rows();
+    fn next_sort_direction(&self, key: AppSortKey) -> SortDirection {
+        if self.sort_explicit && self.sort.key == key {
+            match self.sort.direction {
+                SortDirection::Ascending => SortDirection::Descending,
+                SortDirection::Descending => SortDirection::Ascending,
+            }
+        } else {
+            SortDirection::Descending
+        }
     }
 
+    #[cfg(test)]
+    fn set_sort(&mut self, key: AppSortKey, direction: SortDirection) {
+        self.set_sort_with_motion(
+            key,
+            direction,
+            theme::motion_spec(EffectiveMotion::Off),
+            Instant::now(),
+        );
+    }
+
+    fn set_sort_with_motion(
+        &mut self,
+        key: AppSortKey,
+        direction: SortDirection,
+        motion: theme::MotionSpec,
+        now: Instant,
+    ) {
+        self.sort = SortSpec::new(key, direction);
+        self.sort_explicit = true;
+        self.rebuild_rows(motion, now);
+    }
+
+    #[cfg(test)]
     fn reset_sort(&mut self) {
+        self.reset_sort_with_motion(theme::motion_spec(EffectiveMotion::Off), Instant::now());
+    }
+
+    fn reset_sort_with_motion(&mut self, motion: theme::MotionSpec, now: Instant) {
         self.sort = SortSpec::default();
         self.sort_explicit = false;
-        self.rebuild_rows();
+        self.rebuild_rows(motion, now);
     }
 
     fn column_width(&self, col: usize) -> Pixels {
@@ -6931,25 +9205,7 @@ impl AppTable {
 
     fn cell_text(&self, row: usize, col: usize) -> Option<SharedString> {
         let app = self.app_at(row)?;
-        let strings = self.locale.strings();
-        let missing = || strings.table_missing.clone();
-        Some(
-            match col {
-                0 => app.name.clone(),
-                1 => app.publisher.clone().unwrap_or_else(missing),
-                2 => app.version.clone().unwrap_or_else(missing),
-                3 => app
-                    .estimated_size_kb
-                    .map(format_size_kb)
-                    .unwrap_or_else(missing),
-                _ => app
-                    .install_date
-                    .as_deref()
-                    .and_then(format_install_date)
-                    .unwrap_or_else(missing),
-            }
-            .into(),
-        )
+        Some(installed_app_cell_text(app, col, self.locale.strings()).into())
     }
 }
 
@@ -6966,31 +9222,42 @@ impl TableDelegate for AppTable {
         let strings = self.locale.strings();
         let key = COLUMNS.get(col).copied().unwrap_or(AppSortKey::Name);
         let sort = self.sort_indicator(key);
+        let paddings = Edges {
+            top: px(0.),
+            bottom: px(0.),
+            left: metrics::TABLE_CELL_PAD_X,
+            right: metrics::TABLE_CELL_PAD_X,
+        };
         match col {
             0 => Column::new("name", strings.col_name.clone())
                 .width(self.column_width(0))
                 .min_width(metrics::COL_NAME_MIN)
                 .max_width(metrics::COL_NAME_MAX)
+                .paddings(paddings)
                 .sort(sort),
             1 => Column::new("publisher", strings.col_publisher.clone())
                 .width(self.column_width(1))
                 .min_width(metrics::COL_PUBLISHER_MIN)
                 .max_width(metrics::COL_PUBLISHER_MAX)
+                .paddings(paddings)
                 .sort(sort),
             2 => Column::new("version", strings.col_version.clone())
                 .width(self.column_width(2))
                 .min_width(metrics::COL_VERSION_MIN)
                 .max_width(metrics::COL_VERSION_MAX)
+                .paddings(paddings)
                 .sort(sort),
             3 => Column::new("size", strings.col_size.clone())
                 .width(self.column_width(3))
                 .min_width(metrics::COL_SIZE_MIN)
                 .max_width(metrics::COL_SIZE_MAX)
+                .paddings(paddings)
                 .sort(sort),
             _ => Column::new("install_date", strings.col_install_date.clone())
                 .width(self.column_width(4))
                 .min_width(metrics::COL_INSTALL_DATE_MIN)
                 .max_width(metrics::COL_INSTALL_DATE_MAX)
+                .paddings(paddings)
                 .sort(sort),
         }
     }
@@ -7005,22 +9272,104 @@ impl TableDelegate for AppTable {
         let Some(key) = COLUMNS.get(col_ix).copied() else {
             return;
         };
+        let motion = theme::motion_spec(theme::effective_motion(cx));
+        let now = cx.background_executor().now();
         match sort {
-            ColumnSort::Ascending => self.set_sort(key, SortDirection::Ascending),
-            ColumnSort::Descending => self.set_sort(key, SortDirection::Descending),
-            ColumnSort::Default => self.reset_sort(),
+            ColumnSort::Ascending => {
+                self.set_sort_with_motion(key, SortDirection::Ascending, motion, now)
+            }
+            ColumnSort::Descending => {
+                self.set_sort_with_motion(key, SortDirection::Descending, motion, now)
+            }
+            ColumnSort::Default => self.reset_sort_with_motion(motion, now),
         }
         cx.notify();
     }
 
     fn row_key(&self, row_ix: usize, _: &App) -> Option<SelectionKey> {
-        self.rows
-            .get(row_ix)
-            .map(|&snapshot_index| SelectionKey::from(snapshot_index as u64 + 1))
+        self.app_id_at(row_ix)
+            .map(|id| SelectionKey::from(SharedString::from(id.to_string())))
     }
 
     fn cell_label(&self, row: usize, col: usize, _: &App) -> Option<SharedString> {
         self.cell_text(row, col)
+    }
+
+    fn render_th(
+        &mut self,
+        col_ix: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let tokens = theme::tokens(cx);
+        let strings = self.locale.strings();
+        let key = COLUMNS.get(col_ix).copied().unwrap_or(AppSortKey::Name);
+        let indicator = self.sort_indicator(key);
+        let sorted = !matches!(indicator, ColumnSort::Default);
+        let icon = match indicator {
+            ColumnSort::Ascending => IconName::SortAscending,
+            ColumnSort::Descending => IconName::SortDescending,
+            ColumnSort::Default => IconName::ChevronsUpDown,
+        };
+        let label = match col_ix {
+            0 => strings.col_name.clone(),
+            1 => strings.col_publisher.clone(),
+            2 => strings.col_version.clone(),
+            3 => strings.col_size.clone(),
+            _ => strings.col_install_date.clone(),
+        };
+        h_flex()
+            .id(("app-sort-header", col_ix))
+            .test_support()
+            .w_full()
+            .h_full()
+            .min_w_0()
+            .items_center()
+            .justify_between()
+            .gap(metrics::SPACE_1)
+            .cursor_pointer()
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(metrics::FONT_SM)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if sorted {
+                        tokens.text
+                    } else {
+                        tokens.text_muted
+                    })
+                    .child(label),
+            )
+            .child(
+                Icon::new(icon)
+                    .with_size(metrics::ICON_SM)
+                    .text_color(if sorted {
+                        tokens.accent_text
+                    } else {
+                        tokens.text_muted
+                    }),
+            )
+            .on_click(cx.listener(move |table, _, _window, cx| {
+                cx.stop_propagation();
+                let motion = theme::motion_spec(theme::effective_motion(cx));
+                let now = cx.background_executor().now();
+                let direction = table.delegate().next_sort_direction(key);
+                let selected = table.delegate().selected_id.clone();
+                table
+                    .delegate_mut()
+                    .set_sort_with_motion(key, direction, motion, now);
+                table.refresh(cx);
+                let target = selected
+                    .as_deref()
+                    .and_then(|id| table.delegate().row_of_id(id))
+                    .or_else(|| (table.delegate().rows_count(cx) > 0).then_some(0));
+                match target {
+                    Some(row) => table.set_selected_row(row, cx),
+                    None => table.clear_selection(cx),
+                }
+                cx.notify();
+            }))
     }
 
     fn render_td(
@@ -7037,6 +9386,7 @@ impl TableDelegate for AppTable {
         let strings = self.locale.strings();
         match col {
             0 => h_flex()
+                .h_full()
                 .items_center()
                 .gap(metrics::SPACE_2)
                 .min_w_0()
@@ -7046,7 +9396,16 @@ impl TableDelegate for AppTable {
                     metrics::AVATAR_SM,
                     cx,
                 ))
-                .child(div().min_w_0().flex_1().truncate().child(app.name.clone()))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .text_size(metrics::FONT_MD)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(tokens.text)
+                        .child(app.name.clone()),
+                )
                 .when(app.system_component, |this| {
                     this.child(flag_badge(
                         strings.badge_system_component.clone(),
@@ -7062,10 +9421,19 @@ impl TableDelegate for AppTable {
                     ))
                 })
                 .into_any_element(),
-            _ => div()
+            _ => h_flex()
+                .h_full()
+                .items_center()
                 .w_full()
-                .truncate()
-                .child(self.cell_text(row, col).unwrap_or_default())
+                .min_w_0()
+                .text_size(metrics::FONT_MD)
+                .text_color(tokens.text_muted)
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .child(self.cell_text(row, col).unwrap_or_default()),
+                )
                 .into_any_element(),
         }
     }
@@ -7073,10 +9441,43 @@ impl TableDelegate for AppTable {
     fn render_tr(
         &mut self,
         row_ix: usize,
-        _: &mut Window,
-        _: &mut Context<TableState<Self>>,
+        window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
     ) -> Stateful<Div> {
-        div().id(("app-row", row_ix))
+        let motion = theme::motion_spec(theme::effective_motion(cx));
+        let now = cx.background_executor().now();
+        let frame = self.row_frame(row_ix, motion, now);
+        let view_id = cx.entity().entity_id();
+        if frame.active {
+            theme::request_render_frame(window, view_id);
+        }
+        let id = self
+            .app_id_at(row_ix)
+            .map(row_motion::stable_row_hash)
+            .unwrap_or(row_ix as u64);
+        let mut row = div().id(("app-row", id));
+        let selected = self
+            .app_id_at(row_ix)
+            .is_some_and(|app_id| self.selected_id.as_deref() == Some(app_id));
+        if selected {
+            let tokens = theme::tokens(cx);
+            row = row.relative().child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(metrics::TABLE_SELECTION_MARKER)
+                    .bg(tokens.accent),
+            );
+        }
+        if frame.opacity < 1.0 {
+            row = row.opacity(frame.opacity);
+        }
+        if frame.offset != px(0.) {
+            row = row.relative().top(frame.offset);
+        }
+        row
     }
 
     fn render_empty(
@@ -7110,21 +9511,32 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", CloseModal, Some("UnisInventory")),
         KeyBinding::new("escape", CloseModal, Some("UnisModal")),
         KeyBinding::new("delete", UninstallSelected, Some("UnisInventory")),
+        KeyBinding::new("ctrl-tab", NextPage, Some("UnisInventory")),
+        KeyBinding::new("ctrl-shift-tab", PreviousPage, Some("UnisInventory")),
+        KeyBinding::new("ctrl-1", ShowSoftware, Some("UnisInventory")),
+        KeyBinding::new("ctrl-2", ShowSystemComponents, Some("UnisInventory")),
+        KeyBinding::new("ctrl-3", ShowUpdates, Some("UnisInventory")),
+        KeyBinding::new("ctrl-4", ShowSettings, Some("UnisInventory")),
     ]);
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     use gpui_kit::px;
     use unis_core::{
-        AppSource, ColumnWidths, INSTALL_DATE_COLUMN_MIN_WIDTH, InstallScope, InstalledApp,
-        NAME_COLUMN_MIN_WIDTH, PUBLISHER_COLUMN_MIN_WIDTH, SIZE_COLUMN_MIN_WIDTH,
+        AppSource, ColumnWidths, EffectiveMotion, INSTALL_DATE_COLUMN_MIN_WIDTH, InstallScope,
+        InstalledApp, NAME_COLUMN_MIN_WIDTH, PUBLISHER_COLUMN_MIN_WIDTH, SIZE_COLUMN_MIN_WIDTH,
         VERSION_COLUMN_MIN_WIDTH,
     };
 
-    use super::{AppFilter, AppSortKey, AppTable, Locale, SortDirection, fit_column_widths};
+    use crate::theme;
+
+    use super::{
+        AppCategory, AppFilter, AppSortKey, AppTable, Locale, SortDirection, fit_column_widths,
+    };
 
     #[test]
     fn table_delegate_filters_hides_and_sorts_indices() {
@@ -7148,21 +9560,70 @@ mod tests {
 
         table.set_filter(AppFilter {
             query: "zeta".to_string(),
-            include_system_and_updates: true,
+            category: AppCategory::SystemComponents,
         });
         assert_eq!(table.rows.len(), 1);
         assert_eq!(table.app_id_at(0), Some("system"));
 
-        table.set_filter(AppFilter {
-            query: String::new(),
-            include_system_and_updates: false,
-        });
+        table.set_filter(AppFilter::new());
         assert_eq!(table.rows.len(), 2);
         assert_eq!(table.row_of_id("big"), Some(0));
         assert_eq!(table.row_of_id("system"), None);
 
         table.reset_sort();
         assert_eq!(table.app_id_at(0), Some("small"));
+    }
+
+    #[test]
+    fn row_motion_starts_only_when_an_added_row_is_rendered() {
+        let mut big = test_app("big", "Beta");
+        let mut small = test_app("small", "alpha");
+        small.estimated_size_kb = Some(100);
+        big.estimated_size_kb = Some(2048);
+        let snapshot: Arc<[InstalledApp]> = Arc::from(vec![big, small].into_boxed_slice());
+        let alpha_only = AppFilter {
+            query: "alpha".to_string(),
+            ..Default::default()
+        };
+
+        let mut table = AppTable::new(Locale::En);
+        table.replace_snapshot(snapshot, AppFilter::new());
+        let start = Instant::now();
+        let full = theme::motion_spec(EffectiveMotion::Full);
+        table.set_filter_with_motion(alpha_only.clone(), full, start);
+        table.set_filter_with_motion(AppFilter::new(), full, start);
+        assert!(
+            table.row_entries.is_empty(),
+            "offscreen rows must not start animation state before rendering"
+        );
+        assert!(table.pending_row_entries.contains_key("big"));
+        let entering = table.row_frame(1, full, start);
+        assert!(entering.active);
+        assert!(entering.opacity < 0.1);
+        assert_eq!(entering.offset, full.row_offset);
+        assert!(table.pending_row_entries.is_empty());
+        assert!(table.row_entries.contains_key("big"));
+        let settled = table.row_frame(1, full, start + Duration::from_millis(200));
+        assert!(!settled.active);
+        assert_eq!(settled.opacity, 1.0);
+        assert!(!table.row_entries.contains_key("big"));
+
+        let reduced = theme::motion_spec(EffectiveMotion::Reduced);
+        table.set_filter_with_motion(alpha_only.clone(), reduced, start);
+        table.set_filter_with_motion(AppFilter::new(), reduced, start);
+        let entering = table.row_frame(1, reduced, start);
+        assert!(entering.active);
+        assert_eq!(entering.offset, px(0.));
+        assert!(entering.opacity < 1.0);
+
+        let off = theme::motion_spec(EffectiveMotion::Off);
+        table.set_filter_with_motion(alpha_only, off, start);
+        table.set_filter_with_motion(AppFilter::new(), off, start);
+        assert!(table.pending_row_entries.is_empty());
+        let immediate = table.row_frame(1, off, start);
+        assert!(!immediate.active);
+        assert_eq!(immediate.opacity, 1.0);
+        assert_eq!(immediate.offset, px(0.));
     }
 
     const COLUMN_MINIMUMS: [u16; 5] = [
@@ -7304,12 +9765,14 @@ mod headless_tests {
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
 
-    use gpui_kit::component::{ActiveTheme as _, table::TableDelegate as _};
+    use gpui_kit::component::{ActiveTheme as _, Theme, TitleBar, table::TableDelegate as _};
     use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
     use gpui_kit::{
-        Focusable as _, MouseButton, Pixels, ScrollDelta, TestAppContext, TextAlign, point, px,
-        size,
+        AppContext as _, Focusable as _, KeyDownEvent, KeyUpEvent, Keystroke, MouseButton,
+        ParentElement as _, Pixels, ScrollDelta, Styled as _, TestAppContext, TextAlign, point, px,
+        rems, size,
     };
     use parking_lot::Mutex;
     use unis_app::{
@@ -7318,22 +9781,26 @@ mod headless_tests {
         RestorePlan, RestorePlanItem, RestoreReport,
     };
     use unis_core::{
-        AppLanguage, AppSource, BackupEntry, BackupManifest, BackupPayload, BackupSummary,
-        ClassifiedLeftover, ColumnWidths, ExitOutcome, InstallScope, InstalledApp,
-        LeftoverCandidate, LeftoverClass, LeftoverReason, LeftoverReport, LeftoverSource,
-        LeftoverTarget, OwnershipEvidence, PathFacts, PlannedUninstallCommand, RegistryHive,
-        RegistryKeyRef, RegistryView, ThemePreference, UiSettings, UninstallMode, UninstallPlan,
-        UninstallResult, UninstallSnapshot,
+        AccentPreference, AccentPreset, AppLanguage, AppSource, AppearanceSettings, BackupEntry,
+        BackupManifest, BackupPayload, BackupSummary, BasePalettePreference, ClassifiedLeftover,
+        ColorHex, ColumnWidths, EffectiveMotion, EffectiveWindowMaterial, ExitOutcome,
+        InstallScope, InstalledApp, LeftoverCandidate, LeftoverClass, LeftoverReason,
+        LeftoverReport, LeftoverSource, LeftoverTarget, MaterialCapabilities,
+        MaterialUnavailableReason, MotionPreference, OwnershipEvidence, PathFacts,
+        PlannedUninstallCommand, RegistryHive, RegistryKeyRef, RegistryView, ResolvedTheme,
+        SystemAppearance, SystemHighContrastColors, SystemTheme, ThemePreference, UiSettings,
+        UninstallMode, UninstallPlan, UninstallResult, UninstallSnapshot, WindowMaterialPreference,
+        mica_unavailable_reason,
     };
 
     use crate::actions::{AppActions, ScanActionError, UninstallProgress};
-    use crate::theme::metrics;
+    use crate::theme::{self, metrics};
 
     use super::{
-        AppTable, CancelEffect, CleanupState, IconSource, InventorySource, InventoryView,
-        LeftoverRescan, Locale, Modal, NoopIconSource, NoticeTone, ScanRetry, SettingsBackend,
-        TaskOutcome, TaskOutcomeAction, TaskStage, bind_keys, cleanup_cancelled_message,
-        texture_from_icon,
+        AppCategory, AppSortKey, AppTable, AppearanceSource, CancelEffect, CleanupState,
+        IconSource, InventorySource, InventoryView, LeftoverRescan, Locale, Modal, NoopIconSource,
+        NoticeTone, ScanRetry, SettingsBackend, SortDirection, TaskOutcome, TaskOutcomeAction,
+        TaskStage, bind_keys, cleanup_cancelled_message, texture_from_icon,
     };
 
     struct FakeSource {
@@ -8083,6 +10550,711 @@ mod headless_tests {
         })
     }
 
+    #[derive(Clone)]
+    struct SharedAppearanceSource {
+        state: Arc<Mutex<SystemAppearance>>,
+    }
+
+    impl SharedAppearanceSource {
+        fn new(appearance: SystemAppearance) -> Self {
+            Self {
+                state: Arc::new(Mutex::new(appearance)),
+            }
+        }
+
+        fn set(&self, appearance: SystemAppearance) {
+            *self.state.lock() = appearance;
+        }
+    }
+
+    impl AppearanceSource for SharedAppearanceSource {
+        fn snapshot(&self) -> SystemAppearance {
+            *self.state.lock()
+        }
+    }
+
+    fn supported_mica_system() -> SystemAppearance {
+        SystemAppearance {
+            theme: SystemTheme::Light,
+            accent: ColorHex::from_rgb(0x00, 0x67, 0xC0),
+            transparency_enabled: true,
+            animations_enabled: true,
+            high_contrast: None,
+            materials: MaterialCapabilities {
+                mica_unavailable: None,
+            },
+        }
+    }
+
+    fn open_view_with_appearance(
+        cx: &mut TestAppContext,
+        source: FakeSource,
+        actions: Arc<FakeActions>,
+        locale: Locale,
+        settings: Arc<MemorySettingsBackend>,
+        appearance: SharedAppearanceSource,
+    ) -> (
+        gpui_kit::Entity<InventoryView>,
+        &mut gpui_kit::VisualTestContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            bind_keys(cx);
+        });
+        cx.add_window_view(move |window, cx| {
+            InventoryView::new_with_settings_and_appearance(
+                window,
+                cx,
+                Arc::new(source),
+                Arc::new(NoopIconSource),
+                actions,
+                locale,
+                settings,
+                Arc::new(appearance),
+            )
+        })
+    }
+
+    fn tall_settings_window(cx: &mut gpui_kit::VisualTestContext) {
+        let handle = cx.windows()[0];
+        cx.simulate_window_resize(handle, size(px(1000.), px(2000.)));
+        cx.update(|window, cx| window.render_frame(cx));
+    }
+
+    fn open_settings_panel(cx: &mut gpui_kit::VisualTestContext) {
+        cx.update(|window, cx| {
+            window.click("nav-settings", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+    }
+
+    fn pump_appearance(cx: &mut gpui_kit::VisualTestContext) {
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+    }
+
+    struct CaptureFrame {
+        content: gpui_kit::Entity<InventoryView>,
+        width: Pixels,
+        height: Pixels,
+    }
+
+    impl gpui_kit::Render for CaptureFrame {
+        fn render(
+            &mut self,
+            _: &mut gpui_kit::Window,
+            _: &mut gpui_kit::Context<Self>,
+        ) -> impl gpui_kit::IntoElement {
+            gpui_kit::div()
+                .w(self.width)
+                .h(self.height)
+                .child(self.content.clone())
+        }
+    }
+
+    struct CaptureKeepAlive;
+
+    impl gpui_kit::Render for CaptureKeepAlive {
+        fn render(
+            &mut self,
+            _: &mut gpui_kit::Window,
+            _: &mut gpui_kit::Context<Self>,
+        ) -> impl gpui_kit::IntoElement {
+            gpui_kit::div().size_full()
+        }
+    }
+
+    #[test]
+    #[ignore = "renders real GPUI windows and writes fictional-data screenshots"]
+    fn render_appearance_screenshots() {
+        let output = PathBuf::from(
+            std::env::var("UNIS_SCREENSHOT_DIR")
+                .expect("set UNIS_SCREENSHOT_DIR to the screenshot output directory"),
+        );
+        let outcome = Arc::new(Mutex::new(None));
+        let outcome_for_app = outcome.clone();
+
+        gpui_kit::application()
+            .with_assets(gpui_kit::assets::AllAssets)
+            .run(move |cx| {
+                gpui_kit::init(cx);
+                bind_keys(cx);
+                gpui_kit::open_window(
+                    gpui_kit::WindowOptions {
+                        window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds {
+                            origin: Default::default(),
+                            size: size(px(1.), px(1.)),
+                        })),
+                        show: false,
+                        ..Default::default()
+                    },
+                    cx,
+                    |_, cx| cx.new(|_| CaptureKeepAlive),
+                )
+                .detach();
+                cx.spawn(async move |cx| {
+                    let result = render_all_appearance_screenshots(cx, &output).await;
+                    *outcome_for_app.lock() = Some(result);
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            });
+
+        outcome
+            .lock()
+            .take()
+            .expect("capture task should finish")
+            .expect("appearance screenshots should render");
+    }
+
+    struct CaptureWindow {
+        handle: gpui_kit::AnyWindowHandle,
+        appearance: SharedAppearanceSource,
+        content: gpui_kit::Entity<InventoryView>,
+        platform_scale: f32,
+    }
+
+    const CAPTURE_WIDTH: f32 = 1100.;
+    const CAPTURE_HEIGHT: f32 = 720.;
+
+    async fn render_all_appearance_screenshots(
+        cx: &mut gpui_kit::AsyncApp,
+        output: &std::path::Path,
+    ) -> Result<(), String> {
+        let window = open_capture_window(
+            cx,
+            Locale::ZhCn,
+            UiSettings::default(),
+            supported_mica_system(),
+        )
+        .await?;
+        set_capture_scale(cx, &window, 1.0).await?;
+        open_settings(cx, &window).await?;
+        scroll_control_to_top(cx, &window, "settings-theme-system", 104.).await?;
+        save_capture(
+            cx,
+            &window,
+            output.join("appearance-zh-light-windows11-mica.png"),
+            1.0,
+        )?;
+        scroll_control_to_top(cx, &window, "settings-material-system", 100.).await?;
+        save_capture(
+            cx,
+            &window,
+            output.join("appearance-zh-light-settings-motion.png"),
+            1.0,
+        )?;
+        click_capture(cx, &window, "settings-theme-dark").await?;
+        click_capture(cx, &window, "settings-base-warm").await?;
+        click_capture(cx, &window, "settings-accent-violet").await?;
+        scroll_control_to_top(cx, &window, "settings-theme-system", 104.).await?;
+        save_capture(
+            cx,
+            &window,
+            output.join("appearance-zh-dark-warm-violet.png"),
+            1.0,
+        )?;
+        click_capture(cx, &window, "settings-reset-appearance").await?;
+        scroll_control_to_top(cx, &window, "settings-theme-system", 104.).await?;
+
+        window.appearance.set(SystemAppearance {
+            theme: SystemTheme::Light,
+            accent: ColorHex::from_rgb(0x00, 0x67, 0xC0),
+            transparency_enabled: true,
+            animations_enabled: false,
+            high_contrast: None,
+            materials: MaterialCapabilities {
+                mica_unavailable: Some(MaterialUnavailableReason::UnsupportedWindowsVersion),
+            },
+        });
+        wait(cx, 350).await;
+        scroll_control_to_top(cx, &window, "settings-material-system", 100.).await?;
+        save_capture(
+            cx,
+            &window,
+            output.join("appearance-windows10-solid-fallback-zh-light.png"),
+            1.0,
+        )?;
+
+        window.appearance.set(supported_mica_system());
+        wait(cx, 350).await;
+        save_capture(
+            cx,
+            &window,
+            output.join("appearance-windows11-real-mica-zh-light.png"),
+            1.0,
+        )?;
+
+        window.appearance.set(SystemAppearance {
+            high_contrast: Some(SystemHighContrastColors::default()),
+            ..supported_mica_system()
+        });
+        wait(cx, 350).await;
+        scroll_settings(cx, &window, -5_000.).await?;
+        save_capture(
+            cx,
+            &window,
+            output.join("appearance-high-contrast-override-zh.png"),
+            1.0,
+        )?;
+        click_capture(cx, &window, "settings-motion-reduced").await?;
+        scroll_control_to_top(cx, &window, "settings-material-system", 100.).await?;
+        save_capture(
+            cx,
+            &window,
+            output.join("appearance-high-contrast-motion-adjusted-zh.png"),
+            1.0,
+        )?;
+
+        window.appearance.set(SystemAppearance {
+            animations_enabled: false,
+            ..supported_mica_system()
+        });
+        wait(cx, 350).await;
+        click_capture(cx, &window, "settings-motion-system").await?;
+        scroll_control_to_top(cx, &window, "settings-motion-system", 100.).await?;
+        save_capture(
+            cx,
+            &window,
+            output.join("appearance-follow-windows-animation-off-zh-light.png"),
+            1.0,
+        )?;
+        close_capture_window(cx, window).await?;
+
+        let custom_settings = UiSettings {
+            language: Some(AppLanguage::En),
+            theme: ThemePreference::Dark,
+            base_palette: BasePalettePreference::Custom(ColorHex::from_rgb(0x8A, 0x6A, 0x3D)),
+            accent: AccentPreference::Custom(ColorHex::from_rgb(0xFF, 0xF8, 0x00)),
+            motion: MotionPreference::Full,
+            ..UiSettings::default()
+        };
+        let window =
+            open_capture_window(cx, Locale::En, custom_settings, supported_mica_system()).await?;
+        set_capture_scale(cx, &window, 1.0).await?;
+        open_settings(cx, &window).await?;
+        scroll_control_to_top(cx, &window, "settings-accent-system", 64.).await?;
+        save_capture(
+            cx,
+            &window,
+            output.join("appearance-en-dark-custom-colors.png"),
+            1.0,
+        )?;
+        click_capture(cx, &window, "settings-motion-reduced").await?;
+        scroll_control_to_top(cx, &window, "settings-motion-system", 100.).await?;
+        save_capture(
+            cx,
+            &window,
+            output.join("appearance-motion-reduced-en-dark.png"),
+            1.0,
+        )?;
+        click_capture(cx, &window, "settings-motion-off").await?;
+        scroll_control_to_top(cx, &window, "settings-motion-system", 100.).await?;
+        save_capture(
+            cx,
+            &window,
+            output.join("appearance-motion-off-en-dark.png"),
+            1.0,
+        )?;
+        close_capture_window(cx, window).await?;
+
+        let reset_settings = UiSettings {
+            language: Some(AppLanguage::En),
+            theme: ThemePreference::Dark,
+            base_palette: BasePalettePreference::Warm,
+            accent: AccentPreference::Preset(AccentPreset::Violet),
+            motion: MotionPreference::Off,
+            include_system_and_updates: true,
+            column_widths: ColumnWidths::from_array([340, 220, 120, 100, 130]),
+            ..UiSettings::default()
+        };
+        let window =
+            open_capture_window(cx, Locale::En, reset_settings, supported_mica_system()).await?;
+        set_capture_scale(cx, &window, 1.0).await?;
+        open_settings(cx, &window).await?;
+        click_capture(cx, &window, "settings-reset-appearance").await?;
+        scroll_control_to_top(cx, &window, "settings-theme-system", 104.).await?;
+        save_capture(
+            cx,
+            &window,
+            output.join("appearance-reset-preserves-other-settings-en.png"),
+            1.0,
+        )?;
+        close_capture_window(cx, window).await?;
+
+        for (scale, name) in [
+            (1.0, "appearance-en-100.png"),
+            (1.25, "appearance-en-125.png"),
+            (1.5, "appearance-en-150.png"),
+            (2.0, "appearance-en-200.png"),
+        ] {
+            let settings = UiSettings {
+                language: Some(AppLanguage::En),
+                motion: MotionPreference::Full,
+                ..UiSettings::default()
+            };
+            let window =
+                open_capture_window(cx, Locale::En, settings, supported_mica_system()).await?;
+            set_capture_scale(cx, &window, scale).await?;
+            open_settings(cx, &window).await?;
+            scroll_control_to_top(cx, &window, "settings-theme-system", 104.).await?;
+            save_capture(cx, &window, output.join(name), scale)?;
+            close_capture_window(cx, window).await?;
+        }
+
+        let window = open_capture_window(
+            cx,
+            Locale::ZhCn,
+            UiSettings::default(),
+            supported_mica_system(),
+        )
+        .await?;
+        set_capture_scale(cx, &window, 1.0).await?;
+        save_capture(
+            cx,
+            &window,
+            output.join("appearance-inventory-zh-light.png"),
+            1.0,
+        )?;
+        close_capture_window(cx, window).await?;
+
+        let inventory_settings = UiSettings {
+            language: Some(AppLanguage::En),
+            theme: ThemePreference::Dark,
+            base_palette: BasePalettePreference::Warm,
+            accent: AccentPreference::Preset(AccentPreset::Violet),
+            motion: MotionPreference::Reduced,
+            include_system_and_updates: true,
+            ..UiSettings::default()
+        };
+        let window =
+            open_capture_window(cx, Locale::En, inventory_settings, supported_mica_system())
+                .await?;
+        set_capture_scale(cx, &window, 1.0).await?;
+        save_capture(
+            cx,
+            &window,
+            output.join("appearance-inventory-en-dark.png"),
+            1.0,
+        )?;
+        cx.update_window(window.handle, |_, window, cx| {
+            window.click("nav-system-components", cx);
+            window.render_frame(cx);
+        })
+        .map_err(|error| format!("opening system components for capture: {error}"))?;
+        wait(cx, 260).await;
+        save_capture(
+            cx,
+            &window,
+            output.join("appearance-inventory-en-dark-system-components.png"),
+            1.0,
+        )?;
+        close_capture_window(cx, window).await
+    }
+
+    async fn open_capture_window(
+        cx: &mut gpui_kit::AsyncApp,
+        locale: Locale,
+        settings: UiSettings,
+        system: SystemAppearance,
+    ) -> Result<CaptureWindow, String> {
+        let backend = Arc::new(MemorySettingsBackend::with_settings(settings));
+        let appearance = SharedAppearanceSource::new(system);
+        let content_appearance = appearance.clone();
+        let content_slot: Arc<parking_lot::Mutex<Option<gpui_kit::Entity<InventoryView>>>> =
+            Arc::new(parking_lot::Mutex::new(None));
+        let content_slot_for_build = content_slot.clone();
+        let options = gpui_kit::WindowOptions {
+            window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds {
+                origin: Default::default(),
+                size: size(px(CAPTURE_WIDTH), px(CAPTURE_HEIGHT)),
+            })),
+            show: false,
+            ..TitleBar::window_options()
+        };
+        let opening = cx.update(|cx| {
+            gpui_kit::open_window(options, cx, move |window, cx| {
+                window.set_window_title("unis");
+                Theme::sync_system_appearance(Some(window), cx);
+                let content = cx.new(|cx| {
+                    InventoryView::new_with_settings_and_appearance(
+                        window,
+                        cx,
+                        Arc::new(FakeSource::ok(fixture_apps())),
+                        Arc::new(NoopIconSource),
+                        Arc::new(FakeActions::new()),
+                        locale,
+                        backend,
+                        Arc::new(content_appearance),
+                    )
+                });
+                content.update(cx, |view, _| {
+                    view.capture_viewport = Some(size(px(CAPTURE_WIDTH), px(CAPTURE_HEIGHT)));
+                });
+                content_slot_for_build.lock().replace(content.clone());
+                cx.new(|_| CaptureFrame {
+                    content,
+                    width: px(CAPTURE_WIDTH),
+                    height: px(CAPTURE_HEIGHT),
+                })
+            })
+        });
+        let (handle, _) = opening
+            .await
+            .map_err(|error| format!("opening capture window: {error}"))?;
+        wait(cx, 450).await;
+        let platform_scale = cx
+            .update_window(handle, |_, window, _| window.scale_factor())
+            .map_err(|error| format!("reading capture scale: {error}"))?;
+        let content = content_slot
+            .lock()
+            .take()
+            .expect("capture content is created with the window");
+        Ok(CaptureWindow {
+            handle,
+            appearance,
+            content,
+            platform_scale,
+        })
+    }
+
+    async fn close_capture_window(
+        cx: &mut gpui_kit::AsyncApp,
+        window: CaptureWindow,
+    ) -> Result<(), String> {
+        cx.update_window(window.handle, |_, window, _| window.remove_window())
+            .map_err(|error| format!("closing capture window: {error}"))?;
+        wait(cx, 180).await;
+        Ok(())
+    }
+
+    async fn set_capture_scale(
+        cx: &mut gpui_kit::AsyncApp,
+        window: &CaptureWindow,
+        scale: f32,
+    ) -> Result<(), String> {
+        let logical_width = (CAPTURE_WIDTH * scale / window.platform_scale).max(CAPTURE_WIDTH);
+        let logical_height = (CAPTURE_HEIGHT * scale / window.platform_scale).max(CAPTURE_HEIGHT);
+        cx.update_window(window.handle, |_, window, _| {
+            window.resize(size(px(logical_width), px(logical_height)));
+            window.refresh();
+        })
+        .map_err(|error| format!("resizing capture window: {error}"))?;
+        for _ in 0..80 {
+            wait(cx, 25).await;
+            let settled = cx
+                .update_window(window.handle, |_, window, _| {
+                    let viewport = window.viewport_size();
+                    (f32::from(viewport.width) - logical_width).abs() <= 1.5
+                        && (f32::from(viewport.height) - logical_height).abs() <= 1.5
+                })
+                .map_err(|error| format!("measuring capture window: {error}"))?;
+            if settled {
+                break;
+            }
+        }
+        cx.update_window(window.handle, |_, window, cx| {
+            window.set_scale_factor(scale);
+            window.refresh();
+            window.render_frame(cx);
+        })
+        .map_err(|error| format!("scaling capture window: {error}"))?;
+        wait(cx, 80).await;
+        Ok(())
+    }
+
+    async fn open_settings(
+        cx: &mut gpui_kit::AsyncApp,
+        window: &CaptureWindow,
+    ) -> Result<(), String> {
+        cx.update_window(window.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("nav-settings", cx);
+            window.render_frame(cx);
+        })
+        .map_err(|error| format!("opening settings: {error}"))?;
+        wait(cx, 280).await;
+        Ok(())
+    }
+
+    async fn scroll_settings(
+        cx: &mut gpui_kit::AsyncApp,
+        window: &CaptureWindow,
+        downwards: f32,
+    ) -> Result<(), String> {
+        let content = window.content.clone();
+        cx.update_window(window.handle, move |_, window, cx| {
+            window.render_frame(cx);
+            let current = content.read(cx).settings_scroll.offset().y;
+            set_capture_settings_offset(&content, window, cx, current - px(downwards));
+            window.render_frame(cx);
+        })
+        .map_err(|error| format!("scrolling settings: {error}"))?;
+        wait(cx, 80).await;
+        Ok(())
+    }
+
+    async fn scroll_control_to_top(
+        cx: &mut gpui_kit::AsyncApp,
+        window: &CaptureWindow,
+        id: &'static str,
+        gap_above: f32,
+    ) -> Result<(), String> {
+        scroll_settings(cx, window, -5_000.).await?;
+        let content = window.content.clone();
+        cx.update_window(window.handle, move |_, window, cx| {
+            window.render_frame(cx);
+            let body = window.find("settings-scroll-body").bounds();
+            let target = window.find(id).bounds();
+            let offset = body.origin.y - target.origin.y + px(gap_above);
+            let current = content.read(cx).settings_scroll.offset().y;
+            set_capture_settings_offset(&content, window, cx, current + offset);
+            window.render_frame(cx);
+        })
+        .map_err(|error| format!("positioning {id}: {error}"))?;
+        wait(cx, 80).await;
+        Ok(())
+    }
+
+    async fn click_capture(
+        cx: &mut gpui_kit::AsyncApp,
+        window: &CaptureWindow,
+        id: &'static str,
+    ) -> Result<(), String> {
+        for _ in 0..4 {
+            let offset = cx
+                .update_window(window.handle, |_, window, cx| {
+                    window.render_frame(cx);
+                    let target = window.find(id).bounds();
+                    let body = window.find("settings-scroll-body").bounds();
+                    body.origin.y + body.size.height / 2.
+                        - target.origin.y
+                        - target.size.height / 2.
+                })
+                .map_err(|error| format!("positioning {id} for capture: {error}"))?;
+            if f32::from(offset).abs() <= 4. {
+                break;
+            }
+            let content = window.content.clone();
+            cx.update_window(window.handle, move |_, window, cx| {
+                let current = content.read(cx).settings_scroll.offset().y;
+                set_capture_settings_offset(&content, window, cx, current + offset);
+                window.render_frame(cx);
+            })
+            .map_err(|error| format!("positioning {id} for capture: {error}"))?;
+            wait(cx, 40).await;
+        }
+        cx.update_window(window.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(id, cx);
+            window.render_frame(cx);
+        })
+        .map_err(|error| format!("clicking {id}: {error}"))?;
+        wait(cx, 180).await;
+        Ok(())
+    }
+
+    fn set_capture_settings_offset(
+        content: &gpui_kit::Entity<InventoryView>,
+        window: &mut gpui_kit::Window,
+        cx: &mut gpui_kit::App,
+        target: Pixels,
+    ) {
+        let max = content.read(cx).settings_scroll.max_offset().y;
+        let clamped = target.clamp(-max, px(0.));
+        // Capture setup positions the settings page directly. Step below the
+        // smooth-scroll external-step threshold so these setup moves are
+        // not mistaken for user wheel input and animated.
+        loop {
+            let current = content.read(cx).settings_scroll.offset().y;
+            if current == clamped {
+                break;
+            }
+            let step = px(40.);
+            let next = if clamped > current {
+                (current + step).min(clamped)
+            } else {
+                (current - step).max(clamped)
+            };
+            content.update(cx, |view, cx| {
+                view.settings_scroll.set_offset(point(px(0.), next));
+                cx.notify();
+            });
+            window.render_frame(cx);
+        }
+    }
+
+    async fn wait(cx: &gpui_kit::AsyncApp, milliseconds: u64) {
+        cx.background_executor()
+            .timer(Duration::from_millis(milliseconds))
+            .await;
+    }
+
+    fn save_capture(
+        cx: &mut gpui_kit::AsyncApp,
+        window: &CaptureWindow,
+        path: PathBuf,
+        scale: f32,
+    ) -> Result<(), String> {
+        save_window_png(
+            cx,
+            window.handle,
+            path,
+            (CAPTURE_WIDTH * scale).round() as u32,
+            (CAPTURE_HEIGHT * scale).round() as u32,
+        )
+    }
+
+    fn save_window_png(
+        cx: &mut gpui_kit::AsyncApp,
+        handle: gpui_kit::AnyWindowHandle,
+        path: PathBuf,
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        let image = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.render_to_image()
+            })
+            .map_err(|error| format!("reading capture window: {error}"))?
+            .map_err(|error| format!("rendering capture window: {error}"))?;
+        if width > image.width() || height > image.height() {
+            return Err(format!(
+                "{} rendered at {}x{}, smaller than the requested {width}x{height}",
+                path.display(),
+                image.width(),
+                image.height()
+            ));
+        }
+        let image = if image.width() == width && image.height() == height {
+            image
+        } else {
+            image::imageops::crop_imm(&image, 0, 0, width, height).to_image()
+        };
+        let first = *image.get_pixel(0, 0);
+        if image.pixels().all(|pixel| *pixel == first) {
+            return Err(format!("{} rendered a blank image", path.display()));
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("creating {}: {error}", parent.display()))?;
+        }
+        image
+            .save(&path)
+            .map_err(|error| format!("saving {}: {error}", path.display()))?;
+        eprintln!(
+            "rendered {} ({}x{})",
+            path.display(),
+            image.width(),
+            image.height()
+        );
+        Ok(())
+    }
+
     struct FakeIconSource {
         icons: Vec<AppIcon>,
     }
@@ -8218,21 +11390,147 @@ mod headless_tests {
     }
 
     #[gpui_kit::test]
-    fn shows_system_items_when_the_filter_is_enabled(cx: &mut TestAppContext) {
+    fn top_navigation_switches_software_components_and_updates(cx: &mut TestAppContext) {
         let (view, cx) = open_view(cx, FakeSource::ok(fixture_apps()), Locale::En);
         cx.run_until_parked();
         cx.update(|window, cx| window.render_frame(cx));
 
         cx.update(|window, cx| {
-            window.click("show-system-and-updates", cx);
+            window.click("nav-system-components", cx);
             window.render_frame(cx);
         });
         view.read_with(cx, |view, cx| {
-            assert!(view.filter.include_system_and_updates);
+            assert_eq!(view.page, super::InventoryPage::SystemComponents);
+            assert_eq!(view.filter.category, AppCategory::SystemComponents);
             let table = view.table.read(cx);
-            assert_eq!(table.delegate().rows_count(cx), 4);
-            assert_eq!(table.delegate().app_id_at(2), Some("update"));
-            assert_eq!(table.delegate().app_id_at(3), Some("system"));
+            assert_eq!(table.delegate().rows_count(cx), 1);
+            assert_eq!(table.delegate().app_id_at(0), Some("system"));
+        });
+
+        cx.update(|window, cx| {
+            window.click("nav-updates", cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.page, super::InventoryPage::Updates);
+            assert_eq!(view.filter.category, AppCategory::Updates);
+            let table = view.table.read(cx);
+            assert_eq!(table.delegate().rows_count(cx), 1);
+            assert_eq!(table.delegate().app_id_at(0), Some("update"));
+        });
+
+        cx.update(|window, cx| {
+            window.click("nav-software", cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.page, super::InventoryPage::Software);
+            assert_eq!(view.filter.category, AppCategory::Software);
+            let table = view.table.read(cx);
+            assert_eq!(table.delegate().rows_count(cx), 2);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn clicking_a_column_header_toggles_between_descending_and_ascending(cx: &mut TestAppContext) {
+        let (view, cx) = open_view(cx, FakeSource::ok(fixture_apps()), Locale::En);
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        settle_scroll(cx);
+
+        view.read_with(cx, |view, cx| {
+            let table = view.table.read(cx);
+            assert!(!table.delegate().sort_explicit);
+            assert_eq!(view.selected_id.as_deref(), Some("contoso"));
+        });
+
+        cx.update(|window, cx| {
+            window.click(("app-sort-header", 3_usize), cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, cx| {
+            let table = view.table.read(cx);
+            let delegate = table.delegate();
+            assert!(delegate.sort_explicit);
+            assert_eq!(delegate.sort.key, AppSortKey::Size);
+            assert_eq!(delegate.sort.direction, SortDirection::Descending);
+            assert_eq!(delegate.app_id_at(0), Some("contoso"));
+            assert_eq!(delegate.app_id_at(1), Some("fabrikam"));
+            assert_eq!(delegate.selected_id.as_deref(), Some("contoso"));
+            assert_eq!(table.selected_row(), delegate.row_of_id("contoso"));
+        });
+
+        cx.update(|window, cx| {
+            window.click(("app-sort-header", 3_usize), cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, cx| {
+            let table = view.table.read(cx);
+            let delegate = table.delegate();
+            assert_eq!(delegate.sort.key, AppSortKey::Size);
+            assert_eq!(delegate.sort.direction, SortDirection::Ascending);
+            assert_eq!(delegate.app_id_at(0), Some("fabrikam"));
+            assert_eq!(delegate.app_id_at(1), Some("contoso"));
+            assert_eq!(view.selected_id.as_deref(), Some("contoso"));
+            assert_eq!(table.selected_row(), delegate.row_of_id("contoso"));
+        });
+
+        cx.update(|window, cx| {
+            window.click(("app-sort-header", 3_usize), cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, cx| {
+            let delegate = view.table.read(cx).delegate();
+            assert_eq!(delegate.sort.direction, SortDirection::Descending);
+        });
+
+        cx.update(|window, cx| {
+            window.click(("app-sort-header", 0_usize), cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, cx| {
+            let delegate = view.table.read(cx).delegate();
+            assert_eq!(delegate.sort.key, AppSortKey::Name);
+            assert_eq!(delegate.sort.direction, SortDirection::Descending);
+            assert_eq!(delegate.app_id_at(0), Some("fabrikam"));
+            assert_eq!(delegate.app_id_at(1), Some("contoso"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn keyboard_switches_top_pages_while_search_is_focused(cx: &mut TestAppContext) {
+        let (view, cx) = open_view(cx, FakeSource::ok(fixture_apps()), Locale::En);
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(
+                view.read(cx)
+                    .search
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
+        });
+
+        cx.simulate_keystrokes("ctrl-tab");
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.page, super::InventoryPage::SystemComponents);
+        });
+        cx.simulate_keystrokes("ctrl-3");
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.page, super::InventoryPage::Updates);
+        });
+        cx.simulate_keystrokes("ctrl-4");
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.page, super::InventoryPage::Settings);
+        });
+        cx.simulate_keystrokes("ctrl-shift-tab");
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.page, super::InventoryPage::Updates);
+        });
+        cx.simulate_keystrokes("ctrl-1");
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.page, super::InventoryPage::Software);
         });
     }
 
@@ -8284,6 +11582,7 @@ mod headless_tests {
             theme: ThemePreference::Dark,
             include_system_and_updates: true,
             column_widths: ColumnWidths::from_array([320, 210, 140, 100, 150]),
+            ..UiSettings::default()
         }));
         let (view, cx) = open_view_with_settings(
             cx,
@@ -8299,9 +11598,13 @@ mod headless_tests {
             assert_eq!(view.locale, Locale::En);
             assert_eq!(view.settings.language, Some(AppLanguage::En));
             assert_eq!(view.settings.theme, ThemePreference::Dark);
-            assert!(view.filter.include_system_and_updates);
+            assert_eq!(view.filter.category, AppCategory::Software);
+            assert!(
+                view.settings.include_system_and_updates,
+                "legacy preference stays readable without changing the default page"
+            );
             let table = view.table.read(cx);
-            assert_eq!(table.delegate().rows_count(cx), 4);
+            assert_eq!(table.delegate().rows_count(cx), 2);
             assert_eq!(table.col_width(0), Some(px(320.)));
             assert_eq!(table.col_width(1), Some(px(210.)));
             assert_eq!(table.col_width(4), Some(px(150.)));
@@ -8317,7 +11620,7 @@ mod headless_tests {
     }
 
     #[gpui_kit::test]
-    fn settings_dialog_updates_persists_and_resets_preferences(cx: &mut TestAppContext) {
+    fn settings_page_updates_persists_and_resets_preferences(cx: &mut TestAppContext) {
         let backend = Arc::new(MemorySettingsBackend::default());
         let (view, cx) = open_view_with_settings(
             cx,
@@ -8329,11 +11632,12 @@ mod headless_tests {
         cx.run_until_parked();
         cx.update(|window, cx| window.render_frame(cx));
         cx.update(|window, cx| {
-            window.click("open-settings", cx);
+            window.click("nav-settings", cx);
             window.render_frame(cx);
         });
         view.read_with(cx, |view, _| {
-            assert!(matches!(view.modal, Some(Modal::Settings)));
+            assert_eq!(view.page, super::InventoryPage::Settings);
+            assert!(view.modal.is_none());
         });
         cx.update(|window, _| {
             for id in [
@@ -8342,13 +11646,19 @@ mod headless_tests {
                 "settings-theme-system",
                 "settings-theme-light",
                 "settings-theme-dark",
-                "settings-show-system-and-updates",
                 "settings-reset-columns",
                 "settings-reset",
-                "settings-done",
+                "settings-reset-appearance",
             ] {
                 assert!(window.try_find(id).is_some(), "{id} is missing");
             }
+            assert!(
+                window
+                    .try_find("settings-show-system-and-updates")
+                    .is_none()
+            );
+            assert!(window.try_find("settings-done").is_none());
+            assert!(window.try_find("settings-page").is_some());
         });
 
         cx.update(|window, cx| {
@@ -8373,22 +11683,6 @@ mod headless_tests {
             Some(ThemePreference::Dark)
         );
 
-        cx.update(|window, cx| {
-            window.click("settings-show-system-and-updates", cx);
-            window.render_frame(cx);
-        });
-        cx.run_until_parked();
-        view.read_with(cx, |view, cx| {
-            assert!(view.filter.include_system_and_updates);
-            assert_eq!(view.table.read(cx).delegate().rows_count(cx), 4);
-        });
-        assert_eq!(
-            backend
-                .last_saved()
-                .map(|settings| settings.include_system_and_updates),
-            Some(true)
-        );
-
         cx.update(|_, cx| {
             view.update(cx, |view, cx| {
                 view.apply_column_widths(&[px(340.), px(220.), px(120.), px(100.), px(130.)], cx);
@@ -8401,6 +11695,15 @@ mod headless_tests {
                 .map(|settings| settings.column_widths.to_array()),
             Some([340, 220, 120, 100, 130])
         );
+        cx.update(|window, cx| {
+            window.scroll(
+                "settings-scroll-body",
+                ScrollDelta::Pixels(point(px(0.), px(-5_000.))),
+                cx,
+            );
+            window.render_frame(cx);
+        });
+        settle_scroll(cx);
         cx.update(|window, cx| {
             window.render_frame(cx);
             window.click("settings-reset-columns", cx);
@@ -8424,29 +11727,30 @@ mod headless_tests {
         view.read_with(cx, |view, cx| {
             assert_eq!(view.locale, Locale::ZhCn);
             assert_eq!(view.settings, UiSettings::default());
-            assert!(!view.filter.include_system_and_updates);
+            assert_eq!(view.filter.category, AppCategory::Software);
             assert_eq!(view.table.read(cx).delegate().rows_count(cx), 2);
-            assert!(matches!(view.modal, Some(Modal::Settings)));
+            assert_eq!(view.page, super::InventoryPage::Settings);
+            assert!(view.modal.is_none());
             assert!(view.settings_error.is_none());
         });
         assert_eq!(backend.resets(), 1);
 
         cx.update(|window, cx| {
-            window.click("settings-done", cx);
+            window.click("nav-software", cx);
             window.render_frame(cx);
         });
-        cx.update(|window, cx| {
-            view.read_with(cx, |view, cx| {
-                assert!(view.modal.is_none());
-                assert!(view.search.read(cx).focus_handle(cx).is_focused(window));
-            });
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.page, super::InventoryPage::Software);
+            assert_eq!(view.filter.category, AppCategory::Software);
+            assert_eq!(view.table.read(cx).delegate().rows_count(cx), 2);
+            assert!(view.modal.is_none());
         });
     }
 
     #[gpui_kit::test]
-    fn title_bar_and_toolbar_changes_are_saved(cx: &mut TestAppContext) {
+    fn title_bar_toggles_are_saved(cx: &mut TestAppContext) {
         let backend = Arc::new(MemorySettingsBackend::default());
-        let (view, cx) = open_view_with_settings(
+        let (_view, cx) = open_view_with_settings(
             cx,
             FakeSource::ok(fixture_apps()),
             Arc::new(FakeActions::new()),
@@ -8474,33 +11778,6 @@ mod headless_tests {
         assert_eq!(
             backend.last_saved().map(|settings| settings.theme),
             Some(ThemePreference::Dark)
-        );
-
-        cx.update(|window, cx| {
-            window.click("show-system-and-updates", cx);
-            window.render_frame(cx);
-        });
-        cx.run_until_parked();
-        assert_eq!(
-            backend
-                .last_saved()
-                .map(|settings| settings.include_system_and_updates),
-            Some(true)
-        );
-        cx.update(|window, cx| {
-            window.click("show-system-and-updates", cx);
-            window.render_frame(cx);
-        });
-        cx.run_until_parked();
-        view.read_with(cx, |view, cx| {
-            assert!(!view.filter.include_system_and_updates);
-            assert_eq!(view.table.read(cx).delegate().rows_count(cx), 2);
-        });
-        assert_eq!(
-            backend
-                .last_saved()
-                .map(|settings| settings.include_system_and_updates),
-            Some(false)
         );
     }
 
@@ -8566,12 +11843,12 @@ mod headless_tests {
             assert_eq!(view.table.read(cx).delegate().rows_count(cx), 2);
         });
         cx.update(|window, cx| {
-            window.click("open-settings", cx);
+            window.click("nav-settings", cx);
             window.render_frame(cx);
         });
         cx.update(|window, _| assert!(window.try_find("settings-error").is_some()));
         cx.update(|window, cx| {
-            window.click("modal-close", cx);
+            window.click("nav-software", cx);
             window.render_frame(cx);
         });
 
@@ -8588,7 +11865,7 @@ mod headless_tests {
             assert!(view.settings_error.is_some());
         });
         cx.update(|window, cx| {
-            window.click("open-settings", cx);
+            window.click("nav-settings", cx);
             window.render_frame(cx);
         });
         cx.update(|window, _| assert!(window.try_find("settings-error").is_some()));
@@ -8603,13 +11880,14 @@ mod headless_tests {
         view.read_with(cx, |view, cx| {
             assert_eq!(view.settings.theme, ThemePreference::Light);
             assert!(view.settings_error.is_none());
-            assert!(matches!(view.modal, Some(Modal::Settings)));
+            assert_eq!(view.page, super::InventoryPage::Settings);
+            assert!(view.modal.is_none());
             assert!(view.table.read(cx).delegate().rows_count(cx) == 2);
         });
     }
 
     #[gpui_kit::test]
-    fn escape_closes_settings_and_traps_focus(cx: &mut TestAppContext) {
+    fn leaving_settings_returns_to_the_software_list(cx: &mut TestAppContext) {
         let backend = Arc::new(MemorySettingsBackend::default());
         let (view, cx) = open_view_with_settings(
             cx,
@@ -8621,36 +11899,27 @@ mod headless_tests {
         cx.run_until_parked();
         cx.update(|window, cx| window.render_frame(cx));
         cx.update(|window, cx| {
-            window.click("open-settings", cx);
+            window.click("nav-settings", cx);
             window.render_frame(cx);
         });
-        for _ in 0..8 {
-            cx.simulate_keystrokes("tab");
-        }
-        cx.update(|window, cx| {
-            window.render_frame(cx);
-            assert!(
-                !view
-                    .read(cx)
-                    .search
-                    .read(cx)
-                    .focus_handle(cx)
-                    .is_focused(window),
-                "focus must not escape to the background while settings are open"
-            );
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.page, super::InventoryPage::Settings);
+            assert!(view.modal.is_none());
         });
-        cx.simulate_keystrokes("escape");
-        cx.update(|window, cx| window.render_frame(cx));
         cx.update(|window, cx| {
-            view.read_with(cx, |view, cx| {
-                assert!(view.modal.is_none());
-                assert!(view.search.read(cx).focus_handle(cx).is_focused(window));
-            });
+            window.click("nav-software", cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.page, super::InventoryPage::Software);
+            assert_eq!(view.filter.category, AppCategory::Software);
+            assert_eq!(view.table.read(cx).delegate().rows_count(cx), 2);
+            assert!(view.modal.is_none());
         });
     }
 
     #[gpui_kit::test]
-    fn settings_dialog_fits_at_supported_scales(cx: &mut TestAppContext) {
+    fn settings_page_fits_at_supported_scales(cx: &mut TestAppContext) {
         let backend = Arc::new(MemorySettingsBackend::default());
         let (view, cx) = open_view_with_settings(
             cx,
@@ -8662,7 +11931,12 @@ mod headless_tests {
         cx.run_until_parked();
         cx.update(|window, cx| window.render_frame(cx));
         cx.update(|window, cx| {
-            window.click("open-settings", cx);
+            window.click("nav-settings", cx);
+            window.render_frame(cx);
+        });
+        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
             window.render_frame(cx);
         });
         let handle = cx.windows()[0];
@@ -8685,16 +11959,16 @@ mod headless_tests {
                 cx.simulate_window_resize(handle, size(px(900.), px(560.)));
                 cx.update(|window, cx| {
                     window.render_frame(cx);
-                    let card = window.find("modal-card").bounds();
-                    assert!(card.origin.x >= px(0.) && card.origin.y >= px(0.));
-                    assert!(card.origin.x + card.size.width <= px(901.));
-                    assert!(card.origin.y + card.size.height <= px(561.));
+                    let page = window.find("settings-page").bounds();
+                    assert!(page.origin.x >= px(0.) && page.origin.y >= px(0.));
+                    assert!(page.origin.x + page.size.width <= px(901.));
+                    assert!(page.origin.y + page.size.height <= px(561.));
                     for id in [
                         "settings-language-en",
                         "settings-language-zh",
                         "settings-theme-system",
                         "settings-reset",
-                        "settings-done",
+                        "settings-reset-appearance",
                     ] {
                         let control = window.find(id).bounds();
                         assert!(control.size.width > px(0.), "{id} visible at {scale}");
@@ -8711,12 +11985,12 @@ mod headless_tests {
             }
         }
         view.read_with(cx, |view, _| {
-            assert!(matches!(view.modal, Some(Modal::Settings)));
+            assert_eq!(view.page, super::InventoryPage::Settings);
         });
     }
 
     #[gpui_kit::test]
-    fn short_settings_dialog_scrolls_to_reach_the_column_reset(cx: &mut TestAppContext) {
+    fn short_settings_page_scrolls_to_reach_the_column_reset(cx: &mut TestAppContext) {
         let backend = Arc::new(MemorySettingsBackend::with_settings(UiSettings {
             column_widths: ColumnWidths::from_array([320, 210, 140, 100, 150]),
             ..UiSettings::default()
@@ -8733,32 +12007,33 @@ mod headless_tests {
         let handle = cx.windows()[0];
         cx.simulate_window_resize(handle, size(px(900.), px(560.)));
         cx.update(|window, cx| {
-            window.click("open-settings", cx);
+            window.click("nav-settings", cx);
             window.render_frame(cx);
         });
         cx.run_until_parked();
         cx.update(|window, cx| window.render_frame(cx));
 
         cx.update(|window, cx| {
-            let card = window.find("modal-card").bounds();
+            let body = window.find("settings-scroll-body").bounds();
             let reset = window.find("settings-reset-columns").bounds();
             assert!(
-                reset.origin.y + reset.size.height > card.origin.y + card.size.height,
-                "the column reset starts below the folded settings body: {reset:?} vs {card:?}"
+                reset.origin.y + reset.size.height > body.origin.y + body.size.height,
+                "the column reset starts below the folded settings body: {reset:?} vs {body:?}"
             );
             window.scroll(
-                "modal-scroll-body",
-                ScrollDelta::Pixels(point(px(0.), px(-600.))),
+                "settings-scroll-body",
+                ScrollDelta::Pixels(point(px(0.), px(-5_000.))),
                 cx,
             );
             window.render_frame(cx);
         });
+        settle_scroll(cx);
         cx.update(|window, cx| {
-            let card = window.find("modal-card").bounds();
+            let body = window.find("settings-scroll-body").bounds();
             let reset = window.find("settings-reset-columns").bounds();
             assert!(
-                reset.origin.y + reset.size.height <= card.origin.y + card.size.height,
-                "scrolling reveals the column reset: {reset:?} vs {card:?}"
+                reset.origin.y + reset.size.height <= body.origin.y + body.size.height,
+                "scrolling reveals the column reset: {reset:?} vs {body:?}"
             );
             window.click("settings-reset-columns", cx);
             window.render_frame(cx);
@@ -8768,6 +12043,10 @@ mod headless_tests {
             backend.last_saved().map(|settings| settings.column_widths),
             Some(ColumnWidths::default())
         );
+        cx.update(|window, cx| {
+            window.click("nav-software", cx);
+            window.render_frame(cx);
+        });
         let list_width = cx.update(|window, _| window.find("list-area").bounds().size.width);
         view.read_with(cx, |view, cx| {
             assert_eq!(view.settings.column_widths, ColumnWidths::default());
@@ -8777,6 +12056,1376 @@ mod headless_tests {
                 Some(px(f32::from(fitted.name)))
             );
             assert!(fitted.name < unis_core::NAME_COLUMN_DEFAULT_WIDTH);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn appearance_settings_apply_persist_and_reset_only_appearance(cx: &mut TestAppContext) {
+        let backend = Arc::new(MemorySettingsBackend::default());
+        let system = SystemAppearance::default();
+        let appearance = SharedAppearanceSource::new(system);
+        let (view, cx) = open_view_with_appearance(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            Arc::new(FakeActions::new()),
+            Locale::ZhCn,
+            backend.clone(),
+            appearance,
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        tall_settings_window(cx);
+        open_settings_panel(cx);
+        cx.simulate_accessibility_activation();
+
+        cx.update(|window, _| {
+            for id in [
+                "settings-theme-system",
+                "settings-theme-light",
+                "settings-theme-dark",
+                "settings-base-neutral",
+                "settings-base-cool",
+                "settings-base-warm",
+                "settings-base-sage",
+                "settings-base-custom",
+                "settings-accent-system",
+                "settings-accent-blue",
+                "settings-accent-teal",
+                "settings-accent-violet",
+                "settings-accent-amber",
+                "settings-accent-rose",
+                "settings-accent-custom",
+                "settings-material-system",
+                "settings-material-solid",
+                "settings-material-mica",
+                "settings-motion-system",
+                "settings-motion-full",
+                "settings-motion-reduced",
+                "settings-motion-off",
+                "settings-reset-appearance",
+                "settings-reset",
+            ] {
+                assert!(window.try_find(id).is_some(), "{id} is missing");
+            }
+        });
+
+        // Unrelated preferences are set first, so the appearance assertions
+        // below prove that appearance saves never overwrite them.
+        cx.update(|window, cx| {
+            window.click("settings-language-en", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.apply_column_widths(&[px(340.), px(220.), px(120.), px(100.), px(130.)], cx);
+            });
+        });
+        cx.run_until_parked();
+
+        cx.update(|window, cx| {
+            window.click("settings-theme-dark", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| assert!(cx.theme().is_dark()));
+        let themed = view.read_with(cx, |view, _| view.settings.appearance());
+        assert_eq!(themed.theme, ThemePreference::Dark);
+        assert_eq!(
+            view.read_with(cx, |view, _| view.resolved_appearance.palette),
+            themed.resolve(&system).palette
+        );
+        assert_eq!(
+            backend.last_saved().map(|settings| settings.theme),
+            Some(ThemePreference::Dark)
+        );
+
+        cx.update(|window, cx| {
+            window.click("settings-base-warm", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.settings.base_palette, BasePalettePreference::Warm);
+            assert_eq!(
+                view.resolved_appearance.palette.background,
+                AppearanceSettings {
+                    theme: ThemePreference::Dark,
+                    base_palette: BasePalettePreference::Warm,
+                    ..AppearanceSettings::default()
+                }
+                .resolve(&system)
+                .palette
+                .background
+            );
+        });
+        assert_eq!(
+            backend.last_saved().map(|settings| settings.base_palette),
+            Some(BasePalettePreference::Warm)
+        );
+
+        let before_accent = view.read_with(cx, |view, _| view.resolved_appearance.palette);
+        cx.update(|window, cx| {
+            window.click("settings-accent-violet", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.settings.accent,
+                AccentPreference::Preset(AccentPreset::Violet)
+            );
+            assert_ne!(
+                view.resolved_appearance.palette.accent,
+                before_accent.accent
+            );
+            assert_eq!(
+                view.resolved_appearance.palette.danger,
+                before_accent.danger
+            );
+            assert_eq!(
+                view.resolved_appearance.palette.danger_foreground,
+                before_accent.danger_foreground
+            );
+            assert_eq!(
+                view.resolved_appearance.palette.warning,
+                before_accent.warning
+            );
+            assert_eq!(
+                view.resolved_appearance.palette.success,
+                before_accent.success
+            );
+        });
+        assert_eq!(
+            backend.last_saved().map(|settings| settings.accent),
+            Some(AccentPreference::Preset(AccentPreset::Violet))
+        );
+
+        cx.update(|window, cx| {
+            window.click("settings-motion-off", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.settings.motion, MotionPreference::Off);
+            assert_eq!(view.resolved_appearance.motion, EffectiveMotion::Off);
+            assert!(view.resolved_appearance.material == EffectiveWindowMaterial::Solid);
+        });
+        cx.update(|_, cx| {
+            let motion = &cx.theme().motion;
+            assert_eq!(motion.duration_fast, Duration::ZERO);
+            assert_eq!(motion.duration_normal, Duration::ZERO);
+            assert_eq!(motion.duration_slow, Duration::ZERO);
+            assert_eq!(motion.distance_short, rems(0.));
+            assert_eq!(motion.distance_medium, rems(0.));
+            assert!(
+                cx.reduce_motion(),
+                "off also stops framework indicators and transitions"
+            );
+        });
+
+        cx.update(|window, cx| {
+            window.click("settings-material-solid", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.settings.material, WindowMaterialPreference::Solid);
+            assert_eq!(
+                view.resolved_appearance.material,
+                EffectiveWindowMaterial::Solid
+            );
+        });
+
+        let saved = backend.last_saved().expect("appearance saved");
+        assert_eq!(saved.language, Some(AppLanguage::En));
+        assert_eq!(saved.column_widths.to_array(), [340, 220, 120, 100, 130]);
+        assert_eq!(saved.theme, ThemePreference::Dark);
+        assert_eq!(saved.base_palette, BasePalettePreference::Warm);
+        assert_eq!(saved.accent, AccentPreference::Preset(AccentPreset::Violet));
+        assert_eq!(saved.material, WindowMaterialPreference::Solid);
+        assert_eq!(saved.motion, MotionPreference::Off);
+
+        cx.update(|window, cx| {
+            window.click("settings-reset-appearance", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.settings.appearance(), AppearanceSettings::default());
+            assert_eq!(view.resolved_appearance.theme, ResolvedTheme::Light);
+            assert_eq!(view.locale, Locale::En);
+            assert_eq!(view.filter.category, AppCategory::Software);
+            assert_eq!(
+                view.settings.column_widths.to_array(),
+                [340, 220, 120, 100, 130]
+            );
+        });
+        cx.update(|_, cx| assert!(!cx.theme().is_dark()));
+        let saved = backend.last_saved().expect("appearance reset saved");
+        assert_eq!(saved.appearance(), AppearanceSettings::default());
+        assert_eq!(saved.language, Some(AppLanguage::En));
+        assert_eq!(saved.column_widths.to_array(), [340, 220, 120, 100, 130]);
+        assert_eq!(
+            backend.resets(),
+            0,
+            "resetting appearance must not delete the settings file"
+        );
+
+        // Full reset still clears everything, including the unrelated
+        // preferences preserved by the appearance-only reset.
+        cx.update(|window, cx| {
+            window.click("settings-reset", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.settings, UiSettings::default());
+            assert_eq!(view.filter.category, AppCategory::Software);
+            assert_eq!(view.settings.column_widths, ColumnWidths::default());
+        });
+        assert_eq!(backend.resets(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn appearance_follows_windows_changes_and_high_contrast_overrides(cx: &mut TestAppContext) {
+        let backend = Arc::new(MemorySettingsBackend::default());
+        let source = SharedAppearanceSource::new(supported_mica_system());
+        let (view, cx) = open_view_with_appearance(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            Arc::new(FakeActions::new()),
+            Locale::En,
+            backend.clone(),
+            source.clone(),
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.resolved_appearance.theme, ResolvedTheme::Light);
+            assert_eq!(
+                view.resolved_appearance.material,
+                EffectiveWindowMaterial::Mica
+            );
+            assert_eq!(view.resolved_appearance.motion, EffectiveMotion::Full);
+            assert_eq!(
+                view.resolved_appearance.requested_accent,
+                ColorHex::from_rgb(0x00, 0x67, 0xC0)
+            );
+            let tokens = theme::tokens(cx);
+            assert_eq!(tokens.chrome.a, 0.);
+            assert_eq!(
+                theme::root_background(&view.resolved_appearance, &tokens).a,
+                0.
+            );
+        });
+        cx.update(|_, cx| assert_eq!(cx.theme().title_bar.a, 0.));
+
+        // Windows switches to dark, drops animations, and turns transparency
+        // off while the user follows system for every appearance group.
+        source.set(SystemAppearance {
+            theme: SystemTheme::Dark,
+            accent: ColorHex::from_rgb(0xB4, 0x2B, 0x61),
+            transparency_enabled: false,
+            animations_enabled: false,
+            ..supported_mica_system()
+        });
+        pump_appearance(cx);
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.settings.appearance(),
+                AppearanceSettings::default(),
+                "following Windows never rewrites the stored choices"
+            );
+            assert_eq!(view.resolved_appearance.theme, ResolvedTheme::Dark);
+            assert_eq!(
+                view.resolved_appearance.requested_accent,
+                ColorHex::from_rgb(0xB4, 0x2B, 0x61)
+            );
+            assert_eq!(
+                view.resolved_appearance.material,
+                EffectiveWindowMaterial::Solid
+            );
+            assert_eq!(
+                view.resolved_appearance.material_fallback,
+                Some(MaterialUnavailableReason::TransparencyDisabled)
+            );
+            assert_eq!(view.resolved_appearance.motion, EffectiveMotion::Off);
+            let tokens = theme::tokens(cx);
+            assert_eq!(tokens.chrome.a, 1.);
+            assert_eq!(
+                theme::root_background(&view.resolved_appearance, &tokens).a,
+                1.
+            );
+        });
+        cx.update(|_, cx| {
+            assert!(cx.theme().is_dark());
+            assert_eq!(cx.theme().title_bar.a, 1.);
+            assert_eq!(cx.theme().motion.duration_normal, Duration::ZERO);
+            assert_eq!(cx.theme().motion.distance_short, rems(0.));
+            assert!(cx.reduce_motion());
+        });
+
+        // High contrast takes over colors and material even when the user
+        // selected specific values, and the options are disabled with a
+        // screen-reader reason instead of silently doing nothing.
+        let contrast = SystemHighContrastColors::default();
+        source.set(SystemAppearance {
+            high_contrast: Some(contrast),
+            ..supported_mica_system()
+        });
+        pump_appearance(cx);
+        view.read_with(cx, |view, _| {
+            assert!(view.resolved_appearance.high_contrast);
+            assert_eq!(
+                view.resolved_appearance.palette.background,
+                contrast.background
+            );
+            assert_eq!(view.resolved_appearance.palette.text, contrast.text);
+            assert_eq!(view.resolved_appearance.palette.accent, contrast.highlight);
+            assert_eq!(
+                view.resolved_appearance.material,
+                EffectiveWindowMaterial::Solid
+            );
+            assert_eq!(
+                view.resolved_appearance.material_fallback,
+                Some(MaterialUnavailableReason::HighContrast)
+            );
+        });
+        tall_settings_window(cx);
+        open_settings_panel(cx);
+        cx.simulate_accessibility_activation();
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|window, _| {
+            let theme_dark = window.find("settings-theme-dark");
+            assert_eq!(theme_dark.disabled(), Some(true));
+            assert!(
+                theme_dark
+                    .label()
+                    .unwrap_or_default()
+                    .contains("high contrast"),
+                "{:?}",
+                theme_dark.label()
+            );
+            let base_custom = window.find("settings-base-custom");
+            assert_eq!(base_custom.disabled(), Some(true));
+            assert!(
+                base_custom
+                    .label()
+                    .unwrap_or_default()
+                    .contains("high contrast")
+            );
+            let accent_rose = window.find("settings-accent-rose");
+            assert_eq!(accent_rose.disabled(), Some(true));
+            assert!(
+                accent_rose
+                    .label()
+                    .unwrap_or_default()
+                    .contains("high contrast")
+            );
+            let mica = window.find("settings-material-mica");
+            assert_eq!(mica.disabled(), Some(true));
+            assert!(mica.label().unwrap_or_default().contains("high contrast"));
+            assert_ne!(
+                window.find("settings-motion-off").disabled(),
+                Some(true),
+                "motion stays independent from the high-contrast override"
+            );
+            let tree = window.debug_a11y_tree_json().unwrap_or_default();
+            assert!(tree.contains("high contrast"));
+        });
+        cx.update(|window, cx| {
+            window.click("settings-theme-dark", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.settings.theme, ThemePreference::System);
+            assert!(view.resolved_appearance.high_contrast);
+            assert_eq!(
+                view.resolved_appearance.palette.background,
+                contrast.background
+            );
+        });
+
+        // Motion is still a user choice under high contrast and is saved.
+        cx.update(|window, cx| {
+            window.click("settings-motion-off", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            backend.last_saved().map(|settings| settings.motion),
+            Some(MotionPreference::Off)
+        );
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.resolved_appearance.motion, EffectiveMotion::Off);
+            assert!(view.resolved_appearance.high_contrast);
+        });
+
+        // Turning high contrast off restores the followed system appearance
+        // while keeping the explicit motion choice.
+        source.set(supported_mica_system());
+        pump_appearance(cx);
+        view.read_with(cx, |view, cx| {
+            assert!(!view.resolved_appearance.high_contrast);
+            assert_eq!(view.resolved_appearance.theme, ResolvedTheme::Light);
+            assert_eq!(
+                view.resolved_appearance.material,
+                EffectiveWindowMaterial::Mica
+            );
+            assert_eq!(view.resolved_appearance.motion, EffectiveMotion::Off);
+            assert_eq!(theme::tokens(cx).chrome.a, 0.);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn loads_saved_appearance_and_explicit_choices_override_system(cx: &mut TestAppContext) {
+        let backend = Arc::new(MemorySettingsBackend::with_settings(UiSettings {
+            language: Some(AppLanguage::En),
+            theme: ThemePreference::Light,
+            base_palette: BasePalettePreference::Sage,
+            accent: AccentPreference::Preset(AccentPreset::Teal),
+            material: WindowMaterialPreference::Solid,
+            motion: MotionPreference::Full,
+            ..UiSettings::default()
+        }));
+        let system = SystemAppearance {
+            theme: SystemTheme::Dark,
+            accent: ColorHex::from_rgb(0xB4, 0x2B, 0x61),
+            transparency_enabled: true,
+            animations_enabled: false,
+            ..supported_mica_system()
+        };
+        let (view, cx) = open_view_with_appearance(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            Arc::new(FakeActions::new()),
+            Locale::ZhCn,
+            backend.clone(),
+            SharedAppearanceSource::new(system),
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|_, cx| assert!(!cx.theme().is_dark()));
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.locale, Locale::En);
+            assert_eq!(
+                view.settings.appearance(),
+                AppearanceSettings {
+                    theme: ThemePreference::Light,
+                    base_palette: BasePalettePreference::Sage,
+                    accent: AccentPreference::Preset(AccentPreset::Teal),
+                    material: WindowMaterialPreference::Solid,
+                    motion: MotionPreference::Full,
+                }
+            );
+            let expected = view.settings.appearance().resolve(&system);
+            assert_eq!(view.resolved_appearance.palette, expected.palette);
+            assert_eq!(view.resolved_appearance.theme, ResolvedTheme::Light);
+            assert_eq!(
+                view.resolved_appearance.material,
+                EffectiveWindowMaterial::Solid
+            );
+            assert_eq!(view.resolved_appearance.motion, EffectiveMotion::Full);
+            assert_eq!(
+                view.resolved_appearance.requested_accent,
+                AccentPreset::Teal.seed()
+            );
+        });
+        cx.update(|_, cx| {
+            assert!(cx.theme().motion.duration_normal > Duration::ZERO);
+            assert!(cx.theme().motion.distance_short.0 > 0.);
+            assert!(
+                !cx.reduce_motion(),
+                "an explicit Full choice overrides Windows animations being off"
+            );
+        });
+        assert!(
+            backend.saved().is_empty(),
+            "loading saved appearance must not rewrite the file"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn mica_is_disabled_with_a_reason_until_real_support_exists(cx: &mut TestAppContext) {
+        let backend = Arc::new(MemorySettingsBackend::default());
+        let source = SharedAppearanceSource::new(SystemAppearance::default());
+        let (view, cx) = open_view_with_appearance(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            Arc::new(FakeActions::new()),
+            Locale::En,
+            backend.clone(),
+            source.clone(),
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                mica_unavailable_reason(&view.system_appearance),
+                Some(MaterialUnavailableReason::UnsupportedWindowsVersion)
+            );
+            assert!(!view.resolved_appearance.mica_available);
+            assert_eq!(
+                view.resolved_appearance.material,
+                EffectiveWindowMaterial::Solid
+            );
+            assert_eq!(
+                view.resolved_appearance.material_fallback,
+                Some(MaterialUnavailableReason::UnsupportedWindowsVersion)
+            );
+            let tokens = theme::tokens(cx);
+            assert_eq!(tokens.chrome.a, 1.);
+            assert_eq!(
+                theme::root_background(&view.resolved_appearance, &tokens).a,
+                1.
+            );
+        });
+        cx.update(|_, cx| assert_eq!(cx.theme().title_bar.a, 1.));
+        tall_settings_window(cx);
+        open_settings_panel(cx);
+        cx.update(|window, _| {
+            let mica = window.find("settings-material-mica");
+            assert_eq!(mica.disabled(), Some(true));
+            assert!(
+                mica.label().unwrap_or_default().contains("Windows version"),
+                "{:?}",
+                mica.label()
+            );
+            assert_ne!(
+                window.find("settings-material-solid").disabled(),
+                Some(true)
+            );
+        });
+        cx.update(|window, cx| {
+            window.click("settings-material-mica", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.settings.material, WindowMaterialPreference::System);
+            assert_eq!(
+                view.resolved_appearance.material,
+                EffectiveWindowMaterial::Solid
+            );
+        });
+        assert!(
+            backend.saved().is_empty(),
+            "a disabled material option must not change or save settings"
+        );
+
+        // Windows 11 22H2 with transparency enabled can render real Mica.
+        source.set(supported_mica_system());
+        pump_appearance(cx);
+        view.read_with(cx, |view, cx| {
+            assert!(view.resolved_appearance.mica_available);
+            assert_eq!(
+                view.resolved_appearance.material,
+                EffectiveWindowMaterial::Mica
+            );
+            assert_eq!(view.resolved_appearance.material_fallback, None);
+            assert_eq!(view.settings.material, WindowMaterialPreference::System);
+            let tokens = theme::tokens(cx);
+            assert_eq!(tokens.chrome.a, 0.);
+            assert_eq!(
+                theme::root_background(&view.resolved_appearance, &tokens).a,
+                0.
+            );
+        });
+        cx.update(|_, cx| assert_eq!(cx.theme().title_bar.a, 0.));
+        cx.update(|window, _| {
+            assert_ne!(window.find("settings-material-mica").disabled(), Some(true));
+        });
+        cx.update(|window, cx| {
+            window.click("settings-material-mica", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            backend.last_saved().map(|settings| settings.material),
+            Some(WindowMaterialPreference::Mica)
+        );
+
+        // Turning Windows transparency off falls back to a clear solid window
+        // without discarding the saved Mica preference.
+        source.set(SystemAppearance {
+            transparency_enabled: false,
+            ..supported_mica_system()
+        });
+        pump_appearance(cx);
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.settings.material, WindowMaterialPreference::Mica);
+            assert_eq!(
+                view.resolved_appearance.material,
+                EffectiveWindowMaterial::Solid
+            );
+            assert_eq!(
+                view.resolved_appearance.material_fallback,
+                Some(MaterialUnavailableReason::TransparencyDisabled)
+            );
+            assert_eq!(
+                theme::root_background(&view.resolved_appearance, &theme::tokens(cx)).a,
+                1.
+            );
+        });
+        cx.update(|window, _| {
+            let mica = window.find("settings-material-mica");
+            assert_eq!(mica.disabled(), Some(true));
+            assert!(
+                mica.label().unwrap_or_default().contains("transparency"),
+                "{:?}",
+                mica.label()
+            );
+            let current = window.find("settings-material-current");
+            assert_eq!(
+                current.label(),
+                Some(
+                    "Current: clear solid window. Windows transparency effects are off; using solid instead."
+                )
+            );
+        });
+
+        // Choosing solid explicitly is not a fallback, so its current value
+        // must not repeat the unavailable Mica explanation.
+        cx.update(|window, cx| {
+            window.click("settings-material-solid", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.settings.material, WindowMaterialPreference::Solid);
+            assert_eq!(
+                view.resolved_appearance.material,
+                EffectiveWindowMaterial::Solid
+            );
+            assert_eq!(view.resolved_appearance.material_fallback, None);
+        });
+        cx.update(|window, _| {
+            let current = window.find("settings-material-current");
+            assert_eq!(current.label(), Some("Current: clear solid window."));
+        });
+
+        source.set(supported_mica_system());
+        pump_appearance(cx);
+        cx.update(|window, cx| {
+            window.click("settings-material-mica", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.settings.material, WindowMaterialPreference::Mica);
+            assert_eq!(
+                view.resolved_appearance.material,
+                EffectiveWindowMaterial::Mica
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn motion_levels_change_new_transitions_and_keep_static_state(cx: &mut TestAppContext) {
+        let backend = Arc::new(MemorySettingsBackend::default());
+        let source = SharedAppearanceSource::new(supported_mica_system());
+        let (view, cx) = open_view_with_appearance(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            Arc::new(FakeActions::new()),
+            Locale::En,
+            backend.clone(),
+            source.clone(),
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        tall_settings_window(cx);
+        open_settings_panel(cx);
+        cx.simulate_accessibility_activation();
+
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.resolved_appearance.motion, EffectiveMotion::Full);
+        });
+        cx.update(|_, cx| {
+            let motion = &cx.theme().motion;
+            assert!(motion.duration_fast > Duration::ZERO);
+            assert!(motion.duration_normal > Duration::ZERO);
+            assert!(motion.duration_slow > Duration::ZERO);
+            assert!(motion.distance_short.0 > 0.);
+            assert!(motion.distance_medium.0 > 0.);
+        });
+        let full = theme::motion_spec(EffectiveMotion::Full);
+        let reduced = theme::motion_spec(EffectiveMotion::Reduced);
+        let off = theme::motion_spec(EffectiveMotion::Off);
+        assert!(full.modal_fade > reduced.modal_fade);
+        assert!((full.modal_scale - 0.96).abs() < f32::EPSILON);
+        assert!(full.modal_offset > px(0.));
+        assert!(full.page_fade > Duration::ZERO);
+        assert!(full.page_offset > px(0.));
+        assert!(full.row_fade > Duration::ZERO);
+        assert!(full.row_offset > px(0.));
+        assert!(reduced.modal_fade > Duration::ZERO);
+        assert!(reduced.page_fade > Duration::ZERO);
+        assert_eq!(reduced.modal_offset, px(0.));
+        assert_eq!(reduced.modal_scale, 1.0);
+        assert_eq!(reduced.page_offset, px(0.));
+        assert_eq!(reduced.row_offset, px(0.));
+        assert!(reduced.row_fade > Duration::ZERO);
+        assert_eq!(off.modal_fade, Duration::ZERO);
+        assert_eq!(off.page_fade, Duration::ZERO);
+        assert_eq!(off.page_offset, px(0.));
+        assert_eq!(off.row_fade, Duration::ZERO);
+        assert_eq!(off.row_settle, Duration::ZERO);
+
+        cx.update(|window, cx| {
+            window.click("settings-motion-reduced", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.settings.motion, MotionPreference::Reduced);
+            assert_eq!(view.resolved_appearance.motion, EffectiveMotion::Reduced);
+        });
+        cx.update(|_, cx| {
+            let motion = &cx.theme().motion;
+            assert!(motion.duration_normal > Duration::ZERO);
+            assert_eq!(motion.distance_short, rems(0.));
+            assert_eq!(motion.distance_medium, rems(0.));
+            assert!(cx.reduce_motion());
+        });
+
+        cx.update(|window, cx| {
+            window.click("settings-motion-off", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.settings.motion, MotionPreference::Off);
+            assert_eq!(view.resolved_appearance.motion, EffectiveMotion::Off);
+        });
+        cx.update(|_, cx| {
+            let motion = &cx.theme().motion;
+            assert_eq!(motion.duration_fast, Duration::ZERO);
+            assert_eq!(motion.duration_normal, Duration::ZERO);
+            assert_eq!(motion.duration_slow, Duration::ZERO);
+            assert_eq!(motion.distance_short, rems(0.));
+            assert_eq!(motion.distance_medium, rems(0.));
+            assert!(cx.reduce_motion());
+        });
+
+        // With motion off the settings content is still fully readable and
+        // operable; motion never carries state on its own.
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("settings-motion-off").is_some());
+            assert!(window.try_find("settings-page").is_some());
+        });
+
+        // Follow Windows: disabling client-area animations maps to off,
+        // re-enabling maps back to full, without rewriting the preference.
+        cx.update(|window, cx| {
+            window.click("settings-motion-system", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        source.set(SystemAppearance {
+            animations_enabled: false,
+            ..supported_mica_system()
+        });
+        pump_appearance(cx);
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.settings.motion, MotionPreference::System);
+            assert_eq!(view.resolved_appearance.motion, EffectiveMotion::Off);
+        });
+        source.set(supported_mica_system());
+        pump_appearance(cx);
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.resolved_appearance.motion, EffectiveMotion::Full);
+            assert_eq!(view.settings.motion, MotionPreference::System);
+        });
+        cx.update(|_, cx| {
+            assert!(
+                !cx.reduce_motion(),
+                "re-enabling Windows animations restores full motion"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn page_transition_honors_each_motion_level_without_spinning(cx: &mut TestAppContext) {
+        let backend = Arc::new(MemorySettingsBackend::with_settings(UiSettings {
+            motion: MotionPreference::Full,
+            ..UiSettings::default()
+        }));
+        let appearance = SharedAppearanceSource::new(supported_mica_system());
+        let (view, cx) = open_view_with_appearance(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            Arc::new(FakeActions::new()),
+            Locale::En,
+            backend,
+            appearance,
+        );
+        cx.run_until_parked();
+        tall_settings_window(cx);
+        settle_scroll(cx);
+
+        cx.update(|window, cx| {
+            window.click("nav-settings", cx);
+            window.render_frame(cx);
+        });
+        let (started_at, level) = view.read_with(cx, |view, _| {
+            let motion = view.page_motion.expect("page transition state");
+            (motion.started_at, view.resolved_appearance.motion)
+        });
+        let initial_motion = theme::motion_spec(level);
+        assert_eq!(level, EffectiveMotion::Full);
+        assert_eq!(initial_motion.page_offset, px(10.));
+        let initial_x = cx.update(|window, _| window.find("settings-page").bounds().origin.x);
+        assert!(
+            (initial_x - initial_motion.page_offset).abs() <= px(1.),
+            "the new page starts offset: {initial_x:?}"
+        );
+
+        cx.executor().advance_clock(Duration::from_millis(70));
+        cx.update(|window, cx| {
+            assert!(window.simulate_next_frame(cx) > 0);
+            window.render_frame(cx);
+        });
+        let middle_x = cx.update(|window, _| window.find("settings-page").bounds().origin.x);
+        assert!(middle_x > px(0.) && middle_x < initial_x);
+
+        cx.executor().advance_clock(Duration::from_millis(120));
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+        });
+        cx.update(|window, cx| {
+            assert_eq!(window.find("settings-page").bounds().origin.x, px(0.));
+            assert_eq!(
+                window.simulate_next_frame(cx),
+                0,
+                "a settled page must not keep requesting frames"
+            );
+        });
+        view.read_with(cx, |view, _| assert!(view.page_motion.is_none()));
+
+        // Leaving and re-entering starts a fresh entrance.
+        cx.update(|window, cx| {
+            window.click("nav-software", cx);
+            window.render_frame(cx);
+        });
+        cx.executor().advance_clock(Duration::from_millis(20));
+        cx.update(|window, cx| {
+            window.click("nav-settings", cx);
+            window.render_frame(cx);
+        });
+        let reopened_at = view.read_with(cx, |view, _| {
+            view.page_motion
+                .expect("reopened page transition")
+                .started_at
+        });
+        assert!(
+            reopened_at > started_at,
+            "reopening starts a fresh entrance"
+        );
+        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, _| assert!(view.page_motion.is_none()));
+
+        cx.update(|window, cx| {
+            window.click("settings-motion-off", cx);
+            window.render_frame(cx);
+        });
+        cx.update(|window, cx| {
+            window.click("nav-software", cx);
+            window.render_frame(cx);
+            window.click("nav-settings", cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, _| assert!(view.page_motion.is_none()));
+        cx.update(|window, cx| {
+            assert_eq!(window.find("settings-page").bounds().origin.x, px(0.));
+            assert!(
+                window.simulate_next_frame(cx) > 0,
+                "the tab list settles its tab stop on the next frame"
+            );
+            window.render_frame(cx);
+        });
+        cx.update(|window, cx| {
+            assert_eq!(
+                window.simulate_next_frame(cx),
+                0,
+                "with motion off the settled page requests no further frames"
+            );
+        });
+
+        cx.update(|window, cx| {
+            window.click("settings-motion-reduced", cx);
+            window.render_frame(cx);
+            window.click("nav-software", cx);
+            window.render_frame(cx);
+            window.click("nav-settings", cx);
+            window.render_frame(cx);
+        });
+        let reduced_level = view.read_with(cx, |view, _| {
+            assert!(view.page_motion.is_some(), "reduced transition state");
+            view.resolved_appearance.motion
+        });
+        assert_eq!(reduced_level, EffectiveMotion::Reduced);
+        assert_eq!(theme::motion_spec(reduced_level).page_offset, px(0.));
+        cx.update(|window, cx| {
+            assert_eq!(
+                window.find("settings-page").bounds().origin.x,
+                px(0.),
+                "reduced motion does not displace the page"
+            );
+            assert!(
+                window.simulate_next_frame(cx) > 0,
+                "reduced motion still fades"
+            );
+            window.render_frame(cx);
+        });
+        cx.executor().advance_clock(Duration::from_millis(120));
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(window.simulate_next_frame(cx), 0);
+        });
+        view.read_with(cx, |view, _| assert!(view.page_motion.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn uninstall_modal_enters_as_one_surface_without_spinning(cx: &mut TestAppContext) {
+        let backend = Arc::new(MemorySettingsBackend::with_settings(UiSettings {
+            motion: MotionPreference::Full,
+            ..UiSettings::default()
+        }));
+        let (view, cx) = open_view_with_appearance(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            Arc::new(FakeActions::new()),
+            Locale::En,
+            backend,
+            SharedAppearanceSource::new(supported_mica_system()),
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+
+        begin_uninstall(cx);
+        let initial_motion = view.read_with(cx, |view, _| {
+            let motion = view.modal_motion.expect("modal entrance state");
+            assert_eq!(motion.spec, theme::motion_spec(EffectiveMotion::Full));
+            motion.spec
+        });
+        let (initial_width, card_width) = cx.update(|window, _| {
+            (
+                window.find("modal-entrance").bounds().size.width,
+                window.find("modal-card").bounds().size.width,
+            )
+        });
+        assert!(
+            (initial_width - card_width * initial_motion.modal_scale).abs() <= px(1.),
+            "the whole modal starts at the configured scale: {initial_width:?} vs {card_width:?}"
+        );
+
+        cx.executor().advance_clock(Duration::from_millis(110));
+        cx.update(|window, cx| {
+            assert!(window.simulate_next_frame(cx) > 0);
+            window.render_frame(cx);
+        });
+        let middle_width = cx.update(|window, _| window.find("modal-entrance").bounds().size.width);
+        assert!(middle_width > initial_width && middle_width < card_width);
+
+        cx.executor().advance_clock(Duration::from_millis(140));
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+        });
+        cx.update(|window, cx| {
+            assert_eq!(
+                window.find("modal-entrance").bounds().size.width,
+                card_width
+            );
+            assert_eq!(window.simulate_next_frame(cx), 0);
+        });
+
+        cx.update(|window, cx| {
+            window.click("uninstall-cancel", cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, _| {
+            assert!(view.modal.is_none());
+            assert!(view.modal_motion.is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn settings_wheel_scroll_eases_without_backlog_only_in_full_motion(cx: &mut TestAppContext) {
+        let backend = Arc::new(MemorySettingsBackend::with_settings(UiSettings {
+            motion: MotionPreference::Full,
+            ..UiSettings::default()
+        }));
+        let (view, cx) = open_view_with_appearance(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            Arc::new(FakeActions::new()),
+            Locale::En,
+            backend,
+            SharedAppearanceSource::new(supported_mica_system()),
+        );
+        cx.run_until_parked();
+        let handle = cx.windows()[0];
+        cx.simulate_window_resize(handle, size(px(900.), px(560.)));
+        cx.update(|window, cx| window.render_frame(cx));
+        settle_scroll(cx);
+        cx.update(|window, cx| {
+            window.click("nav-settings", cx);
+            window.render_frame(cx);
+        });
+        for _ in 0..20 {
+            cx.executor().advance_clock(Duration::from_millis(16));
+            cx.update(|window, cx| {
+                window.simulate_next_frame(cx);
+                window.render_frame(cx);
+            });
+        }
+
+        for _ in 0..3 {
+            cx.update(|window, cx| {
+                window.scroll(
+                    "settings-scroll-body",
+                    ScrollDelta::Pixels(point(px(0.), px(-120.))),
+                    cx,
+                );
+            });
+        }
+        let start_offset = view.read_with(cx, |view, _| view.settings_scroll.offset().y);
+        assert_eq!(
+            start_offset,
+            px(0.),
+            "wheel input is applied on later frames"
+        );
+
+        let mut previous = start_offset;
+        let mut saw_intermediate = false;
+        for _ in 0..50 {
+            cx.executor().advance_clock(Duration::from_millis(16));
+            cx.update(|window, cx| {
+                window.simulate_next_frame(cx);
+                window.render_frame(cx);
+            });
+            let offset = view.read_with(cx, |view, _| view.settings_scroll.offset().y);
+            assert!(
+                offset <= previous + px(0.01),
+                "full-motion wheel scrolling stays monotonic: {previous:?} -> {offset:?}"
+            );
+            if offset < previous && offset > px(-150.) {
+                saw_intermediate = true;
+            }
+            previous = offset;
+        }
+        assert!(
+            saw_intermediate,
+            "wheel scrolling has visible intermediate frames"
+        );
+        let settled = previous;
+        assert!(
+            settled <= px(-359.) && settled >= px(-361.),
+            "rapid wheel input reaches its full target: {settled:?}"
+        );
+        cx.update(|window, cx| {
+            assert_eq!(
+                window.simulate_next_frame(cx),
+                0,
+                "settled smooth scrolling stops requesting frames"
+            );
+        });
+
+        for (preference, expected) in [
+            (MotionPreference::Reduced, px(-300.)),
+            (MotionPreference::Off, px(-240.)),
+        ] {
+            cx.update(|window, cx| {
+                view.update(cx, |view, cx| {
+                    view.set_motion_preference(preference, window, cx);
+                });
+                view.update(cx, |view, _| {
+                    view.settings_scroll.set_offset(point(px(0.), px(0.)));
+                });
+                window.render_frame(cx);
+                window.scroll(
+                    "settings-scroll-body",
+                    ScrollDelta::Pixels(point(px(0.), expected)),
+                    cx,
+                );
+            });
+            cx.run_until_parked();
+            let offset = view.read_with(cx, |view, _| view.settings_scroll.offset().y);
+            assert_eq!(
+                offset, expected,
+                "reduced and off motion scroll directly without gliding"
+            );
+            cx.update(|window, cx| {
+                assert_eq!(window.simulate_next_frame(cx), 0);
+            });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn custom_base_and_accent_colors_derive_readable_scales(cx: &mut TestAppContext) {
+        let backend = Arc::new(MemorySettingsBackend::default());
+        let system = SystemAppearance::default();
+        let (view, cx) = open_view_with_appearance(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            Arc::new(FakeActions::new()),
+            Locale::En,
+            backend.clone(),
+            SharedAppearanceSource::new(system),
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        tall_settings_window(cx);
+        open_settings_panel(cx);
+
+        // A color chosen in the custom base picker updates the window, saves,
+        // and derives the whole surface scale instead of requiring per-color
+        // configuration.
+        let base_color = unis_core::Rgb::new(214, 168, 96);
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                let picker = view.base_picker.clone();
+                picker.update(cx, |picker, cx| {
+                    picker.update_color(theme::color(base_color), window, cx);
+                });
+            });
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.settings.base_palette,
+                BasePalettePreference::Custom(ColorHex::from_rgb(214, 168, 96))
+            );
+            assert_eq!(
+                view.resolved_appearance.palette,
+                view.settings.appearance().resolve(&system).palette
+            );
+            assert_eq!(
+                backend.last_saved().map(|settings| settings.base_palette),
+                Some(BasePalettePreference::Custom(ColorHex::from_rgb(
+                    214, 168, 96
+                )))
+            );
+        });
+
+        // A bright, low-contrast custom accent is kept as the requested value
+        // and resolved into an accessible scale with readable text and focus.
+        let requested = ColorHex::from_rgb(255, 248, 0);
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                let picker = view.accent_picker.clone();
+                picker.update(cx, |picker, cx| {
+                    picker.update_color(theme::color(unis_core::Rgb::new(255, 248, 0)), window, cx);
+                });
+            });
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.settings.accent, AccentPreference::Custom(requested));
+            assert_eq!(view.resolved_appearance.requested_accent, requested);
+            assert!(view.resolved_appearance.accent_adjusted);
+            assert_ne!(view.resolved_appearance.resolved_accent, requested);
+            let palette = view.resolved_appearance.palette;
+            assert!(palette.accent.contrast(palette.surface) >= 3.0);
+            assert!(palette.accent_foreground.contrast(palette.accent) >= 4.5);
+            assert!(
+                palette.focus.contrast(palette.background) >= 3.0
+                    && palette.focus.contrast(palette.surface) >= 3.0
+            );
+            let with_blue = AppearanceSettings {
+                accent: AccentPreference::Preset(AccentPreset::Blue),
+                ..view.settings.appearance()
+            }
+            .resolve(&system)
+            .palette;
+            assert_eq!(palette.danger, with_blue.danger);
+            assert_eq!(palette.danger_foreground, with_blue.danger_foreground);
+            assert_eq!(palette.warning, with_blue.warning);
+            assert_eq!(palette.success, with_blue.success);
+        });
+        let saved = backend.last_saved().expect("custom accent saved");
+        assert_eq!(saved.accent, AccentPreference::Custom(requested));
+        assert_eq!(
+            saved.base_palette,
+            BasePalettePreference::Custom(ColorHex::from_rgb(214, 168, 96))
+        );
+
+        // Choosing the system accent again restores following Windows and
+        // keeps the saved custom base tone.
+        cx.update(|window, cx| {
+            window.click("settings-accent-system", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.settings.accent, AccentPreference::System);
+            assert_eq!(view.resolved_appearance.requested_accent, system.accent);
+            assert_eq!(
+                view.resolved_appearance.palette.accent,
+                view.settings.appearance().resolve(&system).palette.accent
+            );
+            assert_eq!(
+                view.settings.base_palette,
+                BasePalettePreference::Custom(ColorHex::from_rgb(214, 168, 96))
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn appearance_changes_apply_when_background_save_fails(cx: &mut TestAppContext) {
+        let backend = Arc::new(MemorySettingsBackend::default());
+        backend.set_save_error(Some("access denied"));
+        let system = SystemAppearance::default();
+        let (view, cx) = open_view_with_appearance(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            Arc::new(FakeActions::new()),
+            Locale::En,
+            backend.clone(),
+            SharedAppearanceSource::new(system),
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        tall_settings_window(cx);
+        open_settings_panel(cx);
+
+        cx.update(|window, cx| {
+            window.click("settings-base-sage", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.settings.base_palette, BasePalettePreference::Sage);
+            assert_eq!(
+                view.resolved_appearance.palette.background,
+                AppearanceSettings {
+                    base_palette: BasePalettePreference::Sage,
+                    ..AppearanceSettings::default()
+                }
+                .resolve(&system)
+                .palette
+                .background
+            );
+            assert!(
+                cx.theme().background == theme::color(view.resolved_appearance.palette.background)
+            );
+            assert!(view.settings_error.is_some());
+            assert_eq!(view.page, super::InventoryPage::Settings);
+            assert!(view.modal.is_none());
+        });
+        assert!(backend.saved().is_empty());
+        cx.update(|window, _| assert!(window.try_find("settings-error").is_some()));
+
+        backend.set_save_error(None);
+        cx.update(|window, cx| {
+            window.click("settings-motion-reduced", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, _| {
+            assert!(view.settings_error.is_none());
+            assert_eq!(view.settings.base_palette, BasePalettePreference::Sage);
+            assert_eq!(view.settings.motion, MotionPreference::Reduced);
+        });
+        let saved = backend.last_saved().expect("retry saved");
+        assert_eq!(saved.base_palette, BasePalettePreference::Sage);
+        assert_eq!(saved.motion, MotionPreference::Reduced);
+    }
+
+    #[gpui_kit::test]
+    fn appearance_options_are_labelled_and_keyboard_operable(cx: &mut TestAppContext) {
+        let backend = Arc::new(MemorySettingsBackend::default());
+        let (view, cx) = open_view_with_appearance(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            Arc::new(FakeActions::new()),
+            Locale::En,
+            backend.clone(),
+            SharedAppearanceSource::new(SystemAppearance::default()),
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        tall_settings_window(cx);
+        open_settings_panel(cx);
+        cx.update(|window, _| {
+            for (id, label) in [
+                ("settings-theme-system", "Follow system"),
+                ("settings-theme-light", "Light"),
+                ("settings-theme-dark", "Dark"),
+                ("settings-base-neutral", "Neutral gray"),
+                ("settings-base-sage", "Sage"),
+                ("settings-accent-system", "Follow Windows accent color"),
+                ("settings-accent-blue", "Blue"),
+                ("settings-material-system", "Follow system"),
+                ("settings-material-solid", "Solid"),
+                ("settings-motion-system", "Follow Windows"),
+                ("settings-motion-full", "Full"),
+                ("settings-motion-reduced", "Reduced"),
+                ("settings-motion-off", "Off"),
+            ] {
+                assert_eq!(window.find(id).label(), Some(label), "{id}");
+            }
+            assert_eq!(window.find("settings-theme-system").checked(), Some(true));
+            assert_eq!(window.find("settings-accent-system").checked(), Some(true));
+            assert_eq!(window.find("settings-motion-system").checked(), Some(true));
+        });
+
+        let mut reached = false;
+        for _ in 0..80 {
+            cx.update(|window, cx| {
+                window.focus_next(cx);
+                window.render_frame(cx);
+            });
+            let focused = cx.update(|window, _| {
+                window
+                    .try_find("settings-motion-reduced")
+                    .and_then(|snapshot| snapshot.focused())
+                    .unwrap_or(false)
+            });
+            if focused {
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached, "Tab must reach the motion options");
+        let keystroke = cx.update(|_, cx| {
+            Keystroke::parse_with_os("space", cx.platform_info().os).expect("valid keystroke")
+        });
+        cx.simulate_event(KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        cx.simulate_event(KeyUpEvent { keystroke });
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.settings.motion, MotionPreference::Reduced);
+            assert_eq!(view.resolved_appearance.motion, EffectiveMotion::Reduced);
+        });
+        assert_eq!(
+            backend.last_saved().map(|settings| settings.motion),
+            Some(MotionPreference::Reduced)
+        );
+        cx.update(|window, _| {
+            assert_eq!(window.find("settings-motion-reduced").checked(), Some(true));
+            assert_eq!(
+                window.find("settings-motion-reduced").label(),
+                Some("Reduced")
+            );
         });
     }
 
@@ -8985,6 +13634,16 @@ mod headless_tests {
             window.click("scan-uninstalled", cx);
             window.render_frame(cx);
         });
+    }
+
+    fn settle_scroll(cx: &mut gpui_kit::VisualTestContext) {
+        for _ in 0..40 {
+            cx.executor().advance_clock(Duration::from_millis(16));
+            cx.update(|window, cx| {
+                window.simulate_next_frame(cx);
+                window.render_frame(cx);
+            });
+        }
     }
 
     fn submit_manual_scan(cx: &mut gpui_kit::VisualTestContext, target: &str) {
@@ -11301,7 +15960,7 @@ mod headless_tests {
                 && card.origin.y + card.size.height <= px(560.5),
             "modal card overflows the window at {label}"
         );
-        for id in ["language-toggle", "theme-toggle", "open-settings"] {
+        for id in ["language-toggle", "theme-toggle"] {
             assert_eq!(
                 window.find(id).disabled(),
                 Some(true),
@@ -11337,7 +15996,7 @@ mod headless_tests {
                 cx.notify();
             });
             window.render_frame(cx);
-            window.click("open-settings", cx);
+            window.click("open-backups", cx);
             window.render_frame(cx);
         });
         for scale in [1.0_f32, 1.25, 1.5, 2.0] {
@@ -11347,13 +16006,13 @@ mod headless_tests {
                 window.render_frame(cx);
                 assert_dialog_keeps_title_bar_clear(
                     window,
-                    &format!("settings above a running task at {scale}x"),
+                    &format!("backups above a running task at {scale}x"),
                     metrics::TASK_DOCK_HEIGHT,
                 );
             });
         }
         view.read_with(cx, |view, _| {
-            assert!(matches!(view.modal, Some(Modal::Settings)));
+            assert!(matches!(view.modal, Some(Modal::Backups { .. })));
             assert!(view.tasks.active().is_some());
         });
     }
@@ -11707,6 +16366,7 @@ mod headless_tests {
             );
             window.render_frame(cx);
         });
+        settle_scroll(cx);
         let (scrolled_range, first_visible) = view.read_with(cx, |view, cx| match &view.modal {
             Some(Modal::Leftovers { view: preview, .. }) => {
                 let preview = preview.read(cx);
@@ -12150,6 +16810,7 @@ mod headless_tests {
             );
             window.render_frame(cx);
         });
+        settle_scroll(cx);
         let (review_id, saved_scroll, saved_range, saved_first_item) =
             view.read_with(cx, |view, cx| match &view.modal {
                 Some(Modal::Leftovers { view: preview, .. }) => {
@@ -12313,6 +16974,7 @@ mod headless_tests {
             );
             window.render_frame(cx);
         });
+        settle_scroll(cx);
         let (scrolled_range, visible_item) = view.read_with(cx, |view, cx| match &view.modal {
             Some(Modal::Leftovers { view: preview, .. }) => {
                 let preview = preview.read(cx);
@@ -12346,6 +17008,7 @@ mod headless_tests {
             );
             window.render_frame(cx);
         });
+        settle_scroll(cx);
         let (last_range, last_scroll) = view.read_with(cx, |view, cx| match &view.modal {
             Some(Modal::Leftovers { view: preview, .. }) => {
                 let preview = preview.read(cx);
@@ -12510,6 +17173,121 @@ mod headless_tests {
                     .read(cx)
                     .focus_handle(cx)
                     .is_focused(window)
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn task_bar_reflows_between_dock_and_strip_with_full_motion(cx: &mut TestAppContext) {
+        let backend = Arc::new(MemorySettingsBackend::with_settings(UiSettings {
+            motion: MotionPreference::Full,
+            ..UiSettings::default()
+        }));
+        let appearance = SharedAppearanceSource::new(supported_mica_system());
+        let (view, cx) = open_view_with_appearance(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            Arc::new(FakeActions::new()),
+            Locale::En,
+            backend,
+            appearance,
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.tasks.start(
+                    "Scanning this PC for leftovers…".to_string(),
+                    TaskStage::Scan(LeftoverScanProgress::default()),
+                );
+                cx.notify();
+            });
+        });
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("task-bar").bounds().size.height,
+                metrics::TASK_DOCK_HEIGHT
+            );
+            window.click("task-hide", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("task-bar").bounds().size.height,
+                metrics::TASK_DOCK_HEIGHT
+            );
+        });
+        cx.executor().advance_clock(Duration::from_millis(90));
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            let height = window.find("task-bar").bounds().size.height;
+            assert!(height < metrics::TASK_DOCK_HEIGHT);
+            assert!(height > metrics::TASK_STRIP_HEIGHT);
+        });
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("task-bar").bounds().size.height,
+                metrics::TASK_STRIP_HEIGHT
+            );
+            window.click("task-strip-view", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("task-bar").bounds().size.height,
+                metrics::TASK_STRIP_HEIGHT
+            );
+        });
+        cx.executor().advance_clock(Duration::from_millis(90));
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            let height = window.find("task-bar").bounds().size.height;
+            assert!(height > metrics::TASK_STRIP_HEIGHT);
+            assert!(height < metrics::TASK_DOCK_HEIGHT);
+        });
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("task-bar").bounds().size.height,
+                metrics::TASK_DOCK_HEIGHT
+            );
+            assert!(view.read(cx).task_focus.is_focused(window));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn reduced_motion_switches_task_bar_geometry_immediately(cx: &mut TestAppContext) {
+        let backend = Arc::new(MemorySettingsBackend::with_settings(UiSettings {
+            motion: MotionPreference::Reduced,
+            ..UiSettings::default()
+        }));
+        let appearance = SharedAppearanceSource::new(supported_mica_system());
+        let (view, cx) = open_view_with_appearance(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            Arc::new(FakeActions::new()),
+            Locale::En,
+            backend,
+            appearance,
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.tasks.start(
+                    "Scanning this PC for leftovers…".to_string(),
+                    TaskStage::Scan(LeftoverScanProgress::default()),
+                );
+                cx.notify();
+            });
+        });
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            window.click("task-hide", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("task-bar").bounds().size.height,
+                metrics::TASK_STRIP_HEIGHT
             );
         });
     }

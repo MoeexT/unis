@@ -2,6 +2,7 @@
 
 use std::ops::Range;
 use std::rc::Rc;
+use std::time::Instant;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::StyledExt as _;
@@ -24,6 +25,8 @@ use unis_core::{
 use crate::components::{pill, state_icon};
 use crate::format::format_size_bytes;
 use crate::i18n::{Locale, Strings};
+use crate::row_motion::{self, RowFrame};
+use crate::scroll_motion::SmoothScroll;
 use crate::theme::{self, metrics};
 
 const GROUP_ROW_HEIGHT: f32 = 72.;
@@ -44,6 +47,21 @@ impl PreviewRow {
     }
 }
 
+#[derive(Clone)]
+enum GhostRow {
+    Group { class: LeftoverClass, count: usize },
+    Item(LeftoverPreviewItem),
+}
+
+struct LeftoverRowExit {
+    key: String,
+    top: Pixels,
+    height: Pixels,
+    scroll_offset: Pixels,
+    row: GhostRow,
+    removed_at: Instant,
+}
+
 /// Preview pane for the leftovers of one uninstalled application.
 pub struct LeftoverPreviewView {
     session: LeftoverPreviewSession,
@@ -55,6 +73,9 @@ pub struct LeftoverPreviewView {
     visible_rows: Range<usize>,
     counts: LeftoverCounts,
     summary: LeftoverSelectionSummary,
+    row_entries: std::collections::HashMap<String, Instant>,
+    pending_row_entries: std::collections::HashMap<String, Instant>,
+    exit_rows: Vec<LeftoverRowExit>,
 }
 
 impl LeftoverPreviewView {
@@ -76,6 +97,9 @@ impl LeftoverPreviewView {
             visible_rows: 0..0,
             counts,
             summary,
+            row_entries: std::collections::HashMap::new(),
+            pending_row_entries: std::collections::HashMap::new(),
+            exit_rows: Vec::new(),
         }
     }
 
@@ -91,12 +115,119 @@ impl LeftoverPreviewView {
 
     /// Replace the displayed scan result while keeping the current locale and layout mode.
     pub fn replace_session(&mut self, session: LeftoverPreviewSession, cx: &mut Context<Self>) {
+        let motion = theme::motion_spec(theme::effective_motion(cx));
+        let now = cx.background_executor().now();
+        let old_keys = self
+            .rows
+            .iter()
+            .filter_map(|row| self.row_key(*row))
+            .collect::<std::collections::HashSet<_>>();
+        let mut positions = Vec::with_capacity(self.rows.len());
+        let mut y = px(0.);
+        for row_size in self.row_sizes.iter() {
+            positions.push(y);
+            y += row_size.height;
+        }
+        let exits = if motion.row_fade.is_zero() {
+            Vec::new()
+        } else {
+            let offset = self.scroll_handle.offset().y;
+            self.visible_rows
+                .clone()
+                .filter_map(|row_index| {
+                    let row = *self.rows.get(row_index)?;
+                    let key = self.row_key(row)?;
+                    let height = self.row_sizes.get(row_index)?.height;
+                    let row = match row {
+                        PreviewRow::Group { class, count } => GhostRow::Group { class, count },
+                        PreviewRow::Item { index, .. } => {
+                            GhostRow::Item(self.session.preview().items.get(index)?.clone())
+                        }
+                    };
+                    Some((
+                        key,
+                        positions.get(row_index).copied().unwrap_or(px(0.)) + offset,
+                        height,
+                        offset,
+                        row,
+                    ))
+                })
+                .collect::<Vec<_>>()
+        };
         self.session = session;
         let (rows, row_sizes) = preview_rows(self.session.preview());
         self.rows = rows;
         self.row_sizes = row_sizes;
+        let new_keys = self
+            .rows
+            .iter()
+            .filter_map(|row| self.row_key(*row))
+            .collect::<std::collections::HashSet<_>>();
+        self.row_entries.retain(|key, started| {
+            new_keys.contains(key) && now.saturating_duration_since(*started) < motion.row_fade
+        });
+        self.pending_row_entries.retain(|key, started| {
+            new_keys.contains(key) && now.saturating_duration_since(*started) < motion.row_fade
+        });
+        if !motion.row_fade.is_zero() {
+            for key in new_keys.difference(&old_keys) {
+                if !self.row_entries.contains_key(key) {
+                    self.pending_row_entries.entry(key.clone()).or_insert(now);
+                }
+            }
+        }
+        self.exit_rows.retain(|exit| {
+            !new_keys.contains(&exit.key)
+                && now.saturating_duration_since(exit.removed_at) < motion.row_fade
+        });
+        for (key, top, height, scroll_offset, row) in exits {
+            if new_keys.contains(&key) {
+                continue;
+            }
+            self.exit_rows.retain(|exit| exit.key != key);
+            self.exit_rows.push(LeftoverRowExit {
+                key,
+                top,
+                height,
+                scroll_offset,
+                row,
+                removed_at: now,
+            });
+        }
         self.refresh_summary();
         cx.notify();
+    }
+
+    fn row_key(&self, row: PreviewRow) -> Option<String> {
+        match row {
+            PreviewRow::Group { class, .. } => Some(format!("group-{}", class_slug(class))),
+            PreviewRow::Item { index, .. } => self
+                .session
+                .preview()
+                .items
+                .get(index)
+                .map(|item| format!("item-{}", item.key())),
+        }
+    }
+
+    fn row_frame(&mut self, key: &str, motion: theme::MotionSpec, now: Instant) -> RowFrame {
+        let started_at = self.row_entries.get(key).copied().or_else(|| {
+            let started = self.pending_row_entries.remove(key)?;
+            self.row_entries.insert(key.to_string(), started);
+            Some(started)
+        });
+        let Some(started_at) = started_at else {
+            return RowFrame {
+                opacity: 1.0,
+                offset: px(0.),
+                active: false,
+            };
+        };
+        let frame = row_motion::enter(motion, started_at, now);
+        if !frame.active {
+            self.row_entries.remove(key);
+        }
+        frame
     }
 
     fn refresh_summary(&mut self) {
@@ -216,7 +347,7 @@ impl LeftoverPreviewView {
                     .gap(metrics::SPACE_2)
                     .child(
                         Button::new("leftover-reset-selection")
-                            .outline()
+                            .secondary()
                             .xsmall()
                             .label(strings.leftover_reset_selection.clone())
                             .tooltip(strings.leftover_reset_selection_tooltip.clone())
@@ -424,9 +555,125 @@ impl LeftoverPreviewView {
             )
     }
 
-    fn render_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_ghost_row(
+        &self,
+        exit: &LeftoverRowExit,
+        strings: &'static Strings,
+        tokens: &theme::Tokens,
+    ) -> AnyElement {
+        match &exit.row {
+            GhostRow::Group { class, count } => {
+                let (label, hint, icon, color) = class_presentation(*class, strings, tokens);
+                v_flex()
+                    .w_full()
+                    .h(exit.height)
+                    .justify_center()
+                    .gap(metrics::SPACE_1)
+                    .bg(tokens.muted)
+                    .px(metrics::SPACE_3)
+                    .py(metrics::SPACE_2)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(metrics::SPACE_2)
+                            .child(
+                                Icon::new(icon)
+                                    .with_size(metrics::ICON_SM)
+                                    .text_color(color),
+                            )
+                            .child(
+                                div()
+                                    .text_size(metrics::FONT_SM)
+                                    .font_semibold()
+                                    .child(label.to_string()),
+                            )
+                            .child(pill(
+                                count.to_string(),
+                                tokens.background,
+                                tokens.text_muted,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(metrics::FONT_XS)
+                            .text_color(tokens.text_muted)
+                            .child(hint.to_string()),
+                    )
+                    .into_any_element()
+            }
+            GhostRow::Item(item) => {
+                let target = target_label(&item.target);
+                let source = source_label(item.source, strings);
+                let reason = reason_label(item.reason, strings);
+                let size = match item.target {
+                    LeftoverTarget::FileSystem(_) => item.size_bytes.map(format_size_bytes),
+                    _ => None,
+                };
+                h_flex()
+                    .w_full()
+                    .h(exit.height)
+                    .items_start()
+                    .gap(metrics::SPACE_3)
+                    .bg(tokens.surface)
+                    .px(metrics::SPACE_3)
+                    .py(metrics::SPACE_2)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(metrics::FONT_SM)
+                                    .line_clamp(2)
+                                    .child(target),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(metrics::SPACE_2)
+                                    .child(pill(
+                                        source.to_string(),
+                                        tokens.muted,
+                                        tokens.text_muted,
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(metrics::FONT_XS)
+                                            .text_color(tokens.text_muted)
+                                            .child(reason.to_string()),
+                                    )
+                                    .when_some(size, |this, size| {
+                                        this.child(
+                                            div()
+                                                .text_size(metrics::FONT_XS)
+                                                .text_color(tokens.text_muted)
+                                                .child(size),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .into_any_element()
+            }
+        }
+    }
+
+    fn render_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let strings = self.locale.strings();
         let tokens = theme::tokens(cx);
+        let motion = theme::motion_spec(theme::effective_motion(cx));
+        let now = cx.background_executor().now();
+        let view_id = cx.entity().entity_id();
+        self.row_entries.retain(|_, started| {
+            !motion.row_fade.is_zero() && now.saturating_duration_since(*started) < motion.row_fade
+        });
+        self.pending_row_entries.retain(|_, started| {
+            !motion.row_fade.is_zero() && now.saturating_duration_since(*started) < motion.row_fade
+        });
+        let smooth_scroll = matches!(
+            theme::effective_motion(cx),
+            unis_core::EffectiveMotion::Full
+        );
         let mono_font = cx.theme().mono_font_family.clone();
         let preview = self.session.preview();
         let counts = self.counts;
@@ -442,6 +689,33 @@ impl LeftoverPreviewView {
                 ("protected", &counts.protected.to_string()),
             ],
         );
+        self.exit_rows
+            .retain(|exit| now.saturating_duration_since(exit.removed_at) < motion.row_fade);
+        let mut exit_elements = Vec::new();
+        let mut exits_animating = false;
+        let current_scroll = self.scroll_handle.offset().y;
+        for exit in &self.exit_rows {
+            let frame = row_motion::leave(motion, exit.removed_at, now);
+            if !frame.active {
+                continue;
+            }
+            exits_animating = true;
+            let top = exit.top + (current_scroll - exit.scroll_offset);
+            exit_elements.push(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(top)
+                    .h(exit.height)
+                    .opacity(frame.opacity)
+                    .child(self.render_ghost_row(exit, strings, &tokens))
+                    .into_any_element(),
+            );
+        }
+        if exits_animating {
+            theme::request_render_frame(window, view_id);
+        }
         let selection_bar = self.render_selection_bar(&summary, counts, strings, cx);
 
         let mut header = v_flex().flex_none().gap(metrics::SPACE_1);
@@ -482,52 +756,98 @@ impl LeftoverPreviewView {
 
         let rows = self.rows.clone();
         let row_sizes = self.row_sizes.clone();
-        let list = (!empty).then(|| {
-            div()
+        let scroll_handle = self.scroll_handle.base_handle().clone();
+        let list = (!empty || !exit_elements.is_empty()).then(|| {
+            let mut frame = div()
                 .id("leftover-preview-list-frame")
                 .test_support()
                 .relative()
                 .flex_1()
                 .min_h_0()
-                .w_full()
-                .child(
-                    v_virtual_list(
-                        preview_entity,
-                        "leftover-preview-list",
-                        row_sizes,
-                        move |this, range, _window, cx| {
-                            this.visible_rows = range.clone();
-                            range
-                                .filter_map(|row_index| {
-                                    let row = *rows.get(row_index)?;
-                                    Some(match row {
-                                        PreviewRow::Group { class, count } => {
-                                            this.render_group_header(class, count, strings, &tokens)
+                .w_full();
+            if !empty {
+                frame = frame
+                    .child(SmoothScroll::new(
+                        "leftover-smooth-scroll",
+                        scroll_handle,
+                        v_virtual_list(
+                            preview_entity,
+                            "leftover-preview-list",
+                            row_sizes,
+                            move |this, range, window, cx| {
+                                this.visible_rows = range.clone();
+                                let mut animating = false;
+                                let elements = range
+                                    .filter_map(|row_index| {
+                                        let row = *rows.get(row_index)?;
+                                        let key = this.row_key(row)?;
+                                        let frame = this.row_frame(&key, motion, now);
+                                        if frame.active {
+                                            animating = true;
                                         }
-                                        PreviewRow::Item {
-                                            index,
-                                            last_in_group,
-                                        } => {
-                                            let item = this.session.preview().items.get(index)?;
-                                            this.render_item(
+                                        let element = match row {
+                                            PreviewRow::Group { class, count } => this
+                                                .render_group_header(
+                                                    class, count, strings, &tokens,
+                                                ),
+                                            PreviewRow::Item {
                                                 index,
-                                                item,
                                                 last_in_group,
-                                                strings,
-                                                &tokens,
-                                                &mono_font,
-                                                cx,
-                                            )
-                                        }
+                                            } => {
+                                                let item =
+                                                    this.session.preview().items.get(index)?;
+                                                this.render_item(
+                                                    index,
+                                                    item,
+                                                    last_in_group,
+                                                    strings,
+                                                    &tokens,
+                                                    &mono_font,
+                                                    cx,
+                                                )
+                                            }
+                                        };
+                                        Some(if frame.active {
+                                            div()
+                                                .w_full()
+                                                .h(row.height())
+                                                .flex_none()
+                                                .opacity(frame.opacity)
+                                                .when(frame.offset != px(0.), |this| {
+                                                    this.relative().top(frame.offset)
+                                                })
+                                                .child(element)
+                                                .into_any_element()
+                                        } else {
+                                            element
+                                        })
                                     })
-                                })
-                                .collect::<Vec<AnyElement>>()
-                        },
-                    )
-                    .track_scroll(&self.scroll_handle)
-                    .size_full(),
-                )
-                .vertical_scrollbar(&self.scroll_handle)
+                                    .collect::<Vec<AnyElement>>();
+                                if animating {
+                                    theme::request_render_frame(window, view_id);
+                                }
+                                elements
+                            },
+                        )
+                        .track_scroll(&self.scroll_handle)
+                        .size_full(),
+                        smooth_scroll,
+                    ))
+                    .vertical_scrollbar(&self.scroll_handle);
+            }
+            if !exit_elements.is_empty() {
+                frame = frame.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .overflow_hidden()
+                        .children(exit_elements),
+                );
+            }
+            frame
         });
 
         v_flex()
@@ -548,8 +868,8 @@ impl LeftoverPreviewView {
 }
 
 impl Render for LeftoverPreviewView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.render_panel(cx)
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_panel(window, cx)
     }
 }
 
@@ -740,6 +1060,7 @@ pub(crate) fn reason_label(reason: LeftoverReason, strings: &'static Strings) ->
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::time::Duration;
 
     use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode};
     use gpui_kit::test::TestWindowExt as _;
@@ -934,6 +1255,38 @@ mod tests {
         cx.add_window_view(move |_window, _cx| LeftoverPreviewView::new(&report, locale))
     }
 
+    fn report_with_item_names(names: &[String]) -> LeftoverReport {
+        LeftoverReport {
+            app_id: "registry:hkcu:64:Contoso".to_string(),
+            app_name: "Contoso Editor".to_string(),
+            items: names
+                .iter()
+                .map(|name| unis_core::ClassifiedLeftover {
+                    candidate: LeftoverCandidate {
+                        target: LeftoverTarget::FileSystem(PathBuf::from(format!(
+                            r"C:\Program Files\Contoso\{name}"
+                        ))),
+                        source: LeftoverSource::InstallLocation,
+                        ownership: OwnershipEvidence::RegisteredInstallLocation,
+                        path_facts: Some(PathFacts::default()),
+                    },
+                    classification: LeftoverClass::SafeToClean,
+                    reason: LeftoverReason::RegisteredInstallLocation,
+                    observed_size_bytes: Some(1024),
+                })
+                .collect(),
+            diff: None,
+        }
+    }
+
+    fn set_test_motion(cx: &mut VisualTestContext, motion: unis_core::EffectiveMotion) {
+        let resolved = unis_core::ResolvedAppearance {
+            motion,
+            ..Default::default()
+        };
+        cx.update(|window, cx| crate::theme::apply_appearance(&resolved, Some(window), cx));
+    }
+
     #[gpui_kit::test]
     fn groups_items_and_guards_selection_by_classification(cx: &mut TestAppContext) {
         let (view, cx) = open_preview(cx, report(), Locale::ZhCn);
@@ -1073,6 +1426,157 @@ mod tests {
         }
         view.read_with(cx, |view, _| {
             assert_eq!(view.session().summary().selected_count, 2);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn row_motion_animates_only_built_leftover_rows_and_honors_levels(cx: &mut TestAppContext) {
+        use unis_core::EffectiveMotion;
+
+        let old_names: Vec<String> = (0..120).map(|i| format!("old-{i:03}")).collect();
+        let new_names: Vec<String> = (0..120).map(|i| format!("new-{i:03}")).collect();
+        let (view, cx) = open_preview(cx, report_with_item_names(&old_names), Locale::En);
+        let handle = cx.windows()[0];
+        cx.simulate_window_resize(handle, size(px(900.), px(760.)));
+        set_test_motion(cx, EffectiveMotion::Full);
+        cx.update(|window, cx| window.render_frame(cx));
+        assert!(
+            view.read_with(cx, |view, _| view.visible_rows.len()) > 0,
+            "the virtual list reports built rows"
+        );
+
+        let session =
+            unis_app::LeftoverPreviewSession::from_report(&report_with_item_names(&new_names));
+        view.update(cx, |view, cx| view.replace_session(session, cx));
+        cx.update(|window, cx| window.render_frame(cx));
+        let (removed_at, new_key) = view.read_with(cx, |view, _| {
+            let exit = view
+                .exit_rows
+                .first()
+                .expect("removed visible rows leave a ghost");
+            assert!(
+                matches!(&exit.row, super::GhostRow::Item(item) if item.key().contains("old-")),
+                "the exit layer keeps the exact removed row"
+            );
+            let key = view
+                .row_entries
+                .keys()
+                .find(|key| key.contains("new-"))
+                .cloned()
+                .expect("a visible new row started entering");
+            (exit.removed_at, key)
+        });
+        let after = view.read_with(cx, |view, _| {
+            (
+                view.row_entries.len(),
+                view.pending_row_entries.len(),
+                view.exit_rows.len(),
+            )
+        });
+        assert!(
+            after.0 > 0 && after.0 < new_names.len(),
+            "only built new rows start entering: {after:?}"
+        );
+        assert!(
+            after.1 > 0,
+            "unbuilt new rows stay pending until they render: {after:?}"
+        );
+        assert!(after.2 > 0, "visible removed rows fade out: {after:?}");
+        let full = crate::theme::motion_spec(EffectiveMotion::Full);
+        let full_frame = view.update(cx, |view, _| view.row_frame(&new_key, full, removed_at));
+        assert!(full_frame.active);
+        assert_eq!(full_frame.offset, full.row_offset);
+        assert!(full_frame.opacity < 0.1);
+        cx.update(|window, _| {
+            assert_eq!(
+                window.find_all("leftover-item-0").len(),
+                1,
+                "the exit layer adds no interactive row and no duplicate hitbox"
+            );
+        });
+
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, _| {
+            assert!(view.exit_rows.is_empty(), "finished ghosts are dropped");
+            assert!(
+                view.row_entries.is_empty(),
+                "finished entries stop animating"
+            );
+            assert!(view.pending_row_entries.is_empty());
+        });
+        cx.update(|window, cx| {
+            assert_eq!(window.simulate_next_frame(cx), 0);
+        });
+
+        set_test_motion(cx, EffectiveMotion::Reduced);
+        let reduced_names: Vec<String> = (0..4).map(|i| format!("reduced-{i:03}")).collect();
+        let session =
+            unis_app::LeftoverPreviewSession::from_report(&report_with_item_names(&reduced_names));
+        view.update(cx, |view, cx| view.replace_session(session, cx));
+        cx.update(|window, cx| window.render_frame(cx));
+        let (reduced_at, reduced_key, reduced_exits) = view.read_with(cx, |view, _| {
+            let key = view
+                .row_entries
+                .keys()
+                .find(|key| key.contains("reduced-"))
+                .cloned()
+                .expect("reduced motion still starts a fade for built rows");
+            let exit = view
+                .exit_rows
+                .first()
+                .expect("reduced motion still fades removed rows");
+            (exit.removed_at, key, view.exit_rows.len())
+        });
+        assert!(reduced_exits > 0);
+        let reduced = crate::theme::motion_spec(EffectiveMotion::Reduced);
+        let reduced_frame = view.update(cx, |view, _| {
+            view.row_frame(&reduced_key, reduced, reduced_at)
+        });
+        assert!(reduced_frame.active, "reduced motion keeps a short fade");
+        assert_eq!(
+            reduced_frame.offset,
+            px(0.),
+            "reduced motion never shifts rows"
+        );
+        cx.executor().advance_clock(Duration::from_millis(130));
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(window.simulate_next_frame(cx), 0);
+        });
+        view.read_with(cx, |view, _| {
+            assert!(view.exit_rows.is_empty());
+            assert!(view.row_entries.is_empty());
+        });
+
+        set_test_motion(cx, EffectiveMotion::Off);
+        let off_names: Vec<String> = (0..4).map(|i| format!("off-{i:03}")).collect();
+        let session =
+            unis_app::LeftoverPreviewSession::from_report(&report_with_item_names(&off_names));
+        view.update(cx, |view, cx| view.replace_session(session, cx));
+        view.read_with(cx, |view, _| {
+            assert!(view.exit_rows.is_empty(), "off removes rows immediately");
+            assert!(
+                view.pending_row_entries.is_empty(),
+                "off starts no row entries"
+            );
+        });
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, _| {
+            assert!(view.row_entries.is_empty());
+            assert_eq!(
+                view.visible_rows.len(),
+                5,
+                "four items plus one group header"
+            );
+        });
+        cx.update(|window, cx| {
+            assert_eq!(window.find_all("leftover-item-0").len(), 1);
+            assert_eq!(window.simulate_next_frame(cx), 0);
         });
     }
 }

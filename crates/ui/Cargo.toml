@@ -20,6 +20,7 @@ driver = ["gpui-kit/driver"]
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
+image = { workspace = true, features = ["png"] }
 parking_lot.workspace = true
 
 [lints.rust]
