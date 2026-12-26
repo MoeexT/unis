@@ -261,6 +261,9 @@ fn path_orphan_name(path: &Path, directory: bool) -> Option<String> {
             _ => None,
         })
         .collect();
+    if is_user_profile_root(&components) {
+        return None;
+    }
     let container_index = components
         .iter()
         .rposition(|name| is_container_folder(&name.to_string_lossy()));
@@ -283,6 +286,10 @@ fn clean_name(name: &std::ffi::OsStr) -> String {
     name.to_string_lossy().trim().to_string()
 }
 
+fn is_user_profile_root(components: &[&std::ffi::OsStr]) -> bool {
+    components.len() == 2 && components[0].eq_ignore_ascii_case("users")
+}
+
 fn is_container_folder(name: &str) -> bool {
     matches!(
         name.to_lowercase().as_str(),
@@ -291,7 +298,6 @@ fn is_container_folder(name: &str) -> bool {
             | "programdata"
             | "windows"
             | "system32"
-            | "users"
             | "appdata"
             | "local"
             | "locallow"
@@ -477,6 +483,27 @@ mod tests {
 
         let container = OwnerObservation::path(r"C:\Program Files", true);
         assert_eq!(lookup_ownership(&[], &container).orphan_name, None);
+
+        let tool_in_profile =
+            OwnerObservation::path(r"C:\Users\Contoso\tools\widget\widget.exe", false);
+        assert_eq!(
+            lookup_ownership(&[], &tool_in_profile)
+                .orphan_name
+                .as_deref(),
+            Some("widget")
+        );
+
+        let profile_root = OwnerObservation::path(r"C:\Users\Contoso", true);
+        assert_eq!(lookup_ownership(&[], &profile_root).orphan_name, None);
+
+        let downloaded_file =
+            OwnerObservation::path(r"C:\Users\Contoso\Downloads\widget.exe", false);
+        assert_eq!(
+            lookup_ownership(&[], &downloaded_file)
+                .orphan_name
+                .as_deref(),
+            Some("widget")
+        );
 
         let window = OwnerWindow {
             title: "Contoso Editor - Untitled".to_string(),
