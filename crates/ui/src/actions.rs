@@ -124,6 +124,11 @@ pub trait AppActions: Send + Sync + 'static {
     fn lookup_owner_window(&self, _window: &OwnerWindow) -> Result<OwnershipLookup, String> {
         Err("ownership lookup is unavailable".to_string())
     }
+
+    /// Open Windows Settings at Apps & features to manage Store/MSIX packages.
+    fn open_appx_management(&self) -> Result<(), String> {
+        Err("Windows Settings is unavailable".to_string())
+    }
 }
 
 /// Production actions backed by the Windows platform layer.
@@ -248,6 +253,10 @@ impl AppActions for SystemActions {
 
     fn lookup_owner_window(&self, window: &OwnerWindow) -> Result<OwnershipLookup, String> {
         unis_app::lookup_owner_window(window).map_err(|error| error.to_string())
+    }
+
+    fn open_appx_management(&self) -> Result<(), String> {
+        unis_app::open_appx_management().map_err(|error| error.to_string())
     }
 }
 

@@ -3,6 +3,7 @@
 //! This crate does not depend on GPUI, Win32 or the rest of the workspace.
 
 pub mod appearance;
+pub mod appx;
 pub mod backup;
 pub mod hash;
 pub mod history;
@@ -27,6 +28,7 @@ pub use appearance::{
     SystemAppearance, SystemHighContrastColors, SystemTheme, ThemePreference,
     WindowMaterialPreference, mica_unavailable_reason,
 };
+pub use appx::{AppxPackage, installed_app_from_appx, installed_apps_from_appx};
 pub use backup::{
     BACKUP_MANIFEST_FILE, BACKUP_MANIFEST_VERSION, BackupEntry, BackupFileKind, BackupManifest,
     BackupPayload, BackupSummary, ManifestError, RegistryKeyBackup, RegistryValueBackup,

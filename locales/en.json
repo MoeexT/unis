@@ -504,4 +504,10 @@
   ,"owner_orphan_action": "Review “{name}” as an orphan"
   ,"owner_orphan_tooltip": "Scan leftovers by the exact name {name}"
   ,"owner_back": "Back"
+  ,"source_appx": "Store / MSIX"
+  ,"appx_settings_managed": "Managed in Windows Settings"
+  ,"appx_manage_action": "Manage in Settings"
+  ,"appx_manage_tooltip": "Open Windows Settings to manage this app"
+  ,"appx_manage_failed_title": "Could not open Windows Settings"
+  ,"appx_manage_failed_body": "Windows Settings could not be opened to manage {app}: {detail}"
 }

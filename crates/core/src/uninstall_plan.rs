@@ -34,9 +34,12 @@ pub struct UninstallPlan {
 
 impl UninstallPlan {
     pub fn build(app: &InstalledApp, mode: UninstallMode) -> Result<Self, PlanError> {
+        if matches!(app.source, AppSource::Appx { .. }) {
+            return Err(PlanError::AppxManagedInWindowsSettings);
+        }
         let source_product_code = match &app.source {
             AppSource::Msi { product_code } => Some(product_code.as_str()),
-            AppSource::Registry { .. } => None,
+            AppSource::Registry { .. } | AppSource::Appx { .. } => None,
         };
 
         let command = if let Some(product_code) = source_product_code {
@@ -65,6 +68,7 @@ fn requires_elevation(app: &InstalledApp) -> bool {
     match (&app.source, app.install_scope) {
         (AppSource::Registry { hive, .. }, _) => *hive == RegistryHive::LocalMachine,
         (AppSource::Msi { .. }, scope) => scope == InstallScope::Machine,
+        (AppSource::Appx { .. }, _) => false,
     }
 }
 
@@ -157,6 +161,7 @@ pub enum PlanError {
     InvalidMsiProductCode,
     SilentUninstallUnsupported,
     UnsupportedMsiTarget,
+    AppxManagedInWindowsSettings,
 }
 
 impl fmt::Display for PlanError {
@@ -169,6 +174,9 @@ impl fmt::Display for PlanError {
             }
             Self::UnsupportedMsiTarget => {
                 "the MSI command does not identify a product code that can be uninstalled safely"
+            }
+            Self::AppxManagedInWindowsSettings => {
+                "Microsoft Store and MSIX apps are managed in Windows Settings"
             }
         })
     }
@@ -484,6 +492,29 @@ mod tests {
         assert_eq!(classify_exit_code(1602), ExitOutcome::UserCancelled);
         assert_eq!(classify_exit_code(1603), ExitOutcome::Failed);
         assert_eq!(classify_exit_code(42), ExitOutcome::Failed);
+    }
+
+    #[test]
+    fn appx_packages_are_managed_in_windows_settings() {
+        let mut store_app = app(
+            AppSource::Appx {
+                family_name: "Contoso.Notes_8wekyb3d8bbwe".to_string(),
+                full_name: "Contoso.Notes_2.4.1.0_x64__8wekyb3d8bbwe".to_string(),
+            },
+            InstallScope::CurrentUser,
+        );
+        store_app.id = "appx:Contoso.Notes_8wekyb3d8bbwe".to_string();
+        store_app.uninstall_string = None;
+        store_app.quiet_uninstall_string = None;
+
+        assert_eq!(
+            UninstallPlan::build(&store_app, UninstallMode::Interactive),
+            Err(PlanError::AppxManagedInWindowsSettings)
+        );
+        assert_eq!(
+            UninstallPlan::build(&store_app, UninstallMode::Silent),
+            Err(PlanError::AppxManagedInWindowsSettings)
+        );
     }
 
     #[test]

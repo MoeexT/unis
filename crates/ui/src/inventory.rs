@@ -2284,6 +2284,10 @@ impl InventoryView {
         if self.tasks.active().is_some() {
             return;
         }
+        if is_appx(&app) {
+            self.open_appx_in_settings(&app.name, cx);
+            return;
+        }
         let mode = if supports_silent_uninstall(&app) {
             UninstallMode::Silent
         } else {
@@ -2297,6 +2301,33 @@ impl InventoryView {
         });
         self.modal_focus.focus(window, cx);
         cx.notify();
+    }
+
+    fn open_appx_in_settings(&mut self, app_name: &str, cx: &mut Context<Self>) {
+        let app_name = app_name.to_string();
+        let actions = self.actions.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { actions.open_appx_management() });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            if let Err(detail) = result {
+                let _ = this.update(cx, |view, cx| {
+                    let strings = view.locale.strings();
+                    let body = Strings::fill(
+                        &strings.appx_manage_failed_body,
+                        &[("app", &app_name), ("detail", &detail)],
+                    );
+                    view.tasks.show_outcome(TaskOutcome::new(
+                        NoticeTone::Warning,
+                        strings.appx_manage_failed_title.clone(),
+                        body,
+                    ));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4287,6 +4318,7 @@ impl InventoryView {
                     },
                 )],
             ),
+            AppSource::Appx { .. } => strings.source_appx.clone(),
         };
         let uninstall = app
             .uninstall_string
@@ -4295,6 +4327,12 @@ impl InventoryView {
         let uninstall_fallback = match &app.source {
             AppSource::Msi { .. } => strings.msi_managed_uninstall.clone(),
             AppSource::Registry { .. } => unknown(),
+            AppSource::Appx { .. } => strings.appx_settings_managed.clone(),
+        };
+        let quiet_fallback = if is_appx(app) {
+            strings.appx_settings_managed.clone()
+        } else {
+            strings.unknown.clone()
         };
         let quiet_uninstall = app
             .quiet_uninstall_string
@@ -4415,7 +4453,7 @@ impl InventoryView {
                                 strings.detail_quiet_uninstall_command.clone(),
                                 "copy-quiet-uninstall-command",
                                 quiet_uninstall,
-                                strings.unknown.clone(),
+                                quiet_fallback,
                                 strings,
                                 &tokens,
                                 &mono_font,
@@ -4432,8 +4470,40 @@ impl InventoryView {
     ) -> impl IntoElement {
         let tokens = theme::tokens(cx);
         let app = app.clone();
-        let accessibility_label =
-            Strings::fill(&strings.uninstall_dialog_title, &[("app", &app.name)]);
+        let appx = is_appx(&app);
+        let button = if appx {
+            let accessibility_label =
+                Strings::fill(&strings.appx_manage_tooltip, &[("app", &app.name)]);
+            Button::new("manage-appx")
+                .secondary()
+                .small()
+                .w_full()
+                .icon(IconName::Settings)
+                .label(strings.appx_manage_action.clone())
+                .tooltip(strings.appx_manage_tooltip.clone())
+                .accessibility_label(accessibility_label)
+                .disabled(self.tasks.active().is_some())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_uninstall_dialog(app.clone(), window, cx);
+                }))
+                .into_any_element()
+        } else {
+            let accessibility_label =
+                Strings::fill(&strings.uninstall_dialog_title, &[("app", &app.name)]);
+            Button::new("uninstall-app")
+                .warning()
+                .small()
+                .w_full()
+                .icon(IconName::Broom)
+                .label(strings.uninstall_action.clone())
+                .tooltip(strings.uninstall_action_tooltip.clone())
+                .accessibility_label(accessibility_label)
+                .disabled(self.tasks.active().is_some())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_uninstall_dialog(app.clone(), window, cx);
+                }))
+                .into_any_element()
+        };
         v_flex()
             .id("details-actions")
             .test_support()
@@ -4443,20 +4513,7 @@ impl InventoryView {
             .py(metrics::SPACE_3)
             .border_t_1()
             .border_color(tokens.border)
-            .child(
-                Button::new("uninstall-app")
-                    .warning()
-                    .small()
-                    .w_full()
-                    .icon(IconName::Broom)
-                    .label(strings.uninstall_action.clone())
-                    .tooltip(strings.uninstall_action_tooltip.clone())
-                    .accessibility_label(accessibility_label)
-                    .disabled(self.tasks.active().is_some())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_uninstall_dialog(app.clone(), window, cx);
-                    })),
-            )
+            .child(button)
     }
 
     fn render_modal(
@@ -8731,6 +8788,10 @@ fn supports_silent_uninstall(app: &InstalledApp) -> bool {
             .is_some_and(|value| !value.trim().is_empty())
 }
 
+fn is_appx(app: &InstalledApp) -> bool {
+    matches!(app.source, AppSource::Appx { .. })
+}
+
 fn pixel_to_width(pixels: Pixels) -> u16 {
     let value = f32::from(pixels);
     if !value.is_finite() {
@@ -11897,6 +11958,7 @@ mod headless_tests {
         owner_windows: Result<Vec<OwnerWindow>, String>,
         owner_path: Option<Result<OwnershipLookup, String>>,
         owner_window: Option<Result<OwnershipLookup, String>>,
+        open_appx_management: Result<(), String>,
     }
 
     struct FakeActions {
@@ -11947,6 +12009,7 @@ mod headless_tests {
                     owner_windows: Ok(Vec::new()),
                     owner_path: None,
                     owner_window: None,
+                    open_appx_management: Ok(()),
                 }),
             }
         }
@@ -12035,6 +12098,10 @@ mod headless_tests {
 
         fn set_owner_window_lookup(&self, result: Result<OwnershipLookup, String>) {
             self.state.lock().owner_window = Some(result);
+        }
+
+        fn set_open_appx_management(&self, result: Result<(), String>) {
+            self.state.lock().open_appx_management = result;
         }
     }
 
@@ -12292,6 +12359,12 @@ mod headless_tests {
                     orphan_name: None,
                 }),
             }
+        }
+
+        fn open_appx_management(&self) -> Result<(), String> {
+            let mut state = self.state.lock();
+            state.calls.push("open_appx_management".to_string());
+            state.open_appx_management.clone()
         }
     }
 
@@ -20867,6 +20940,106 @@ mod headless_tests {
         cx.update(|window, cx| window.render_frame(cx));
         view.read_with(cx, |view, _| {
             assert!(view.modal.is_none());
+        });
+    }
+
+    fn appx_app(id: &str, name: &str) -> InstalledApp {
+        let mut app = app(id, name);
+        app.id = format!("appx:{id}_8wekyb3d8bbwe");
+        app.version = Some("2.4.1.0".to_string());
+        app.publisher = Some("Contoso Labs".to_string());
+        app.source = AppSource::Appx {
+            family_name: format!("{id}_8wekyb3d8bbwe"),
+            full_name: format!("{id}_2.4.1.0_x64__8wekyb3d8bbwe"),
+        };
+        app.install_scope = InstallScope::CurrentUser;
+        app
+    }
+
+    #[gpui_kit::test]
+    fn appx_app_offers_settings_management_instead_of_uninstall(cx: &mut TestAppContext) {
+        let actions = Arc::new(FakeActions::new());
+        let (view, cx) = open_view_with_actions(
+            cx,
+            FakeSource::ok(vec![appx_app("Contoso.Notes", "Contoso Notes")]),
+            actions.clone(),
+            Locale::En,
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|window, _| {
+            assert!(window.try_find("manage-appx").is_some());
+            assert!(window.try_find("uninstall-app").is_none());
+        });
+
+        cx.simulate_keystrokes("enter");
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.simulate_keystrokes("delete");
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, _| {
+            assert!(
+                view.modal.is_none(),
+                "AppX apps must not open the uninstall confirmation"
+            );
+        });
+        assert_eq!(
+            actions
+                .calls()
+                .iter()
+                .filter(|call| call.as_str() == "open_appx_management")
+                .count(),
+            1
+        );
+
+        cx.update(|window, cx| {
+            window.click("manage-appx", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, _| {
+            assert!(view.modal.is_none());
+        });
+        assert_eq!(
+            actions
+                .calls()
+                .iter()
+                .filter(|call| call.as_str() == "open_appx_management")
+                .count(),
+            2
+        );
+    }
+
+    #[gpui_kit::test]
+    fn appx_management_failure_shows_an_outcome(cx: &mut TestAppContext) {
+        let actions = Arc::new(FakeActions::new());
+        actions.set_open_appx_management(Err("shell unavailable".to_string()));
+        let (view, cx) = open_view_with_actions(
+            cx,
+            FakeSource::ok(vec![appx_app("Contoso.Notes", "Contoso Notes")]),
+            actions.clone(),
+            Locale::En,
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|window, cx| {
+            window.click("manage-appx", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, _| {
+            let outcome = view.tasks.outcome().expect("outcome");
+            assert_eq!(outcome.tone, NoticeTone::Warning);
+            assert_eq!(
+                outcome.title,
+                view.locale.strings().appx_manage_failed_title
+            );
+            assert!(outcome.body.contains("Contoso Notes"), "{}", outcome.body);
+            assert!(
+                outcome.body.contains("shell unavailable"),
+                "{}",
+                outcome.body
+            );
         });
     }
 }

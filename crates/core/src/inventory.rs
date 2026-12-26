@@ -218,6 +218,14 @@ fn search_text(app: &InstalledApp) -> String {
             );
             push_field(&mut text, key);
         }
+        crate::AppSource::Appx {
+            family_name,
+            full_name,
+        } => {
+            text.push_str("\nappx");
+            push_field(&mut text, family_name);
+            push_field(&mut text, full_name);
+        }
     }
     text.to_lowercase()
 }

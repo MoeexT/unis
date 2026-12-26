@@ -596,6 +596,12 @@ pub struct Strings {
     pub owner_orphan_action: String,
     pub owner_orphan_tooltip: String,
     pub owner_back: String,
+    pub source_appx: String,
+    pub appx_settings_managed: String,
+    pub appx_manage_action: String,
+    pub appx_manage_tooltip: String,
+    pub appx_manage_failed_title: String,
+    pub appx_manage_failed_body: String,
 }
 
 impl Strings {

@@ -4,6 +4,7 @@
 //! only `PlatformError::Unsupported` so shared crates can still be checked.
 
 pub mod appearance;
+pub mod appx;
 pub mod backup;
 pub mod discovery;
 pub mod elevation;
@@ -154,6 +155,10 @@ pub enum PlatformError {
     OwnerLookupPath,
     #[error("open windows could not be listed")]
     OwnerLookupWindows,
+    #[error("AppX/MSIX packages could not be enumerated")]
+    AppxEnumeration,
+    #[error("Windows Settings could not be opened")]
+    OpenSettingsFailed,
     #[error("the unis application data locations are unavailable or invalid")]
     SelfUninstallUnavailable,
     #[error("removing unis application data failed")]
@@ -172,3 +177,4 @@ pub(crate) fn windows_error_code(error: &windows::core::Error) -> u32 {
     }
 }
 pub use appearance::{current_system_appearance, material_capabilities};
+pub use appx::{AppxPackageSource, WindowsAppxPackages, open_apps_and_features_settings};

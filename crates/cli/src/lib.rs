@@ -4342,4 +4342,52 @@ mod tests {
                 .contains("open windows could not be listed")
         );
     }
+
+    #[test]
+    fn appx_packages_are_listed_and_direct_uninstall_to_windows_settings() {
+        let mut store_app = app(InstallScope::CurrentUser);
+        store_app.id = "appx:Contoso.Notes_8wekyb3d8bbwe".to_string();
+        store_app.name = "Contoso Notes".to_string();
+        store_app.uninstall_string = None;
+        store_app.quiet_uninstall_string = None;
+        store_app.source = AppSource::Appx {
+            family_name: "Contoso.Notes_8wekyb3d8bbwe".to_string(),
+            full_name: "Contoso.Notes_1.0.0.0_x64__8wekyb3d8bbwe".to_string(),
+        };
+        let runner = FakeRunner::exited(0);
+        let elevation = FakeElevation {
+            result: Ok(ElevatedRunOutcome::Exited { exit_code: 0 }),
+            calls: RefCell::new(Vec::new()),
+        };
+        let backend = FakeBackend {
+            apps: vec![store_app],
+            runner: &runner,
+            elevation: &elevation,
+        };
+
+        let (result, output, _) = execute(&["list", "--json"], &backend, "", false);
+        assert_eq!(result.expect("exit code"), 0);
+        let value: serde_json::Value = serde_json::from_str(&output).expect("json");
+        assert_eq!(value[0]["id"], "appx:Contoso.Notes_8wekyb3d8bbwe");
+        assert_eq!(
+            value[0]["source"]["Appx"]["family_name"],
+            "Contoso.Notes_8wekyb3d8bbwe"
+        );
+
+        let (result, _, _) = execute(
+            &["uninstall", "Contoso Notes", "--yes"],
+            &backend,
+            "",
+            false,
+        );
+        let error = result.expect_err("AppX apps cannot be uninstalled directly");
+        assert!(
+            error
+                .to_string()
+                .contains("Microsoft Store and MSIX apps are managed in Windows Settings"),
+            "{error}"
+        );
+        assert!(runner.calls.borrow().is_empty());
+        assert!(elevation.calls.borrow().is_empty());
+    }
 }

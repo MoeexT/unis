@@ -3,6 +3,7 @@
 //! The UI and CLI layers call this crate; it coordinates `unis-core` and
 //! `unis-platform` without knowing about GPUI or command-line parsing.
 
+pub mod appx;
 pub mod backup;
 pub mod elevation;
 pub mod history;
@@ -16,6 +17,7 @@ pub mod self_uninstall;
 pub mod settings;
 pub mod uninstall;
 
+pub use appx::open_appx_management;
 pub use backup::{
     CleanupCancellation, CleanupMode, CleanupObserver, CleanupOutcome, CleanupPhase,
     CleanupProgress, NoopCleanupObserver, backup_selected_leftovers,
@@ -36,7 +38,8 @@ pub use icons::{
     AppIcon, app_icon_candidates, app_icon_candidates_with, load_app_icons, load_app_icons_with,
 };
 pub use inventory::{
-    installed_apps_from_entries, installed_apps_from_sources, list_installed, list_installed_from,
+    installed_apps_from_all_sources, installed_apps_from_entries, installed_apps_from_sources,
+    list_installed, list_installed_from, list_installed_from_all,
 };
 pub use leftover::{
     LeftoverPreviewSession, LeftoverScanObserver, LeftoverScanPhase, LeftoverScanProgress,

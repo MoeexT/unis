@@ -84,6 +84,7 @@ Run only on disposable machines or CI with `UNIS_DISPOSABLE_MACHINE=1` set:
 
 - Real MSI silent uninstall and exit codes (including 3010/1603)
 - Real MSI product read-only enumeration (`unis_platform::msi::system::tests::enumerates_real_msi_products`)
+- Real AppX/MSIX package read-only enumeration (`unis_platform::appx::tests::enumerates_real_appx_packages`)
 - Real EXE uninstaller interactive/silent paths and UAC cancellation
 - Real registry 64/32 view enumeration and HKLM/HKCU uninstall entry reads
 - Real registry read-only snapshot reads (`unis_platform::snapshot::tests::captures_real_registry_key`)

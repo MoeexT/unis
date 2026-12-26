@@ -435,6 +435,7 @@ pub fn build_snapshot_plan(app: &InstalledApp, locations: &SystemLocations) -> S
                 }
             }
         }
+        AppSource::Appx { .. } => {}
     }
 
     add_name_match_roots(&mut plan, &app.name, locations);

@@ -3,21 +3,23 @@
 use std::collections::{BTreeMap, HashSet, btree_map::Entry};
 
 use unis_core::{
-    AppSource, InstallScope, InstalledApp, RegistryHive, RegistryView, is_product_code,
+    AppSource, AppxPackage, InstallScope, InstalledApp, RegistryHive, RegistryView,
+    installed_apps_from_appx, is_product_code,
 };
 use unis_platform::{
-    MsiProduct, MsiProductSource, WindowsMsiProducts,
+    AppxPackageSource, MsiProduct, MsiProductSource, WindowsAppxPackages, WindowsMsiProducts,
     registry::{UninstallEntry, UninstallRegistry, WindowsRegistry},
 };
 
 use crate::AppError;
 
-/// Enumerate installed applications from the registry and Windows Installer.
+/// Enumerate installed applications from the registry, Windows Installer, and
+/// the current user's AppX/MSIX packages.
 pub fn list_installed() -> Result<Vec<InstalledApp>, AppError> {
-    list_installed_from(&WindowsRegistry, &WindowsMsiProducts)
+    list_installed_from_all(&WindowsRegistry, &WindowsMsiProducts, &WindowsAppxPackages)
 }
 
-/// Enumerate installed applications from injected sources.
+/// Enumerate registry and MSI applications from injected sources.
 pub fn list_installed_from(
     registry: &(impl UninstallRegistry + ?Sized),
     msi: &(impl MsiProductSource + ?Sized),
@@ -25,6 +27,22 @@ pub fn list_installed_from(
     let entries = registry.read_uninstall_entries()?;
     let msi_products = msi.read_msi_products()?;
     Ok(installed_apps_from_sources(entries, msi_products))
+}
+
+/// Enumerate registry, MSI, and AppX/MSIX applications from injected sources.
+pub fn list_installed_from_all(
+    registry: &(impl UninstallRegistry + ?Sized),
+    msi: &(impl MsiProductSource + ?Sized),
+    appx: &(impl AppxPackageSource + ?Sized),
+) -> Result<Vec<InstalledApp>, AppError> {
+    let entries = registry.read_uninstall_entries()?;
+    let msi_products = msi.read_msi_products()?;
+    let appx_packages = appx.read_appx_packages()?;
+    Ok(installed_apps_from_all_sources(
+        entries,
+        msi_products,
+        appx_packages,
+    ))
 }
 
 /// Map raw registry entries to sorted, de-duplicated application records.
@@ -36,6 +54,16 @@ pub fn installed_apps_from_entries(entries: Vec<UninstallEntry>) -> Vec<Installe
 pub fn installed_apps_from_sources(
     entries: Vec<UninstallEntry>,
     msi_products: Vec<MsiProduct>,
+) -> Vec<InstalledApp> {
+    installed_apps_from_all_sources(entries, msi_products, Vec::new())
+}
+
+/// Merge registry entries, MSI products, and AppX/MSIX packages into sorted,
+/// de-duplicated records.
+pub fn installed_apps_from_all_sources(
+    entries: Vec<UninstallEntry>,
+    msi_products: Vec<MsiProduct>,
+    appx_packages: Vec<AppxPackage>,
 ) -> Vec<InstalledApp> {
     let products = index_msi_products(msi_products);
     let mut apps = Vec::with_capacity(entries.len().saturating_add(products.len()));
@@ -58,7 +86,7 @@ pub fn installed_apps_from_sources(
         .iter()
         .filter_map(|app| match &app.source {
             AppSource::Msi { product_code } => Some(product_code.to_ascii_lowercase()),
-            AppSource::Registry { .. } => None,
+            AppSource::Registry { .. } | AppSource::Appx { .. } => None,
         })
         .collect();
     for (normalized_code, product) in &products {
@@ -71,6 +99,7 @@ pub fn installed_apps_from_sources(
         }
     }
 
+    apps.extend(installed_apps_from_appx(appx_packages));
     apps.sort_by(|left, right| {
         left.id.cmp(&right.id).then_with(|| {
             install_scope_rank(left.install_scope).cmp(&install_scope_rank(right.install_scope))
@@ -288,6 +317,30 @@ mod tests {
     impl MsiProductSource for FakeMsiProducts {
         fn read_msi_products(&self) -> Result<Vec<MsiProduct>, PlatformError> {
             self.0.clone()
+        }
+    }
+
+    struct FakeAppxPackages(Result<Vec<AppxPackage>, PlatformError>);
+
+    impl AppxPackageSource for FakeAppxPackages {
+        fn read_appx_packages(&self) -> Result<Vec<AppxPackage>, PlatformError> {
+            self.0.clone()
+        }
+    }
+
+    fn appx_package(name: &str, display_name: &str) -> AppxPackage {
+        AppxPackage {
+            name: name.to_string(),
+            display_name: display_name.to_string(),
+            publisher: "Contoso Labs".to_string(),
+            publisher_id: "8wekyb3d8bbwe".to_string(),
+            version: "2.4.1.0".to_string(),
+            family_name: format!("{name}_8wekyb3d8bbwe"),
+            full_name: format!("{name}_2.4.1.0_x64__8wekyb3d8bbwe"),
+            is_framework: false,
+            is_resource_package: false,
+            is_bundle: false,
+            is_system: false,
         }
     }
 
@@ -614,5 +667,44 @@ mod tests {
                 product_code: guid.to_string()
             }
         );
+    }
+
+    #[test]
+    fn list_installed_from_all_includes_user_facing_appx_packages() {
+        let registry = FakeRegistry(Ok(vec![entry("Contoso", "Contoso Editor")]));
+        let msi = FakeMsiProducts(Ok(Vec::new()));
+        let mut framework = appx_package("Contoso.Framework", "Contoso Framework");
+        framework.is_framework = true;
+        let mut system = appx_package("Contoso.Shell", "Contoso Shell");
+        system.is_system = true;
+        let appx = FakeAppxPackages(Ok(vec![
+            framework,
+            system,
+            appx_package("Contoso.Notes", "Contoso Notes"),
+        ]));
+
+        let apps = list_installed_from_all(&registry, &msi, &appx).expect("installed apps");
+
+        assert_eq!(apps.len(), 2);
+        assert_eq!(apps[0].name, "Contoso Editor");
+        assert_eq!(apps[1].name, "Contoso Notes");
+        assert_eq!(apps[1].id, "appx:Contoso.Notes_8wekyb3d8bbwe");
+        assert_eq!(apps[1].install_scope, InstallScope::CurrentUser);
+        assert!(matches!(apps[1].source, AppSource::Appx { .. }));
+        assert!(apps[1].uninstall_string.is_none());
+    }
+
+    #[test]
+    fn list_installed_from_all_propagates_appx_errors() {
+        let registry = FakeRegistry(Ok(Vec::new()));
+        let msi = FakeMsiProducts(Ok(Vec::new()));
+        let appx = FakeAppxPackages(Err(PlatformError::AppxEnumeration));
+
+        let result = list_installed_from_all(&registry, &msi, &appx);
+
+        assert!(matches!(
+            result,
+            Err(AppError::Platform(PlatformError::AppxEnumeration))
+        ));
     }
 }

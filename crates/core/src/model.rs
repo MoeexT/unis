@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 /// One installed application discovered from the registry or MSI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstalledApp {
-    /// Stable identifier within a snapshot, e.g. `registry:hklm:64:<key>` or `msi:{product-code}`.
+    /// Stable identifier within a snapshot, e.g. `registry:hklm:64:<key>`,
+    /// `msi:{product-code}`, or `appx:<package-family-name>`.
     pub id: String,
     pub name: String,
     pub version: Option<String>,
@@ -75,6 +76,11 @@ pub enum AppSource {
     },
     Msi {
         product_code: String,
+    },
+    /// A current-user AppX/MSIX package managed through Windows Settings.
+    Appx {
+        family_name: String,
+        full_name: String,
     },
 }
 

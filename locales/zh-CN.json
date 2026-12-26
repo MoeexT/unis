@@ -504,4 +504,10 @@
   ,"owner_orphan_action": "将“{name}”作为孤立项复查"
   ,"owner_orphan_tooltip": "按精确名称 {name} 扫描残留"
   ,"owner_back": "返回"
+  ,"source_appx": "商店 / MSIX"
+  ,"appx_settings_managed": "在 Windows 设置中管理"
+  ,"appx_manage_action": "在设置中管理"
+  ,"appx_manage_tooltip": "打开 Windows 设置以管理此应用"
+  ,"appx_manage_failed_title": "无法打开 Windows 设置"
+  ,"appx_manage_failed_body": "无法打开 Windows 设置来管理 {app}：{detail}"
 }
