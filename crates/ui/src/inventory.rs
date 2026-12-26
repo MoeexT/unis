@@ -4474,37 +4474,49 @@ impl InventoryView {
         let controls = h_flex()
             .flex_wrap()
             .gap(metrics::SPACE_3)
-            .child(settings_theme_tile(
+            .child(settings_preview_tile(
                 "settings-theme-light",
+                "settings-theme-preview-light",
                 strings.theme_light.clone(),
                 option_accessibility_label(&strings.theme_light, high_contrast_reason),
                 appearance.theme == ThemePreference::Light,
                 high_contrast,
+                None,
                 light_window,
+                metrics::SETTINGS_THEME_TILE_WIDTH,
+                metrics::SETTINGS_THEME_PREVIEW_HEIGHT,
                 tokens,
                 settings_choice_handler(cx, |this, window, cx| {
                     this.set_theme_preference(ThemePreference::Light, window, cx);
                 }),
             ))
-            .child(settings_theme_tile(
+            .child(settings_preview_tile(
                 "settings-theme-dark",
+                "settings-theme-preview-dark",
                 strings.theme_dark.clone(),
                 option_accessibility_label(&strings.theme_dark, high_contrast_reason),
                 appearance.theme == ThemePreference::Dark,
                 high_contrast,
+                None,
                 dark_window,
+                metrics::SETTINGS_THEME_TILE_WIDTH,
+                metrics::SETTINGS_THEME_PREVIEW_HEIGHT,
                 tokens,
                 settings_choice_handler(cx, |this, window, cx| {
                     this.set_theme_preference(ThemePreference::Dark, window, cx);
                 }),
             ))
-            .child(settings_theme_tile(
+            .child(settings_preview_tile(
                 "settings-theme-system",
+                "settings-theme-preview-system",
                 strings.theme_system.clone(),
                 option_accessibility_label(&strings.theme_system, high_contrast_reason),
                 appearance.theme == ThemePreference::System,
                 high_contrast,
+                None,
                 system_window,
+                metrics::SETTINGS_THEME_TILE_WIDTH,
+                metrics::SETTINGS_THEME_PREVIEW_HEIGHT,
                 tokens,
                 settings_choice_handler(cx, |this, window, cx| {
                     this.set_theme_preference(ThemePreference::System, window, cx);
@@ -4535,35 +4547,53 @@ impl InventoryView {
         let appearance = self.settings.appearance();
         let high_contrast = self.resolved_appearance.high_contrast;
         let high_contrast_reason = high_contrast.then_some(strings.settings_high_contrast.as_str());
-        let mut choices = h_flex().flex_wrap().items_center().gap(metrics::SPACE_2);
-        for (id, preference, label) in [
+        let mut tiles = h_flex()
+            .w_full()
+            .flex_wrap()
+            .items_start()
+            .gap(metrics::SPACE_2);
+        for (id, preview_id, preference, label) in [
             (
                 "settings-base-neutral",
+                "settings-base-preview-neutral",
                 BasePalettePreference::Neutral,
                 strings.base_palette_neutral.clone(),
             ),
             (
                 "settings-base-cool",
+                "settings-base-preview-cool",
                 BasePalettePreference::Cool,
                 strings.base_palette_cool.clone(),
             ),
             (
                 "settings-base-warm",
+                "settings-base-preview-warm",
                 BasePalettePreference::Warm,
                 strings.base_palette_warm.clone(),
             ),
             (
                 "settings-base-sage",
+                "settings-base-preview-sage",
                 BasePalettePreference::Sage,
                 strings.base_palette_sage.clone(),
             ),
         ] {
-            choices = choices.child(settings_choice_chip(
+            let palette =
+                settings_base_preview_palette(self.system_appearance, appearance, preference);
+            let seed = theme::color(preference.seed().rgb());
+            let preview = settings_base_preview(palette, seed, metrics::SETTINGS_BASE_TILE_WIDTH)
+                .into_any_element();
+            tiles = tiles.child(settings_preview_tile(
                 id,
+                preview_id,
                 label.clone(),
                 option_accessibility_label(&label, high_contrast_reason),
                 appearance.base_palette == preference,
                 high_contrast,
+                None,
+                preview,
+                metrics::SETTINGS_BASE_TILE_WIDTH,
+                metrics::SETTINGS_BASE_PREVIEW_HEIGHT,
                 tokens,
                 settings_choice_handler(cx, move |this, window, cx| {
                     this.set_base_palette_preference(preference, window, cx);
@@ -4571,12 +4601,29 @@ impl InventoryView {
             ));
         }
         let custom_selected = matches!(appearance.base_palette, BasePalettePreference::Custom(_));
-        choices = choices.child(settings_choice_chip(
+        let custom_seed = appearance.base_palette.seed();
+        let custom_palette = settings_base_preview_palette(
+            self.system_appearance,
+            appearance,
+            BasePalettePreference::Custom(custom_seed),
+        );
+        let custom_preview = settings_base_preview(
+            custom_palette,
+            theme::color(custom_seed.rgb()),
+            metrics::SETTINGS_BASE_TILE_WIDTH,
+        )
+        .into_any_element();
+        tiles = tiles.child(settings_preview_tile(
             "settings-base-custom",
+            "settings-base-preview-custom",
             strings.base_palette_custom.clone(),
             option_accessibility_label(&strings.base_palette_custom, high_contrast_reason),
             custom_selected,
             high_contrast,
+            Some(IconName::Pipette),
+            custom_preview,
+            metrics::SETTINGS_BASE_TILE_WIDTH,
+            metrics::SETTINGS_BASE_PREVIEW_HEIGHT,
             tokens,
             settings_choice_handler(cx, |this, window, cx| {
                 let color = this.settings.base_palette.seed();
@@ -4586,7 +4633,7 @@ impl InventoryView {
         let controls = v_flex()
             .w_full()
             .gap(metrics::SPACE_3)
-            .child(choices)
+            .child(tiles)
             .when(custom_selected && !high_contrast, |this| {
                 this.child(
                     ColorPicker::new(&self.base_picker)
@@ -8302,6 +8349,21 @@ fn settings_preview_palette(
     .palette
 }
 
+fn settings_base_preview_palette(
+    system: SystemAppearance,
+    appearance: AppearanceSettings,
+    base_palette: BasePalettePreference,
+) -> Palette {
+    let mut preview_system = system;
+    preview_system.high_contrast = None;
+    AppearanceSettings {
+        base_palette,
+        ..appearance
+    }
+    .resolve(&preview_system)
+    .palette
+}
+
 fn settings_preview_window(palette: Palette, width: Pixels) -> impl IntoElement {
     let frame = theme::color(palette.background);
     let paper = theme::color(palette.surface);
@@ -8401,14 +8463,111 @@ fn settings_preview_window(palette: Palette, width: Pixels) -> impl IntoElement 
         )
 }
 
+fn settings_base_preview(palette: Palette, seed: Hsla, width: Pixels) -> impl IntoElement {
+    let frame = theme::color(palette.background);
+    let paper = theme::color(palette.surface);
+    let raised = theme::color(palette.raised);
+    let muted = theme::color(palette.muted);
+    let ink = theme::color(palette.text);
+    let faint = theme::color(palette.text_muted);
+    let bar = |fraction: f32, color: Hsla| {
+        div()
+            .h(metrics::SPACE_1)
+            .w(relative(fraction))
+            .rounded(metrics::RADIUS_PILL)
+            .bg(color)
+    };
+    h_flex()
+        .w(width)
+        .h_full()
+        .flex_shrink_0()
+        .flex_col()
+        .bg(frame)
+        .child(
+            h_flex()
+                .h(metrics::SPACE_4)
+                .w_full()
+                .flex_shrink_0()
+                .items_center()
+                .gap(metrics::SPACE_1)
+                .px(metrics::SPACE_2)
+                .child(
+                    div()
+                        .size(metrics::SPACE_2)
+                        .rounded(metrics::RADIUS_PILL)
+                        .bg(seed),
+                )
+                .child(bar(0.18, ink))
+                .child(bar(0.10, faint)),
+        )
+        .child(
+            h_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .gap(metrics::SPACE_1)
+                .px(metrics::SPACE_1)
+                .pb(metrics::SPACE_1)
+                .child(
+                    v_flex()
+                        .w(metrics::SETTINGS_PREVIEW_SIDEBAR)
+                        .h_full()
+                        .flex_shrink_0()
+                        .rounded(metrics::RADIUS_SM)
+                        .bg(muted)
+                        .p(metrics::SPACE_1)
+                        .gap(metrics::SPACE_1)
+                        .child(bar(1.0, faint))
+                        .child(bar(0.7, faint))
+                        .child(bar(0.85, faint)),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .rounded(metrics::RADIUS_SM)
+                        .bg(paper)
+                        .p(metrics::SPACE_1)
+                        .gap(metrics::SPACE_1)
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .h(metrics::SPACE_4)
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap(metrics::SPACE_1)
+                                .px(metrics::SPACE_1)
+                                .rounded(metrics::RADIUS_SM)
+                                .bg(raised)
+                                .child(bar(0.55, ink)),
+                        )
+                        .child(bar(0.7, faint))
+                        .child(
+                            h_flex().flex_1().items_end().justify_end().child(
+                                div()
+                                    .w(metrics::SPACE_5)
+                                    .h(metrics::SPACE_2)
+                                    .rounded(metrics::RADIUS_SM)
+                                    .bg(muted),
+                            ),
+                        ),
+                ),
+        )
+}
+
 #[allow(clippy::too_many_arguments)]
-fn settings_theme_tile(
+fn settings_preview_tile(
     id: &'static str,
+    preview_id: &'static str,
     label: String,
     accessibility_label: String,
     selected: bool,
     disabled: bool,
+    glyph: Option<IconName>,
     preview: AnyElement,
+    width: Pixels,
+    preview_height: Pixels,
     tokens: &theme::Tokens,
     on_change: impl Fn(bool, &ClickEvent, &mut Window, &mut App) + 'static,
 ) -> BaseRadio {
@@ -8417,7 +8576,7 @@ fn settings_theme_tile(
         .disabled(disabled)
         .accessibility_label(accessibility_label)
         .on_change(on_change)
-        .w(metrics::SETTINGS_THEME_TILE_WIDTH)
+        .w(width)
         .flex()
         .flex_col()
         .gap(metrics::SPACE_1)
@@ -8431,8 +8590,10 @@ fn settings_theme_tile(
         })
         .child(
             div()
+                .id(preview_id)
+                .test_support()
                 .w_full()
-                .h(metrics::SETTINGS_THEME_PREVIEW_HEIGHT)
+                .h(preview_height)
                 .rounded(metrics::RADIUS_MD)
                 .border_2()
                 .border_color(if selected {
@@ -8467,6 +8628,15 @@ fn settings_theme_tile(
                                 tokens.accent_text
                             }),
                     )
+                })
+                .when(!selected, |this| {
+                    this.when_some(glyph, |this, glyph| {
+                        this.child(
+                            Icon::new(glyph)
+                                .with_size(metrics::ICON_SM)
+                                .text_color(tokens.text_muted),
+                        )
+                    })
                 })
                 .child(label),
         )
@@ -10745,6 +10915,13 @@ mod headless_tests {
             cx,
             &window,
             output.join("appearance-zh-light-settings-motion.png"),
+            1.0,
+        )?;
+        scroll_control_to_top(cx, &window, "settings-base-neutral", 110.).await?;
+        save_capture(
+            cx,
+            &window,
+            output.join("appearance-zh-light-base-tone-previews.png"),
             1.0,
         )?;
         click_capture(cx, &window, "settings-theme-dark").await?;
@@ -13427,6 +13604,70 @@ mod headless_tests {
                 Some("Reduced")
             );
         });
+    }
+
+    #[gpui_kit::test]
+    fn base_tone_previews_fit_at_supported_scales(cx: &mut TestAppContext) {
+        let backend = Arc::new(MemorySettingsBackend::default());
+        let (_, cx) = open_view_with_appearance(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            Arc::new(FakeActions::new()),
+            Locale::En,
+            backend,
+            SharedAppearanceSource::new(SystemAppearance::default()),
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        tall_settings_window(cx);
+        open_settings_panel(cx);
+        let handle = cx.windows()[0];
+        let previews = [
+            ("settings-base-neutral", "settings-base-preview-neutral"),
+            ("settings-base-cool", "settings-base-preview-cool"),
+            ("settings-base-warm", "settings-base-preview-warm"),
+            ("settings-base-sage", "settings-base-preview-sage"),
+            ("settings-base-custom", "settings-base-preview-custom"),
+        ];
+        for locale_id in ["settings-language-en", "settings-language-zh"] {
+            cx.simulate_window_scale_factor_change(handle, 1.0);
+            cx.simulate_window_resize(handle, size(px(900.), px(560.)));
+            cx.update(|window, cx| {
+                window.render_frame(cx);
+                window.click(locale_id, cx);
+                window.render_frame(cx);
+            });
+            cx.run_until_parked();
+            for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+                cx.simulate_window_scale_factor_change(handle, scale);
+                cx.simulate_window_resize(handle, size(px(900.), px(560.)));
+                cx.update(|window, cx| {
+                    window.render_frame(cx);
+                    let page = window.find("settings-page").bounds();
+                    for (tile_id, preview_id) in previews {
+                        let tile = window.find(tile_id).bounds();
+                        let preview = window.find(preview_id).bounds();
+                        assert!(tile.size.width > px(0.), "{tile_id} visible at {scale}");
+                        assert!(
+                            preview.size.width > px(0.) && preview.size.height > px(0.),
+                            "{preview_id} renders a preview at {scale}"
+                        );
+                        assert!(
+                            preview.origin.x >= tile.origin.x - px(1.)
+                                && preview.origin.x + preview.size.width
+                                    <= tile.origin.x + tile.size.width + px(1.),
+                            "{preview_id} stays inside its tile at {scale}"
+                        );
+                        assert!(
+                            preview.origin.x >= page.origin.x
+                                && preview.origin.x + preview.size.width
+                                    <= page.origin.x + page.size.width + px(1.),
+                            "{preview_id} stays inside the page at {scale}"
+                        );
+                    }
+                });
+            }
+        }
     }
 
     #[gpui_kit::test]

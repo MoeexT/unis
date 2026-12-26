@@ -760,6 +760,8 @@ pub mod metrics {
     pub const SETTINGS_THEME_TILE_WIDTH: Pixels = px(156.);
     pub const SETTINGS_THEME_PREVIEW_HEIGHT: Pixels = px(68.);
     pub const SETTINGS_THEME_LABEL_HEIGHT: Pixels = px(24.);
+    pub const SETTINGS_BASE_TILE_WIDTH: Pixels = px(136.);
+    pub const SETTINGS_BASE_PREVIEW_HEIGHT: Pixels = px(68.);
     pub const SETTINGS_PREVIEW_SIDEBAR: Pixels = px(26.);
     pub const SETTINGS_SWATCH: Pixels = px(36.);
     pub const SETTINGS_SWATCH_DOT: Pixels = px(24.);

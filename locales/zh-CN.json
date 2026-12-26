@@ -89,7 +89,7 @@
   "settings_group_motion": "动效",
   "settings_group_motion_hint": "控制界面过渡、列表和滚动的节奏。",
   "settings_base_palette": "基础色调",
-  "settings_base_palette_hint": "基础色只改变表面的色调；正文、边框和状态色会自动保持可读。",
+  "settings_base_palette_hint": "基础色只改变表面的色调；每个选项会按当前主题预览表面效果，正文、边框和状态色会自动保持可读。",
   "base_palette_neutral": "中性灰",
   "base_palette_cool": "冷蓝灰",
   "base_palette_warm": "暖棕灰",

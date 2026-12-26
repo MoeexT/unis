@@ -1,5 +1,5 @@
 {
-  "about": "Appearance and motion on the persistent Settings page with a deterministic Windows appearance snapshot and in-memory settings backend. Covers theme modes, base tone and accent presets/custom colors, real Mica versus Windows 10 solid fallback, high-contrast override, all motion levels, reset appearance versus reset all, English/Chinese, and 100-200% scaling. All scenarios use fictional Contoso data only.",
+  "about": "Appearance and motion on the persistent Settings page with a deterministic Windows appearance snapshot and in-memory settings backend. Covers theme modes, base-tone preview cards and custom base color, accent presets/custom colors, real Mica versus Windows 10 solid fallback, high-contrast override, all motion levels, reset appearance versus reset all, English/Chinese, and 100-200% scaling. All scenarios use fictional Contoso data only.",
   "window": [1200, 760],
   "fixture": "settings-appearance",
   "steps": [
@@ -52,6 +52,11 @@
         "dangerFollowsTheme": true
       },
       "capture": "appearance-zh-light-windows11-mica"
+    },
+    {
+      "control": { "scroll": { "target": "settings-scroll-body", "dy": 160 } },
+      "wait": 100,
+      "capture": "appearance-zh-light-base-tone-previews"
     },
     {
       "control": { "click": "settings-theme-dark" },

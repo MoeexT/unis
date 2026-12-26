@@ -4,7 +4,7 @@
 
 The general probe binary is not built yet. Headless GPUI tests are the current executable validation path for interaction state, keyboard focus, layout, themes, languages, and scales. These JSON files remain the shared specification and manual visual checklist, including deterministic `capture` names.
 
-Appearance and motion have an executable baseline renderer in the ignored `unis-ui` test `render_appearance_screenshots`. It opens unis's own GPUI windows, renders them with `Window::render_to_image`, and saves fictional-fixture screenshots using an in-memory settings backend and injected deterministic `SystemAppearance` snapshots. The settings captures exercise the Arke-style layout: miniature window theme previews, circular accent swatches, compact base-tone, material, and motion chips, and custom color pickers that appear only when a custom choice is active. The committed baselines live in `docs/screenshots/appearance-motion/`.
+Appearance and motion have an executable baseline renderer in the ignored `unis-ui` test `render_appearance_screenshots`. It opens unis's own GPUI windows, renders them with `Window::render_to_image`, and saves fictional-fixture screenshots using an in-memory settings backend and injected deterministic `SystemAppearance` snapshots. The settings captures exercise the Arke-style layout: miniature window theme previews, circular accent swatches, five miniature base-tone surface previews, compact material and motion chips, and custom color pickers that appear only when a custom choice is active. The committed baselines live in `docs/screenshots/appearance-motion/`.
 
 Regenerate them into a review directory from PowerShell:
 
@@ -13,7 +13,7 @@ $env:UNIS_SCREENSHOT_DIR = (Join-Path $PWD 'target\appearance-screens-test')
 cargo test -p unis-ui --locked render_appearance_screenshots -- --ignored --nocapture
 ```
 
-Review the resulting PNGs before replacing committed baselines. They cover the top navigation and Settings page in Chinese and English, 100/125/150/200% scale, custom colors, reset preservation, high contrast, reduced and off motion, the Windows 10 solid fallback, the UI state reported when the snapshot exposes real Mica support, the installed list, and the System components tab. Because the Windows snapshots are injected, these images verify the settings UI and capability/fallback presentation, not that DWM attached a live Mica backdrop. The ignored machine test `unis_platform::appearance::tests::reads_real_system_appearance` covers real system-signal reads; checking the actual backdrop still requires running unis on supported Windows 11 hardware.
+Review the resulting PNGs before replacing committed baselines. They cover the top navigation and Settings page in Chinese and English, 100/125/150/200% scale, custom colors, reset preservation, high contrast, reduced and off motion, the base-tone preview cards, the Windows 10 solid fallback, the UI state reported when the snapshot exposes real Mica support, the installed list, and the System components tab. Because the Windows snapshots are injected, these images verify the settings UI and capability/fallback presentation, not that DWM attached a live Mica backdrop. The ignored machine test `unis_platform::appearance::tests::reads_real_system_appearance` covers real-system signal reads; checking the actual backdrop still requires running unis on supported Windows 11 hardware.
 
 ## Current fields
 
@@ -70,6 +70,6 @@ Review the resulting PNGs before replacing committed baselines. They cover the t
 - `cleanup-nothing-to-do.json`: selected targets vanish before cleanup; a calm workspace outcome reports no work and no backup.
 - `backups-restore.json`: backup status, list, restore conflicts and explicit overwrite, permanent backup deletion confirmation, and language/theme coverage.
 - `settings.json`: top navigation, the persistent Settings page, language, theme, reset all, Esc keeping Settings open, keyboard page shortcuts, and all supported scales.
-- `appearance-motion.json`: theme preview cards, base-tone presets and custom base picker, system/preset/custom accent swatches and custom accent picker, real Mica versus Windows 10 solid fallback, high-contrast override, system/full/reduced/off motion, appearance-only reset preserving other preferences, reset-all, both languages, and 100/125/150/200% scale capture names.
+- `appearance-motion.json`: theme preview cards, base-tone preview cards and custom base picker, system/preset/custom accent swatches and custom accent picker, real Mica versus Windows 10 solid fallback, high-contrast override, system/full/reduced/off motion, appearance-only reset preserving other preferences, reset-all, both languages, and 100/125/150/200% scale capture names.
 
 None of the fixtures read the real registry, run real uninstallers, or modify real files, registry keys, or backups. Real machine data, user directories, and desktop screenshots must never be committed.

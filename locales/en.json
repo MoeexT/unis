@@ -89,7 +89,7 @@
   "settings_group_motion": "Motion",
   "settings_group_motion_hint": "Control the pace of transitions, lists, and scrolling.",
   "settings_base_palette": "Base tone",
-  "settings_base_palette_hint": "The base color tints surfaces only; text, borders, and status colors stay readable automatically.",
+  "settings_base_palette_hint": "The base color tints surfaces only; each option previews its surfaces in the current theme while text, borders, and status colors stay readable automatically.",
   "base_palette_neutral": "Neutral gray",
   "base_palette_cool": "Cool slate",
   "base_palette_warm": "Warm stone",
