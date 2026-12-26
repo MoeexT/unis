@@ -840,6 +840,7 @@ struct UninstallOutput<'a> {
 #[derive(Serialize)]
 struct UninstallLeftoversOutput<'a> {
     preview: &'a LeftoverPreview,
+    decisions: unis_core::CleanupDecisionGroups,
     selection: LeftoverSelectionSummary,
     #[serde(skip_serializing_if = "Option::is_none")]
     diff: Option<&'a SnapshotDiff>,
@@ -1005,6 +1006,7 @@ fn write_json_output(
         result,
         leftovers: leftovers.map(|session| UninstallLeftoversOutput {
             preview: session.preview(),
+            decisions: session.preview().decision_groups(),
             selection: session.summary(),
             diff: session.diff(),
         }),
@@ -1069,6 +1071,7 @@ struct ScanOutput<'a> {
     dry_run: bool,
     cancelled: bool,
     preview: &'a LeftoverPreview,
+    decisions: unis_core::CleanupDecisionGroups,
     selection: LeftoverSelectionSummary,
     #[serde(skip_serializing_if = "Option::is_none")]
     backup: Option<&'a BackupManifest>,
@@ -1086,10 +1089,12 @@ fn write_scan_output(
     backup: Option<&BackupManifest>,
     deleted: Option<(usize, usize)>,
 ) -> anyhow::Result<()> {
+    let decisions = session.preview().decision_groups();
     let value = ScanOutput {
         dry_run,
         cancelled,
         preview: session.preview(),
+        decisions,
         selection: session.summary(),
         backup,
         deleted_targets: deleted.map(|(deleted_targets, _)| deleted_targets),
@@ -1107,35 +1112,67 @@ fn write_preview(output: &mut dyn Write, session: &LeftoverPreviewSession) -> an
         writeln!(output, "No leftovers found.")?;
         return Ok(());
     }
-    for class in LeftoverClass::ALL {
-        let items: Vec<_> = preview.items_in(class).collect();
-        if items.is_empty() {
-            continue;
-        }
-        let heading = match class {
-            LeftoverClass::SafeToClean => "Safe to clean",
-            LeftoverClass::NeedsReview => "Needs review",
-            LeftoverClass::Protected => "Protected",
+    for section in preview.decision_groups().sections {
+        let heading = match section.decision {
+            unis_core::CleanupDecision::Recommended => "Recommended",
+            unis_core::CleanupDecision::NeedsDecision => "Needs your decision",
+            unis_core::CleanupDecision::Untouched => "Kept untouched",
         };
-        writeln!(output, "{heading} ({}):", items.len())?;
-        for item in items {
-            let marker = if class == LeftoverClass::Protected {
-                "[-]"
-            } else if session.selection().is_selected(&item.key()) {
-                "[x]"
+        writeln!(
+            output,
+            "{heading} ({} item(s), {}):",
+            section.item_count,
+            format_bytes(section.size_bytes)
+        )?;
+        for app in section.apps {
+            let name = if app.app_name.is_empty() {
+                "Unidentified app"
             } else {
-                "[ ]"
+                app.app_name.as_str()
             };
-            let mut line = format!("  {marker} {}", display_target(&item.target));
-            if let Some(size) = item.size_bytes {
-                line.push_str(&format!(" ({})", format_bytes(size)));
+            writeln!(output, "  {name} ({} item(s)):", app.item_indices.len())?;
+            writeln!(
+                output,
+                "    Evidence: {}",
+                app.evidence
+                    .iter()
+                    .map(snake_label)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )?;
+            writeln!(
+                output,
+                "    Possible impact: {}",
+                app.possible_impacts
+                    .iter()
+                    .map(snake_label)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )?;
+            for index in app.item_indices {
+                let Some(item) = preview.items.get(index) else {
+                    continue;
+                };
+                let marker = if !item.is_selectable() {
+                    "[-]"
+                } else if session.selection().is_selected(&item.key()) {
+                    "[x]"
+                } else {
+                    "[ ]"
+                };
+                let mut line = format!("    {marker} {}", display_target(&item.target));
+                if let Some(size) = item.size_bytes {
+                    line.push_str(&format!(" ({})", format_bytes(size)));
+                }
+                line.push_str(&format!(
+                    " - {} / {} - evidence: {}; impact: {}",
+                    snake_label(&item.source),
+                    snake_label(&item.reason),
+                    snake_label(&item.ownership),
+                    snake_label(&item.impact())
+                ));
+                writeln!(output, "{line}")?;
             }
-            line.push_str(&format!(
-                " - {} / {}",
-                snake_label(&item.source),
-                snake_label(&item.reason)
-            ));
-            writeln!(output, "{line}")?;
         }
     }
     let summary = session.summary();
@@ -2116,6 +2153,17 @@ mod tests {
         assert_eq!(value["selection"]["selected_review"], 0);
         assert_eq!(value["selection"]["total_protected"], 1);
         assert_eq!(value["selection"]["selected_bytes"], 1536);
+        assert_eq!(value["decisions"]["sections"][0]["decision"], "recommended");
+        assert_eq!(
+            value["decisions"]["sections"][0]["apps"][0]["app_name"],
+            "Contoso Editor"
+        );
+        assert!(
+            value["decisions"]["sections"][0]["apps"][0]["evidence"]
+                .as_array()
+                .expect("evidence")
+                .contains(&serde_json::json!("registered_install_location"))
+        );
         assert!(backend.cleaned.borrow().is_empty());
     }
 
@@ -2127,9 +2175,15 @@ mod tests {
 
         assert_eq!(result.expect("exit code"), 0);
         assert!(error.is_empty());
-        assert!(output.contains("Safe to clean (2):"));
-        assert!(output.contains("Needs review (1):"));
-        assert!(output.contains("Protected (1):"));
+        assert!(output.contains("Recommended (2 item(s), 1.5 KB):"));
+        assert!(output.contains("Needs your decision (1 item(s), 256 B):"));
+        assert!(output.contains("Kept untouched (1 item(s), 64 B):"));
+        assert!(output.contains("Contoso Editor (2 item(s)):"));
+        assert!(
+            output.contains("Evidence: registered_install_location, registered_uninstall_entry")
+        );
+        assert!(output.contains("Possible impact: install_files, uninstall_registration"));
+        assert!(output.contains("evidence: registered_install_location; impact: install_files"));
         assert!(output.contains("[x] C:\\Program Files\\Contoso (1.5 KB)"));
         assert!(output.contains("[ ] C:\\Users\\Contoso\\AppData\\Local\\Contoso (256 B)"));
         assert!(output.contains("[-] C:\\Windows\\System32\\Contoso (64 B)"));
@@ -2670,7 +2724,7 @@ mod tests {
         assert_eq!(result.expect("exit code"), 0);
         assert!(output.contains("Uninstall completed: Contoso App"));
         assert!(output.contains("compared with the pre-uninstall snapshot"));
-        assert!(output.contains("Safe to clean (2):"));
+        assert!(output.contains("Recommended (2 item(s), 1.5 KB):"));
         assert!(output.contains("Nothing was cleaned automatically"));
     }
 

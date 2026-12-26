@@ -5813,8 +5813,8 @@ impl InventoryView {
                     .child(Strings::fill(
                         &strings.leftover_cleanup_confirm_breakdown,
                         &[
-                            ("safe", &summary.selected_safe.to_string()),
-                            ("review", &summary.selected_review.to_string()),
+                            ("recommended", &summary.selected_safe.to_string()),
+                            ("needs_decision", &summary.selected_review.to_string()),
                         ],
                     )),
             );
@@ -17257,7 +17257,7 @@ mod headless_tests {
             }
             _ => panic!("expected the global review"),
         });
-        assert_eq!(last_range.end, ITEM_COUNT + 1);
+        assert_eq!(last_range.end, ITEM_COUNT + 2);
         assert!(last_range.end - last_range.start < 32);
         cx.update(|window, _| {
             assert!(

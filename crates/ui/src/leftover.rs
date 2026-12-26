@@ -18,8 +18,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use unis_app::LeftoverPreviewSession;
 use unis_core::{
-    LeftoverClass, LeftoverCounts, LeftoverPreviewItem, LeftoverReason, LeftoverReport,
-    LeftoverSelectionSummary, LeftoverSource, LeftoverTarget, RegistryHive, RegistryView,
+    CleanupDecision, CleanupImpact, InferredAppGroup, LeftoverCounts, LeftoverPreviewItem,
+    LeftoverReason, LeftoverReport, LeftoverSelectionSummary, LeftoverSource, LeftoverTarget,
+    OwnershipEvidence, RegistryHive, RegistryView,
 };
 
 use crate::components::{pill, state_icon};
@@ -29,19 +30,32 @@ use crate::row_motion::{self, RowFrame};
 use crate::scroll_motion::SmoothScroll;
 use crate::theme::{self, metrics};
 
-const GROUP_ROW_HEIGHT: f32 = 72.;
-const ITEM_ROW_HEIGHT: f32 = 84.;
+const SECTION_ROW_HEIGHT: f32 = 48.;
+const APP_ROW_HEIGHT: f32 = 68.;
+const ITEM_ROW_HEIGHT: f32 = 108.;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum PreviewRow {
-    Group { class: LeftoverClass, count: usize },
-    Item { index: usize, last_in_group: bool },
+    Section {
+        decision: CleanupDecision,
+        item_count: usize,
+        size_bytes: u64,
+    },
+    App {
+        decision: CleanupDecision,
+        group: InferredAppGroup,
+    },
+    Item {
+        index: usize,
+        last_in_group: bool,
+    },
 }
 
 impl PreviewRow {
-    fn height(self) -> Pixels {
+    fn height(&self) -> Pixels {
         px(match self {
-            Self::Group { .. } => GROUP_ROW_HEIGHT,
+            Self::Section { .. } => SECTION_ROW_HEIGHT,
+            Self::App { .. } => APP_ROW_HEIGHT,
             Self::Item { .. } => ITEM_ROW_HEIGHT,
         })
     }
@@ -49,7 +63,15 @@ impl PreviewRow {
 
 #[derive(Clone)]
 enum GhostRow {
-    Group { class: LeftoverClass, count: usize },
+    Section {
+        decision: CleanupDecision,
+        item_count: usize,
+        size_bytes: u64,
+    },
+    App {
+        decision: CleanupDecision,
+        group: InferredAppGroup,
+    },
     Item(LeftoverPreviewItem),
 }
 
@@ -120,7 +142,7 @@ impl LeftoverPreviewView {
         let old_keys = self
             .rows
             .iter()
-            .filter_map(|row| self.row_key(*row))
+            .filter_map(|row| self.row_key(row))
             .collect::<std::collections::HashSet<_>>();
         let mut positions = Vec::with_capacity(self.rows.len());
         let mut y = px(0.);
@@ -135,13 +157,25 @@ impl LeftoverPreviewView {
             self.visible_rows
                 .clone()
                 .filter_map(|row_index| {
-                    let row = *self.rows.get(row_index)?;
+                    let row = self.rows.get(row_index)?;
                     let key = self.row_key(row)?;
                     let height = self.row_sizes.get(row_index)?.height;
                     let row = match row {
-                        PreviewRow::Group { class, count } => GhostRow::Group { class, count },
+                        PreviewRow::Section {
+                            decision,
+                            item_count,
+                            size_bytes,
+                        } => GhostRow::Section {
+                            decision: *decision,
+                            item_count: *item_count,
+                            size_bytes: *size_bytes,
+                        },
+                        PreviewRow::App { decision, group } => GhostRow::App {
+                            decision: *decision,
+                            group: group.clone(),
+                        },
                         PreviewRow::Item { index, .. } => {
-                            GhostRow::Item(self.session.preview().items.get(index)?.clone())
+                            GhostRow::Item(self.session.preview().items.get(*index)?.clone())
                         }
                     };
                     Some((
@@ -161,7 +195,7 @@ impl LeftoverPreviewView {
         let new_keys = self
             .rows
             .iter()
-            .filter_map(|row| self.row_key(*row))
+            .filter_map(|row| self.row_key(row))
             .collect::<std::collections::HashSet<_>>();
         self.row_entries.retain(|key, started| {
             new_keys.contains(key) && now.saturating_duration_since(*started) < motion.row_fade
@@ -198,14 +232,19 @@ impl LeftoverPreviewView {
         cx.notify();
     }
 
-    fn row_key(&self, row: PreviewRow) -> Option<String> {
+    fn row_key(&self, row: &PreviewRow) -> Option<String> {
         match row {
-            PreviewRow::Group { class, .. } => Some(format!("group-{}", class_slug(class))),
+            PreviewRow::Section { decision, .. } => {
+                Some(format!("section-{}", decision_slug(*decision)))
+            }
+            PreviewRow::App { decision, group } => {
+                Some(format!("app-{}-{}", decision_slug(*decision), group.key))
+            }
             PreviewRow::Item { index, .. } => self
                 .session
                 .preview()
                 .items
-                .get(index)
+                .get(*index)
                 .map(|item| format!("item-{}", item.key())),
         }
     }
@@ -256,7 +295,7 @@ impl LeftoverPreviewView {
             .iter()
             .find_map(|row| match row {
                 PreviewRow::Item { index, .. } => Some(*index),
-                PreviewRow::Group { .. } => None,
+                PreviewRow::Section { .. } | PreviewRow::App { .. } => None,
             })
     }
 
@@ -268,7 +307,7 @@ impl LeftoverPreviewView {
         rows.iter()
             .filter_map(|row| match row {
                 PreviewRow::Item { index, .. } => Some(*index),
-                PreviewRow::Group { .. } => None,
+                PreviewRow::Section { .. } | PreviewRow::App { .. } => None,
             })
             .collect()
     }
@@ -369,20 +408,22 @@ impl LeftoverPreviewView {
             )
     }
 
-    fn render_group_header(
+    fn render_section_header(
         &self,
-        class: LeftoverClass,
+        decision: CleanupDecision,
         count: usize,
+        size_bytes: u64,
         strings: &'static Strings,
         tokens: &theme::Tokens,
     ) -> AnyElement {
-        let (label, hint, icon, color) = class_presentation(class, strings, tokens);
+        let (label, hint, icon, color) = decision_presentation(decision, strings, tokens);
+        let size = (size_bytes > 0).then(|| format_size_bytes(size_bytes));
 
         v_flex()
-            .id(format!("leftover-group-{}", class_slug(class)))
+            .id(format!("leftover-section-{}", decision_slug(decision)))
             .test_support()
             .w_full()
-            .h(px(GROUP_ROW_HEIGHT))
+            .h(px(SECTION_ROW_HEIGHT))
             .flex_none()
             .overflow_hidden()
             .rounded_t(metrics::RADIUS_MD)
@@ -420,7 +461,15 @@ impl LeftoverPreviewView {
                                 count.to_string(),
                                 tokens.background,
                                 tokens.text_muted,
-                            )),
+                            ))
+                            .when_some(size, |this, size| {
+                                this.child(
+                                    div()
+                                        .text_size(metrics::FONT_XS)
+                                        .text_color(tokens.text_muted)
+                                        .child(size),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -428,6 +477,99 @@ impl LeftoverPreviewView {
                             .text_color(tokens.text_muted)
                             .child(hint.to_string()),
                     ),
+            )
+            .into_any_element()
+    }
+
+    fn render_app_header(
+        &self,
+        decision: CleanupDecision,
+        group: &InferredAppGroup,
+        strings: &'static Strings,
+        tokens: &theme::Tokens,
+    ) -> AnyElement {
+        let name = if group.app_name.trim().is_empty() {
+            strings.leftover_unidentified_app.clone()
+        } else {
+            group.app_name.clone()
+        };
+        let meta = Strings::fill(
+            &strings.leftover_app_meta,
+            &[
+                ("count", &group.item_indices.len().to_string()),
+                ("size", &format_size_bytes(group.size_bytes)),
+            ],
+        );
+        let evidence = Strings::fill(
+            &strings.leftover_evidence_summary,
+            &[("evidence", &evidence_text(&group.evidence, strings))],
+        );
+        let impact = Strings::fill(
+            &strings.leftover_impact_summary,
+            &[("impact", &impact_text(&group.possible_impacts, strings))],
+        );
+
+        v_flex()
+            .id(format!(
+                "leftover-app-{}-{}",
+                decision_slug(decision),
+                group.key
+            ))
+            .test_support()
+            .w_full()
+            .h(px(APP_ROW_HEIGHT))
+            .flex_none()
+            .overflow_hidden()
+            .justify_center()
+            .gap(px(2.))
+            .px(metrics::SPACE_3)
+            .py(metrics::SPACE_2)
+            .border_l_1()
+            .border_r_1()
+            .border_t_1()
+            .border_color(tokens.border)
+            .bg(tokens.background.opacity(0.55))
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(metrics::SPACE_2)
+                    .child(
+                        Icon::new(IconName::Package)
+                            .with_size(metrics::ICON_SM)
+                            .text_color(tokens.text_muted),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .text_size(metrics::FONT_SM)
+                            .font_semibold()
+                            .line_clamp(1)
+                            .child(name),
+                    )
+                    .child(
+                        div()
+                            .text_size(metrics::FONT_XS)
+                            .text_color(tokens.text_muted)
+                            .child(meta),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .text_size(metrics::FONT_XS)
+                    .text_color(tokens.text_muted)
+                    .line_clamp(1)
+                    .child(evidence),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .text_size(metrics::FONT_XS)
+                    .text_color(tokens.text_muted)
+                    .line_clamp(1)
+                    .child(impact),
             )
             .into_any_element()
     }
@@ -448,6 +590,13 @@ impl LeftoverPreviewView {
         let target = target_label(&item.target);
         let source = source_label(item.source, strings);
         let reason = reason_label(item.reason, strings);
+        let explanation = Strings::fill(
+            &strings.leftover_item_evidence,
+            &[
+                ("evidence", evidence_label(item.ownership, strings)),
+                ("impact", impact_label(item.impact(), strings)),
+            ],
+        );
         let checkbox_label =
             Strings::fill(&strings.leftover_checkbox_label, &[("target", &target)]);
         let target_color = if protected {
@@ -522,6 +671,14 @@ impl LeftoverPreviewView {
                                         .child(size),
                                 )
                             }),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .text_size(metrics::FONT_XS)
+                            .text_color(tokens.text_muted)
+                            .line_clamp(2)
+                            .child(explanation),
                     ),
             )
             .into_any_element()
@@ -562,49 +719,25 @@ impl LeftoverPreviewView {
         tokens: &theme::Tokens,
     ) -> AnyElement {
         match &exit.row {
-            GhostRow::Group { class, count } => {
-                let (label, hint, icon, color) = class_presentation(*class, strings, tokens);
-                v_flex()
-                    .w_full()
-                    .h(exit.height)
-                    .justify_center()
-                    .gap(metrics::SPACE_1)
-                    .bg(tokens.muted)
-                    .px(metrics::SPACE_3)
-                    .py(metrics::SPACE_2)
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap(metrics::SPACE_2)
-                            .child(
-                                Icon::new(icon)
-                                    .with_size(metrics::ICON_SM)
-                                    .text_color(color),
-                            )
-                            .child(
-                                div()
-                                    .text_size(metrics::FONT_SM)
-                                    .font_semibold()
-                                    .child(label.to_string()),
-                            )
-                            .child(pill(
-                                count.to_string(),
-                                tokens.background,
-                                tokens.text_muted,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .text_size(metrics::FONT_XS)
-                            .text_color(tokens.text_muted)
-                            .child(hint.to_string()),
-                    )
-                    .into_any_element()
+            GhostRow::Section {
+                decision,
+                item_count,
+                size_bytes,
+            } => self.render_section_header(*decision, *item_count, *size_bytes, strings, tokens),
+            GhostRow::App { decision, group } => {
+                self.render_app_header(*decision, group, strings, tokens)
             }
             GhostRow::Item(item) => {
                 let target = target_label(&item.target);
                 let source = source_label(item.source, strings);
                 let reason = reason_label(item.reason, strings);
+                let explanation = Strings::fill(
+                    &strings.leftover_item_evidence,
+                    &[
+                        ("evidence", evidence_label(item.ownership, strings)),
+                        ("impact", impact_label(item.impact(), strings)),
+                    ],
+                );
                 let size = match item.target {
                     LeftoverTarget::FileSystem(_) => item.size_bytes.map(format_size_bytes),
                     _ => None,
@@ -651,6 +784,14 @@ impl LeftoverPreviewView {
                                                 .child(size),
                                         )
                                     }),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .text_size(metrics::FONT_XS)
+                                    .text_color(tokens.text_muted)
+                                    .line_clamp(2)
+                                    .child(explanation),
                             ),
                     )
                     .into_any_element()
@@ -684,9 +825,9 @@ impl LeftoverPreviewView {
         let summary_text = Strings::fill(
             &strings.leftover_summary,
             &[
-                ("safe", &counts.safe_to_clean.to_string()),
-                ("review", &counts.needs_review.to_string()),
-                ("protected", &counts.protected.to_string()),
+                ("recommended", &counts.safe_to_clean.to_string()),
+                ("needs_decision", &counts.needs_review.to_string()),
+                ("untouched", &counts.protected.to_string()),
             ],
         );
         self.exit_rows
@@ -779,16 +920,24 @@ impl LeftoverPreviewView {
                                 let mut animating = false;
                                 let elements = range
                                     .filter_map(|row_index| {
-                                        let row = *rows.get(row_index)?;
-                                        let key = this.row_key(row)?;
+                                        let row = rows.get(row_index)?.clone();
+                                        let key = this.row_key(&row)?;
+                                        let height = row.height();
                                         let frame = this.row_frame(&key, motion, now);
                                         if frame.active {
                                             animating = true;
                                         }
                                         let element = match row {
-                                            PreviewRow::Group { class, count } => this
-                                                .render_group_header(
-                                                    class, count, strings, &tokens,
+                                            PreviewRow::Section {
+                                                decision,
+                                                item_count,
+                                                size_bytes,
+                                            } => this.render_section_header(
+                                                decision, item_count, size_bytes, strings, &tokens,
+                                            ),
+                                            PreviewRow::App { decision, group } => this
+                                                .render_app_header(
+                                                    decision, &group, strings, &tokens,
                                                 ),
                                             PreviewRow::Item {
                                                 index,
@@ -810,7 +959,7 @@ impl LeftoverPreviewView {
                                         Some(if frame.active {
                                             div()
                                                 .w_full()
-                                                .h(row.height())
+                                                .h(height)
                                                 .flex_none()
                                                 .opacity(frame.opacity)
                                                 .when(frame.offset != px(0.), |this| {
@@ -873,11 +1022,11 @@ impl Render for LeftoverPreviewView {
     }
 }
 
-fn class_slug(class: LeftoverClass) -> &'static str {
-    match class {
-        LeftoverClass::SafeToClean => "safe",
-        LeftoverClass::NeedsReview => "review",
-        LeftoverClass::Protected => "protected",
+fn decision_slug(decision: CleanupDecision) -> &'static str {
+    match decision {
+        CleanupDecision::Recommended => "recommended",
+        CleanupDecision::NeedsDecision => "needs-decision",
+        CleanupDecision::Untouched => "untouched",
     }
 }
 
@@ -885,61 +1034,110 @@ fn preview_rows(
     preview: &unis_core::LeftoverPreview,
 ) -> (Rc<Vec<PreviewRow>>, Rc<Vec<Size<Pixels>>>) {
     let mut rows = Vec::new();
-    for class in LeftoverClass::ALL {
-        let items: Vec<usize> = preview
-            .items
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| item.classification == class)
-            .map(|(index, _)| index)
-            .collect();
-        if items.is_empty() {
-            continue;
-        }
-        rows.push(PreviewRow::Group {
-            class,
-            count: items.len(),
+    for section in preview.decision_groups().sections {
+        rows.push(PreviewRow::Section {
+            decision: section.decision,
+            item_count: section.item_count,
+            size_bytes: section.size_bytes,
         });
-        let last_position = items.len() - 1;
-        rows.extend(
-            items
-                .into_iter()
-                .enumerate()
-                .map(|(position, index)| PreviewRow::Item {
-                    index,
-                    last_in_group: position == last_position,
-                }),
-        );
+        for group in section.apps {
+            let last_position = group.item_indices.len().saturating_sub(1);
+            let item_indices = group.item_indices.clone();
+            rows.push(PreviewRow::App {
+                decision: section.decision,
+                group,
+            });
+            rows.extend(
+                item_indices
+                    .into_iter()
+                    .enumerate()
+                    .map(|(position, index)| PreviewRow::Item {
+                        index,
+                        last_in_group: position == last_position,
+                    }),
+            );
+        }
     }
     let sizes = rows.iter().map(|row| size(px(1.), row.height())).collect();
     (Rc::new(rows), Rc::new(sizes))
 }
 
-fn class_presentation(
-    class: LeftoverClass,
+fn decision_presentation(
+    decision: CleanupDecision,
     strings: &'static Strings,
     tokens: &theme::Tokens,
 ) -> (&'static str, &'static str, IconName, Hsla) {
-    match class {
-        LeftoverClass::SafeToClean => (
-            strings.leftover_group_safe.as_str(),
-            strings.leftover_group_safe_hint.as_str(),
+    match decision {
+        CleanupDecision::Recommended => (
+            strings.leftover_section_recommended.as_str(),
+            strings.leftover_section_recommended_hint.as_str(),
             IconName::CircleCheck,
             tokens.success,
         ),
-        LeftoverClass::NeedsReview => (
-            strings.leftover_group_review.as_str(),
-            strings.leftover_group_review_hint.as_str(),
+        CleanupDecision::NeedsDecision => (
+            strings.leftover_section_needs_decision.as_str(),
+            strings.leftover_section_needs_decision_hint.as_str(),
             IconName::TriangleAlert,
             tokens.warning,
         ),
-        LeftoverClass::Protected => (
-            strings.leftover_group_protected.as_str(),
-            strings.leftover_group_protected_hint.as_str(),
+        CleanupDecision::Untouched => (
+            strings.leftover_section_untouched.as_str(),
+            strings.leftover_section_untouched_hint.as_str(),
             IconName::Ban,
             tokens.danger,
         ),
     }
+}
+
+fn evidence_label(evidence: OwnershipEvidence, strings: &'static Strings) -> &'static str {
+    match evidence {
+        OwnershipEvidence::Unknown => strings.leftover_evidence_unknown.as_str(),
+        OwnershipEvidence::NameMatch => strings.leftover_evidence_name_match.as_str(),
+        OwnershipEvidence::RegisteredInstallLocation => strings
+            .leftover_evidence_registered_install_location
+            .as_str(),
+        OwnershipEvidence::RegisteredUninstallEntry => strings
+            .leftover_evidence_registered_uninstall_entry
+            .as_str(),
+        OwnershipEvidence::VerifiedAssociation => {
+            strings.leftover_evidence_verified_association.as_str()
+        }
+        OwnershipEvidence::UserConfirmed => strings.leftover_evidence_user_confirmed.as_str(),
+    }
+}
+
+fn evidence_text(evidence: &[OwnershipEvidence], strings: &'static Strings) -> String {
+    evidence
+        .iter()
+        .map(|evidence| evidence_label(*evidence, strings))
+        .collect::<Vec<_>>()
+        .join(&strings.list_separator)
+}
+
+fn impact_label(impact: CleanupImpact, strings: &'static Strings) -> &'static str {
+    match impact {
+        CleanupImpact::InstallFiles => strings.leftover_impact_install_files.as_str(),
+        CleanupImpact::ApplicationData => strings.leftover_impact_application_data.as_str(),
+        CleanupImpact::Shortcut => strings.leftover_impact_shortcut.as_str(),
+        CleanupImpact::UninstallRegistration => {
+            strings.leftover_impact_uninstall_registration.as_str()
+        }
+        CleanupImpact::SoftwareSettings => strings.leftover_impact_software_settings.as_str(),
+        CleanupImpact::FileAssociation => strings.leftover_impact_file_association.as_str(),
+        CleanupImpact::ComRegistration => strings.leftover_impact_com_registration.as_str(),
+        CleanupImpact::Service => strings.leftover_impact_service.as_str(),
+        CleanupImpact::StartupEntry => strings.leftover_impact_startup_entry.as_str(),
+        CleanupImpact::ScheduledTask => strings.leftover_impact_scheduled_task.as_str(),
+        CleanupImpact::Protected => strings.leftover_impact_protected.as_str(),
+    }
+}
+
+fn impact_text(impacts: &[CleanupImpact], strings: &'static Strings) -> String {
+    impacts
+        .iter()
+        .map(|impact| impact_label(*impact, strings))
+        .collect::<Vec<_>>()
+        .join(&strings.list_separator)
 }
 
 fn hive_label(hive: RegistryHive) -> &'static str {
@@ -1066,13 +1264,14 @@ mod tests {
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{Entity, TestAppContext, VisualTestContext, px, size};
     use unis_core::{
-        LeftoverCandidate, OwnershipEvidence, PathFacts, RegistryKeyRef, SnapshotDiff,
+        LeftoverCandidate, LeftoverClass, OwnershipEvidence, PathFacts, RegistryKeyRef,
+        SnapshotDiff,
     };
 
     use super::{
-        LeftoverClass, LeftoverPreviewItem, LeftoverPreviewView, LeftoverReason, LeftoverReport,
-        LeftoverSource, LeftoverTarget, Locale, RegistryHive, RegistryView, reason_label,
-        source_label, target_label,
+        LeftoverPreviewItem, LeftoverPreviewView, LeftoverReason, LeftoverReport, LeftoverSource,
+        LeftoverTarget, Locale, RegistryHive, RegistryView, reason_label, source_label,
+        target_label,
     };
 
     fn all_sources() -> [LeftoverSource; 10] {
@@ -1291,7 +1490,7 @@ mod tests {
     fn groups_items_and_guards_selection_by_classification(cx: &mut TestAppContext) {
         let (view, cx) = open_preview(cx, report(), Locale::ZhCn);
         let handle = cx.windows()[0];
-        cx.simulate_window_resize(handle, size(px(900.), px(760.)));
+        cx.simulate_window_resize(handle, size(px(900.), px(1180.)));
         cx.update(|window, cx| window.render_frame(cx));
 
         view.read_with(cx, |view, _| {
@@ -1306,9 +1505,19 @@ mod tests {
         });
         cx.update(|window, _| {
             assert!(window.try_find("leftover-preview").is_some());
-            assert!(window.try_find("leftover-group-safe").is_some());
-            assert!(window.try_find("leftover-group-review").is_some());
-            assert!(window.try_find("leftover-group-protected").is_some());
+            assert!(window.try_find("leftover-section-recommended").is_some());
+            assert!(window.try_find("leftover-section-needs-decision").is_some());
+            assert!(window.try_find("leftover-section-untouched").is_some());
+            assert!(
+                window
+                    .try_find("leftover-app-recommended-contosoeditor")
+                    .is_some()
+            );
+            assert!(
+                window
+                    .try_find("leftover-app-needs-decision-contosoeditor")
+                    .is_some()
+            );
             assert!(window.try_find("leftover-item-0").is_some());
             assert!(window.try_find("leftover-item-2").is_some());
             assert!(window.try_find("leftover-item-3").is_some());
@@ -1397,7 +1606,7 @@ mod tests {
         });
         cx.update(|window, cx| {
             assert!(window.try_find("leftover-empty").is_some());
-            assert!(window.try_find("leftover-group-safe").is_none());
+            assert!(window.try_find("leftover-section-recommended").is_none());
             assert!(cx.theme().is_dark());
         });
     }
@@ -1570,8 +1779,8 @@ mod tests {
             assert!(view.row_entries.is_empty());
             assert_eq!(
                 view.visible_rows.len(),
-                5,
-                "four items plus one group header"
+                6,
+                "four items plus the decision and inferred-app headers"
             );
         });
         cx.update(|window, cx| {

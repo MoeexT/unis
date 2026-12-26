@@ -1,13 +1,13 @@
 //! Grouped, selectable preview of classified leftovers.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
 use crate::leftover::{
-    ClassifiedLeftover, LeftoverClass, LeftoverReason, LeftoverReport, LeftoverSource,
-    LeftoverTarget, OwnershipEvidence,
+    ClassifiedLeftover, GLOBAL_SCAN_APP_ID, LeftoverClass, LeftoverReason, LeftoverReport,
+    LeftoverSource, LeftoverTarget, OwnershipEvidence,
 };
 use crate::windows_path::NormalizedPath;
 
@@ -31,6 +31,127 @@ impl LeftoverPreviewItem {
     pub fn is_selectable(&self) -> bool {
         self.classification != LeftoverClass::Protected
     }
+
+    pub fn decision(&self) -> CleanupDecision {
+        CleanupDecision::from_class(self.classification)
+    }
+
+    pub fn impact(&self) -> CleanupImpact {
+        if self.classification == LeftoverClass::Protected {
+            return CleanupImpact::Protected;
+        }
+        match self.source {
+            LeftoverSource::InstallLocation => CleanupImpact::InstallFiles,
+            LeftoverSource::ApplicationData => CleanupImpact::ApplicationData,
+            LeftoverSource::Shortcut => CleanupImpact::Shortcut,
+            LeftoverSource::UninstallRegistryKey => CleanupImpact::UninstallRegistration,
+            LeftoverSource::SoftwareRegistryKey => CleanupImpact::SoftwareSettings,
+            LeftoverSource::FileAssociation => CleanupImpact::FileAssociation,
+            LeftoverSource::ComRegistryKey => CleanupImpact::ComRegistration,
+            LeftoverSource::Service => CleanupImpact::Service,
+            LeftoverSource::StartupEntry => CleanupImpact::StartupEntry,
+            LeftoverSource::ScheduledTask => CleanupImpact::ScheduledTask,
+        }
+    }
+}
+
+/// The three decisions a cleanup preview leads with, independent of rule categories.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CleanupDecision {
+    Recommended,
+    NeedsDecision,
+    Untouched,
+}
+
+impl CleanupDecision {
+    pub const ALL: [Self; 3] = [Self::Recommended, Self::NeedsDecision, Self::Untouched];
+
+    pub fn from_class(class: LeftoverClass) -> Self {
+        match class {
+            LeftoverClass::SafeToClean => Self::Recommended,
+            LeftoverClass::NeedsReview => Self::NeedsDecision,
+            LeftoverClass::Protected => Self::Untouched,
+        }
+    }
+
+    pub fn class(self) -> LeftoverClass {
+        match self {
+            Self::Recommended => LeftoverClass::SafeToClean,
+            Self::NeedsDecision => LeftoverClass::NeedsReview,
+            Self::Untouched => LeftoverClass::Protected,
+        }
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::Recommended => 0,
+            Self::NeedsDecision => 1,
+            Self::Untouched => 2,
+        }
+    }
+}
+
+/// Plain-language consequence of acting on one candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CleanupImpact {
+    InstallFiles,
+    ApplicationData,
+    Shortcut,
+    UninstallRegistration,
+    SoftwareSettings,
+    FileAssociation,
+    ComRegistration,
+    Service,
+    StartupEntry,
+    ScheduledTask,
+    Protected,
+}
+
+impl CleanupImpact {
+    pub fn index(self) -> usize {
+        match self {
+            Self::InstallFiles => 0,
+            Self::ApplicationData => 1,
+            Self::Shortcut => 2,
+            Self::UninstallRegistration => 3,
+            Self::SoftwareSettings => 4,
+            Self::FileAssociation => 5,
+            Self::ComRegistration => 6,
+            Self::Service => 7,
+            Self::StartupEntry => 8,
+            Self::ScheduledTask => 9,
+            Self::Protected => 10,
+        }
+    }
+}
+
+/// One inferred application inside a decision section.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InferredAppGroup {
+    pub key: String,
+    /// Empty when no reliable app name could be inferred from the targets.
+    pub app_name: String,
+    pub item_indices: Vec<usize>,
+    pub evidence: Vec<OwnershipEvidence>,
+    pub possible_impacts: Vec<CleanupImpact>,
+    pub size_bytes: u64,
+}
+
+/// Candidates leading with the same decision, grouped by inferred application.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanupDecisionSection {
+    pub decision: CleanupDecision,
+    pub apps: Vec<InferredAppGroup>,
+    pub item_count: usize,
+    pub size_bytes: u64,
+}
+
+/// Evidence-based cleanup view shared by the interface and CLI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanupDecisionGroups {
+    pub sections: Vec<CleanupDecisionSection>,
 }
 
 impl From<&ClassifiedLeftover> for LeftoverPreviewItem {
@@ -120,6 +241,234 @@ impl LeftoverPreview {
             protected: self.count(LeftoverClass::Protected),
         }
     }
+
+    /// Lead with recommended, needs-decision, and untouched groups, each split by
+    /// the application inferred from the candidate itself.
+    pub fn decision_groups(&self) -> CleanupDecisionGroups {
+        let global = self.app_id == GLOBAL_SCAN_APP_ID;
+        let mut sections = Vec::new();
+        for decision in CleanupDecision::ALL {
+            let mut apps: BTreeMap<String, InferredAppGroup> = BTreeMap::new();
+            for (index, item) in self
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| item.decision() == decision)
+            {
+                let inferred = if global {
+                    infer_app_name(item)
+                } else {
+                    (!self.app_name.trim().is_empty()).then(|| self.app_name.clone())
+                };
+                let key = inferred
+                    .as_deref()
+                    .map(app_key)
+                    .filter(|key| !key.is_empty())
+                    .unwrap_or_else(|| "unidentified".to_string());
+                let group = apps.entry(key.clone()).or_insert_with(|| InferredAppGroup {
+                    key,
+                    app_name: inferred.unwrap_or_default(),
+                    item_indices: Vec::new(),
+                    evidence: Vec::new(),
+                    possible_impacts: Vec::new(),
+                    size_bytes: 0,
+                });
+                group.item_indices.push(index);
+                if !group.evidence.contains(&item.ownership) {
+                    group.evidence.push(item.ownership);
+                }
+                let impact = item.impact();
+                if !group.possible_impacts.contains(&impact) {
+                    group.possible_impacts.push(impact);
+                }
+            }
+            let mut apps: Vec<InferredAppGroup> = apps.into_values().collect();
+            for group in &mut apps {
+                group
+                    .evidence
+                    .sort_by_key(|evidence| evidence_rank(*evidence));
+                group.possible_impacts.sort_by_key(|impact| impact.index());
+                group.size_bytes = distinct_filesystem_bytes(
+                    group
+                        .item_indices
+                        .iter()
+                        .filter_map(|index| self.items.get(*index)),
+                );
+            }
+            apps.sort_by(|left, right| {
+                right
+                    .item_indices
+                    .len()
+                    .cmp(&left.item_indices.len())
+                    .then_with(|| {
+                        left.app_name
+                            .to_lowercase()
+                            .cmp(&right.app_name.to_lowercase())
+                    })
+                    .then_with(|| left.key.cmp(&right.key))
+            });
+            if apps.is_empty() {
+                continue;
+            }
+            let item_count = apps.iter().map(|app| app.item_indices.len()).sum();
+            sections.push(CleanupDecisionSection {
+                decision,
+                apps,
+                item_count,
+                size_bytes: distinct_filesystem_bytes(
+                    self.items.iter().filter(|item| item.decision() == decision),
+                ),
+            });
+        }
+        CleanupDecisionGroups { sections }
+    }
+}
+
+fn evidence_rank(evidence: OwnershipEvidence) -> u8 {
+    match evidence {
+        OwnershipEvidence::RegisteredInstallLocation => 0,
+        OwnershipEvidence::RegisteredUninstallEntry => 1,
+        OwnershipEvidence::VerifiedAssociation => 2,
+        OwnershipEvidence::UserConfirmed => 3,
+        OwnershipEvidence::NameMatch => 4,
+        OwnershipEvidence::Unknown => 5,
+    }
+}
+
+fn infer_app_name(item: &LeftoverPreviewItem) -> Option<String> {
+    match &item.target {
+        LeftoverTarget::FileSystem(path) => path
+            .to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .rsplit(['\\', '/'])
+            .next()
+            .and_then(clean_app_name),
+        LeftoverTarget::RegistryKey(key) => infer_registry_app_name(&key.path),
+        LeftoverTarget::RegistryValue { key, name } => {
+            if !name.trim().is_empty() && name != "(Default)" {
+                clean_app_name(name)
+            } else {
+                infer_registry_app_name(&key.path)
+            }
+        }
+    }
+}
+
+fn infer_registry_app_name(path: &str) -> Option<String> {
+    path.split(['\\', '/']).find_map(clean_app_name)
+}
+
+fn clean_app_name(raw: &str) -> Option<String> {
+    let mut candidate = raw.trim().trim_matches(['{', '}']);
+    if candidate.is_empty() {
+        return None;
+    }
+    if let Some((stem, extension)) = candidate.rsplit_once('.')
+        && !stem.trim().is_empty()
+        && !extension.is_empty()
+        && extension.len() <= 8
+        && extension
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric())
+    {
+        candidate = stem.trim();
+    }
+    if candidate.is_empty() || is_generic_container(candidate) || looks_like_identifier(candidate) {
+        return None;
+    }
+    Some(candidate.to_string())
+}
+
+fn app_key(name: &str) -> String {
+    name.chars()
+        .filter(|character| character.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn is_generic_container(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "application"
+            | "applications"
+            | "uninstall"
+            | "run"
+            | "runonce"
+            | "clsid"
+            | "appid"
+            | "interface"
+            | "software"
+            | "microsoft"
+            | "windows"
+            | "system"
+            | "currentversion"
+            | "currentcontrolset"
+            | "services"
+            | "startup"
+            | "programs"
+            | "program files"
+            | "program files (x86)"
+            | "programdata"
+            | "appdata"
+            | "local"
+            | "roaming"
+            | "temp"
+            | "cache"
+            | "update"
+            | "updates"
+            | "common files"
+            | "classes"
+            | "wow6432node"
+            | "policies"
+            | "explorer"
+            | "shell"
+            | "open"
+            | "command"
+            | "inprocserver32"
+            | "localserver32"
+            | "approved"
+            | "global scan"
+    )
+}
+
+fn looks_like_identifier(name: &str) -> bool {
+    let compact: String = name
+        .chars()
+        .filter(|character| character.is_ascii_hexdigit())
+        .collect();
+    let separators_only = name
+        .chars()
+        .all(|character| character.is_ascii_hexdigit() || character == '-');
+    (separators_only && compact.len() >= 16)
+        || (name.starts_with('S') && name.split('-').count() >= 4)
+}
+
+fn distinct_filesystem_bytes<'a>(items: impl IntoIterator<Item = &'a LeftoverPreviewItem>) -> u64 {
+    let mut roots: Vec<(NormalizedPath, u64)> = items
+        .into_iter()
+        .filter_map(|item| match &item.target {
+            LeftoverTarget::FileSystem(path) => {
+                let size = item.size_bytes?;
+                let normalized = NormalizedPath::parse(path).ok()?;
+                Some((normalized, size))
+            }
+            _ => None,
+        })
+        .collect();
+    roots.sort_by(|left, right| left.0.as_str().cmp(right.0.as_str()));
+    let mut kept: Vec<NormalizedPath> = Vec::new();
+    let mut total = 0_u64;
+    for (path, size) in roots {
+        if kept
+            .iter()
+            .any(|ancestor| ancestor.is_same_or_ancestor_of(&path))
+        {
+            continue;
+        }
+        total = total.saturating_add(size);
+        kept.push(path);
+    }
+    total
 }
 
 /// A selection cannot include protected or unknown targets.
@@ -730,5 +1079,178 @@ mod tests {
             selection.summary(&preview),
             LeftoverSelectionSummary::default()
         );
+    }
+
+    #[test]
+    fn decision_groups_lead_with_recommendations_and_infer_global_apps() {
+        let mut global = report(vec![
+            classified(
+                LeftoverTarget::FileSystem(PathBuf::from(r"C:\Program Files\OldApp")),
+                LeftoverSource::InstallLocation,
+                OwnershipEvidence::RegisteredInstallLocation,
+                LeftoverClass::SafeToClean,
+                LeftoverReason::RegisteredInstallLocation,
+                Some(1000),
+            ),
+            classified(
+                LeftoverTarget::FileSystem(PathBuf::from(r"C:\Program Files\OldApp\OldApp.exe")),
+                LeftoverSource::InstallLocation,
+                OwnershipEvidence::RegisteredInstallLocation,
+                LeftoverClass::SafeToClean,
+                LeftoverReason::RegisteredInstallLocation,
+                Some(200),
+            ),
+            classified(
+                LeftoverTarget::RegistryKey(RegistryKeyRef::new(
+                    RegistryHive::CurrentUser,
+                    RegistryView::Registry64,
+                    r"Software\Microsoft\Windows\CurrentVersion\Uninstall\OldApp",
+                )),
+                LeftoverSource::UninstallRegistryKey,
+                OwnershipEvidence::RegisteredUninstallEntry,
+                LeftoverClass::SafeToClean,
+                LeftoverReason::RegisteredUninstallKey,
+                None,
+            ),
+            fs_item(
+                r"C:\Users\Contoso\AppData\Roaming\OtherApp",
+                LeftoverClass::NeedsReview,
+                LeftoverSource::ApplicationData,
+                LeftoverReason::NameMatchRequiresReview,
+                Some(300),
+            ),
+            fs_item(
+                r"C:\Windows\System32\OtherApp",
+                LeftoverClass::Protected,
+                LeftoverSource::InstallLocation,
+                LeftoverReason::ProtectedSystemDirectory,
+                Some(64),
+            ),
+        ]);
+        global.app_id = GLOBAL_SCAN_APP_ID.to_string();
+        global.app_name = "Global scan".to_string();
+        let preview = LeftoverPreview::from_report(&global);
+        let groups = preview.decision_groups();
+
+        assert_eq!(
+            groups
+                .sections
+                .iter()
+                .map(|section| section.decision)
+                .collect::<Vec<_>>(),
+            vec![
+                CleanupDecision::Recommended,
+                CleanupDecision::NeedsDecision,
+                CleanupDecision::Untouched,
+            ]
+        );
+        let recommended = &groups.sections[0];
+        assert_eq!(recommended.item_count, 3);
+        assert_eq!(recommended.size_bytes, 1000);
+        assert_eq!(recommended.apps.len(), 1);
+        let old_app = recommended
+            .apps
+            .iter()
+            .find(|app| app.app_name == "OldApp")
+            .expect("inferred install folder app");
+        assert_eq!(old_app.item_indices.len(), 3);
+        assert_eq!(old_app.size_bytes, 1000);
+        assert_eq!(
+            old_app.evidence,
+            vec![
+                OwnershipEvidence::RegisteredInstallLocation,
+                OwnershipEvidence::RegisteredUninstallEntry,
+            ]
+        );
+        assert_eq!(
+            old_app.possible_impacts,
+            vec![
+                CleanupImpact::InstallFiles,
+                CleanupImpact::UninstallRegistration,
+            ]
+        );
+
+        let untouched = &groups.sections[2];
+        assert_eq!(untouched.apps[0].app_name, "OtherApp");
+        assert_eq!(
+            untouched.apps[0].possible_impacts,
+            vec![CleanupImpact::Protected]
+        );
+    }
+
+    #[test]
+    fn decision_groups_keep_the_known_app_and_mark_unidentified_orphans() {
+        let known = LeftoverPreview::from_report(&report(vec![
+            fs_item(
+                r"C:\Program Files\Contoso",
+                LeftoverClass::SafeToClean,
+                LeftoverSource::InstallLocation,
+                LeftoverReason::RegisteredInstallLocation,
+                Some(128),
+            ),
+            fs_item(
+                r"C:\Users\Contoso\AppData\Local\Contoso",
+                LeftoverClass::NeedsReview,
+                LeftoverSource::ApplicationData,
+                LeftoverReason::NameMatchRequiresReview,
+                Some(64),
+            ),
+        ]));
+        let groups = known.decision_groups();
+        assert!(
+            groups
+                .sections
+                .iter()
+                .flat_map(|section| &section.apps)
+                .all(|app| app.app_name == "Contoso Editor")
+        );
+
+        let mut global = report(vec![classified(
+            LeftoverTarget::RegistryValue {
+                key: RegistryKeyRef::new(
+                    RegistryHive::CurrentUser,
+                    RegistryView::Registry64,
+                    r"Software\Microsoft\Windows\CurrentVersion\Run",
+                ),
+                name: "(Default)".to_string(),
+            },
+            LeftoverSource::StartupEntry,
+            OwnershipEvidence::NameMatch,
+            LeftoverClass::NeedsReview,
+            LeftoverReason::NameMatchRequiresReview,
+            None,
+        )]);
+        global.app_id = GLOBAL_SCAN_APP_ID.to_string();
+        let preview = LeftoverPreview::from_report(&global);
+        let groups = preview.decision_groups();
+        let app = &groups.sections[0].apps[0];
+        assert_eq!(app.key, "unidentified");
+        assert!(app.app_name.is_empty());
+        assert_eq!(app.possible_impacts, vec![CleanupImpact::StartupEntry]);
+    }
+
+    #[test]
+    fn decision_groups_infer_one_app_from_nested_registry_candidates() {
+        let candidate = |leaf: &str| {
+            classified(
+                LeftoverTarget::RegistryKey(RegistryKeyRef::new(
+                    RegistryHive::CurrentUser,
+                    RegistryView::Registry64,
+                    format!(r"Software\Contoso\Leftovers\{leaf}"),
+                )),
+                LeftoverSource::SoftwareRegistryKey,
+                OwnershipEvidence::NameMatch,
+                LeftoverClass::NeedsReview,
+                LeftoverReason::NameMatchRequiresReview,
+                None,
+            )
+        };
+        let mut global = report(vec![candidate("Item00001"), candidate("Item00002")]);
+        global.app_id = GLOBAL_SCAN_APP_ID.to_string();
+        let preview = LeftoverPreview::from_report(&global);
+        let groups = preview.decision_groups();
+        let app = &groups.sections[0].apps[0];
+        assert_eq!(app.app_name, "Contoso");
+        assert_eq!(app.item_indices, vec![0, 1]);
     }
 }

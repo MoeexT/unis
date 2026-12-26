@@ -48,7 +48,8 @@ pub use leftover::{
     scan_search_terms, select_global_scan_names,
 };
 pub use leftover_preview::{
-    LeftoverCounts, LeftoverPreview, LeftoverPreviewItem, LeftoverSelection,
+    CleanupDecision, CleanupDecisionGroups, CleanupDecisionSection, CleanupImpact,
+    InferredAppGroup, LeftoverCounts, LeftoverPreview, LeftoverPreviewItem, LeftoverSelection,
     LeftoverSelectionError, LeftoverSelectionSummary,
 };
 pub use model::{
