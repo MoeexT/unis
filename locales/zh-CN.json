@@ -501,6 +501,7 @@
   ,"owner_uninstall_tooltip": "打开 {app} 的卸载流程"
   ,"owner_orphan_heading": "孤立候选"
   ,"owner_orphan_body": "没有已安装应用拥有此项目。要按名称“{name}”复查残留吗？"
+  ,"owner_orphan_body_uncertain": "如果以上可能的所有者都不正确，要按名称“{name}”复查残留吗？"
   ,"owner_orphan_action": "将“{name}”作为孤立项复查"
   ,"owner_orphan_tooltip": "按精确名称 {name} 扫描残留"
   ,"owner_back": "返回"

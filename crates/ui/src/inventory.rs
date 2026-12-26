@@ -6572,7 +6572,11 @@ impl InventoryView {
                             .text_size(metrics::FONT_SM)
                             .text_color(tokens.text_muted)
                             .child(Strings::fill(
-                                &strings.owner_orphan_body,
+                                if lookup.matches.is_empty() {
+                                    &strings.owner_orphan_body
+                                } else {
+                                    &strings.owner_orphan_body_uncertain
+                                },
                                 &[("name", orphan)],
                             )),
                     )
@@ -20837,6 +20841,46 @@ mod headless_tests {
                 .iter()
                 .any(|call| call == "owner_window:4242")
         );
+    }
+
+    #[gpui_kit::test]
+    fn ownership_lookup_offers_orphan_scan_beside_weak_name_matches(cx: &mut TestAppContext) {
+        let actions = Arc::new(FakeActions::new());
+        actions.set_owner_path_lookup(Ok(OwnershipLookup {
+            observation: OwnerObservation::path(r"C:\ProgramData\Contoso\cache.dat", false),
+            matches: vec![OwnerMatch {
+                evidence: OwnershipEvidence::NameMatch,
+                detail: "Contoso".to_string(),
+                install_location: None,
+                ..owner_match_fixture()
+            }],
+            orphan_name: Some("Contoso".to_string()),
+        }));
+        let (view, cx) = open_view_with_actions(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            actions.clone(),
+            Locale::En,
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|window, cx| {
+            window.click("find-owner", cx);
+            window.render_frame(cx);
+        });
+        cx.simulate_input(r"C:\ProgramData\Contoso\cache.dat");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, _| {
+            assert!(matches!(view.modal, Some(Modal::OwnershipResult { .. })));
+        });
+        cx.update(|window, _| {
+            assert!(window.try_find("owner-match-0").is_some());
+            assert!(window.try_find("owner-orphan").is_some());
+            assert!(window.try_find("owner-orphan-scan").is_some());
+            assert!(window.try_find("owner-no-matches").is_none());
+        });
     }
 
     #[gpui_kit::test]

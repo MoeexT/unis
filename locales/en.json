@@ -501,6 +501,7 @@
   ,"owner_uninstall_tooltip": "Open the uninstall flow for {app}"
   ,"owner_orphan_heading": "Orphan candidate"
   ,"owner_orphan_body": "No installed app owns this item. Review leftovers named “{name}”?"
+  ,"owner_orphan_body_uncertain": "If none of the possible owners is right, review leftovers named “{name}”?"
   ,"owner_orphan_action": "Review “{name}” as an orphan"
   ,"owner_orphan_tooltip": "Scan leftovers by the exact name {name}"
   ,"owner_back": "Back"

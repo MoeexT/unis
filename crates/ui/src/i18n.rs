@@ -593,6 +593,7 @@ pub struct Strings {
     pub owner_uninstall_tooltip: String,
     pub owner_orphan_heading: String,
     pub owner_orphan_body: String,
+    pub owner_orphan_body_uncertain: String,
     pub owner_orphan_action: String,
     pub owner_orphan_tooltip: String,
     pub owner_back: String,
