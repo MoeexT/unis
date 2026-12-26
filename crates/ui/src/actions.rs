@@ -9,8 +9,8 @@ use unis_app::{
     LeftoverSnapshotSession, RestorePlan, RestoreReport, UninstallObserver,
 };
 use unis_core::{
-    BackupSummary, InstalledApp, JobState, UninstallMode, UninstallPlan, UninstallReceipt,
-    UninstallResult,
+    BackupSummary, InstalledApp, JobState, LeftoverTarget, UninstallMode, UninstallPlan,
+    UninstallReceipt, UninstallResult,
 };
 
 const UNINSTALL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -97,6 +97,16 @@ pub trait AppActions: Send + Sync + 'static {
         backup_id: &str,
         overwrite_existing: bool,
     ) -> Result<RestoreReport, String>;
+
+    fn restore_backup_selected(
+        &self,
+        backup_id: &str,
+        targets: &[LeftoverTarget],
+        overwrite_existing: bool,
+    ) -> Result<RestoreReport, String> {
+        let _ = (backup_id, targets, overwrite_existing);
+        Err("selected restore is unavailable".to_string())
+    }
 
     fn delete_backup(&self, backup_id: &str) -> Result<(), String>;
 }
@@ -197,6 +207,16 @@ impl AppActions for SystemActions {
         overwrite_existing: bool,
     ) -> Result<RestoreReport, String> {
         unis_app::restore_backup(backup_id, overwrite_existing).map_err(|error| error.to_string())
+    }
+
+    fn restore_backup_selected(
+        &self,
+        backup_id: &str,
+        targets: &[LeftoverTarget],
+        overwrite_existing: bool,
+    ) -> Result<RestoreReport, String> {
+        unis_app::restore_backup_selected(backup_id, targets, overwrite_existing)
+            .map_err(|error| error.to_string())
     }
 
     fn delete_backup(&self, backup_id: &str) -> Result<(), String> {

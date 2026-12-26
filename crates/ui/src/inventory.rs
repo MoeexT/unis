@@ -27,20 +27,20 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use unis_app::{
     AppIcon, CleanupCancellation, CleanupMode, CleanupOutcome, CleanupPhase, CleanupProgress,
-    LeftoverPreviewSession, LeftoverScanPhase, LeftoverScanProgress, LeftoverSnapshotSession,
-    RestorePlan, RestoreReport, describe_uninstall_command,
+    HistoryRefresh, LeftoverPreviewSession, LeftoverScanPhase, LeftoverScanProgress,
+    LeftoverSnapshotSession, RestorePlan, RestoreReport, describe_uninstall_command,
 };
 use unis_core::{
     AccentPreference, AccentPreset, AppCategory, AppFilter, AppLanguage, AppSortKey, AppSource,
     AppearanceSettings, BackupSummary, BasePalettePreference, ColumnWidths, EffectiveMotion,
-    EffectiveWindowMaterial, ExitOutcome, INSTALL_DATE_COLUMN_MAX_WIDTH,
+    EffectiveWindowMaterial, ExitOutcome, HistoryEntry, HistoryKind, INSTALL_DATE_COLUMN_MAX_WIDTH,
     INSTALL_DATE_COLUMN_MIN_WIDTH, InstallScope, InstalledApp, IrreversibleChange, JobState,
-    MaterialUnavailableReason, MotionPreference, NAME_COLUMN_MAX_WIDTH, NAME_COLUMN_MIN_WIDTH,
-    PUBLISHER_COLUMN_MAX_WIDTH, PUBLISHER_COLUMN_MIN_WIDTH, Palette, RemovalState,
-    ResolvedAppearance, SIZE_COLUMN_MAX_WIDTH, SIZE_COLUMN_MIN_WIDTH, SortDirection, SortSpec,
-    SystemAppearance, ThemePreference, UiSettings, UninstallMode, UninstallPlan, UninstallReceipt,
-    UninstallResult, VERSION_COLUMN_MAX_WIDTH, VERSION_COLUMN_MIN_WIDTH, WindowMaterialPreference,
-    mica_unavailable_reason, query_app_indices,
+    LeftoverTarget, MaterialUnavailableReason, MotionPreference, NAME_COLUMN_MAX_WIDTH,
+    NAME_COLUMN_MIN_WIDTH, OperationHistory, PUBLISHER_COLUMN_MAX_WIDTH,
+    PUBLISHER_COLUMN_MIN_WIDTH, Palette, RemovalState, ResolvedAppearance, SIZE_COLUMN_MAX_WIDTH,
+    SIZE_COLUMN_MIN_WIDTH, SortDirection, SortSpec, SystemAppearance, ThemePreference, UiSettings,
+    UninstallMode, UninstallPlan, UninstallReceipt, UninstallResult, VERSION_COLUMN_MAX_WIDTH,
+    VERSION_COLUMN_MIN_WIDTH, WindowMaterialPreference, mica_unavailable_reason, query_app_indices,
 };
 
 use crate::actions::{AppActions, ScanActionError, SystemActions, UninstallProgress};
@@ -49,7 +49,9 @@ use crate::components::{
     loading_state_view, notice_panel, notice_presentation, pane_heading, pill, progress_meter,
     state_icon, state_view,
 };
-use crate::format::{format_install_date, format_size_bytes, format_size_kb};
+use crate::format::{
+    format_install_date, format_local_timestamp, format_size_bytes, format_size_kb,
+};
 use crate::i18n::{Locale, Strings};
 use crate::leftover::{LeftoverPreviewView, target_label};
 use crate::row_motion::{self, RowFrame};
@@ -70,6 +72,7 @@ actions!(
         ShowSoftware,
         ShowSystemComponents,
         ShowUpdates,
+        ShowHistory,
         ShowSettings
     ]
 );
@@ -137,6 +140,27 @@ impl SettingsBackend for SystemSettingsBackend {
     }
 }
 
+/// Background persistence for the local operation timeline.
+pub trait HistoryBackend: Send + Sync + 'static {
+    /// Load the timeline and recheck operations that were waiting for a restart.
+    fn load(&self) -> Result<HistoryRefresh, String>;
+    /// Append one outcome and return the refreshed timeline.
+    fn record(&self, kind: HistoryKind) -> Result<HistoryRefresh, String>;
+}
+
+/// Persists history in `%LOCALAPPDATA%\unis\history.json` through the app layer.
+pub struct SystemHistoryBackend;
+
+impl HistoryBackend for SystemHistoryBackend {
+    fn load(&self) -> Result<HistoryRefresh, String> {
+        unis_app::load_history_and_recheck().map_err(|error| error.to_string())
+    }
+
+    fn record(&self, kind: HistoryKind) -> Result<HistoryRefresh, String> {
+        unis_app::record_history_and_refresh(kind).map_err(|error| error.to_string())
+    }
+}
+
 /// Background source for current Windows appearance and capability state.
 pub trait AppearanceSource: Send + Sync + 'static {
     fn snapshot(&self) -> SystemAppearance;
@@ -165,6 +189,7 @@ impl AppearanceSource for FixedAppearanceSource {
 struct ViewBackends {
     settings: Arc<dyn SettingsBackend>,
     appearance: Arc<dyn AppearanceSource>,
+    history: Arc<dyn HistoryBackend>,
 }
 
 #[cfg(test)]
@@ -185,6 +210,30 @@ impl SettingsBackend for NoopSettingsBackend {
     }
 }
 
+#[cfg(test)]
+struct NoopHistoryBackend;
+
+#[cfg(test)]
+impl HistoryBackend for NoopHistoryBackend {
+    fn load(&self) -> Result<HistoryRefresh, String> {
+        Ok(HistoryRefresh {
+            history: OperationHistory::default(),
+            utc_offset_seconds: 0,
+            rechecked: 0,
+        })
+    }
+
+    fn record(&self, kind: HistoryKind) -> Result<HistoryRefresh, String> {
+        let mut history = OperationHistory::default();
+        history.push(0, kind);
+        Ok(HistoryRefresh {
+            history,
+            utc_offset_seconds: 0,
+            rechecked: 0,
+        })
+    }
+}
+
 /// Main window content: toolbar, virtualized list, details, and status bar.
 pub struct InventoryView {
     locale: Locale,
@@ -193,6 +242,11 @@ pub struct InventoryView {
     settings_backend: Arc<dyn SettingsBackend>,
     settings_revision: u64,
     settings_error: Option<SettingsError>,
+    history: HistoryState,
+    history_backend: Arc<dyn HistoryBackend>,
+    history_generation: u64,
+    history_scroll: ScrollHandle,
+    restore_origin: RestoreOrigin,
     system_appearance: SystemAppearance,
     resolved_appearance: ResolvedAppearance,
     appearance_source: Arc<dyn AppearanceSource>,
@@ -248,14 +302,16 @@ enum InventoryPage {
     Software,
     SystemComponents,
     Updates,
+    History,
     Settings,
 }
 
 impl InventoryPage {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::Software,
         Self::SystemComponents,
         Self::Updates,
+        Self::History,
         Self::Settings,
     ];
 
@@ -264,7 +320,7 @@ impl InventoryPage {
             Self::Software => Some(AppCategory::Software),
             Self::SystemComponents => Some(AppCategory::SystemComponents),
             Self::Updates => Some(AppCategory::Updates),
-            Self::Settings => None,
+            Self::History | Self::Settings => None,
         }
     }
 
@@ -346,6 +402,16 @@ struct BackupListState {
     error: Option<String>,
 }
 
+#[derive(Default)]
+struct HistoryState {
+    loading: bool,
+    loaded: bool,
+    history: OperationHistory,
+    utc_offset_seconds: i64,
+    error: Option<String>,
+    save_error: Option<String>,
+}
+
 #[derive(Clone)]
 enum LeftoverRescan {
     AfterUninstall {
@@ -354,6 +420,13 @@ enum LeftoverRescan {
     },
     Target(String),
     Global,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum RestoreOrigin {
+    #[default]
+    Backups,
+    History,
 }
 
 fn leftover_target_key(target: &str) -> String {
@@ -442,6 +515,8 @@ enum Modal {
     RestoreConfirm {
         plan: RestorePlan,
         overwrite: bool,
+        selected: Vec<bool>,
+        origin: RestoreOrigin,
     },
     DeleteBackupConfirm {
         backup: BackupSummary,
@@ -512,6 +587,7 @@ impl InventoryView {
             ViewBackends {
                 settings: Arc::new(SystemSettingsBackend),
                 appearance: Arc::new(SystemAppearanceSource),
+                history: Arc::new(SystemHistoryBackend),
             },
         )
     }
@@ -553,6 +629,7 @@ impl InventoryView {
             ViewBackends {
                 settings: Arc::new(NoopSettingsBackend),
                 appearance: Arc::new(FixedAppearanceSource::default()),
+                history: Arc::new(NoopHistoryBackend),
             },
         )
     }
@@ -577,6 +654,7 @@ impl InventoryView {
             ViewBackends {
                 settings: settings_backend,
                 appearance: Arc::new(FixedAppearanceSource::default()),
+                history: Arc::new(NoopHistoryBackend),
             },
         )
     }
@@ -602,6 +680,32 @@ impl InventoryView {
             ViewBackends {
                 settings: settings_backend,
                 appearance: appearance_source,
+                history: Arc::new(NoopHistoryBackend),
+            },
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_history(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        source: Arc<dyn InventorySource>,
+        icon_source: Arc<dyn IconSource>,
+        actions: Arc<dyn AppActions>,
+        locale: Locale,
+        history_backend: Arc<dyn HistoryBackend>,
+    ) -> Self {
+        Self::build(
+            window,
+            cx,
+            source,
+            icon_source,
+            actions,
+            locale,
+            ViewBackends {
+                settings: Arc::new(NoopSettingsBackend),
+                appearance: Arc::new(FixedAppearanceSource::default()),
+                history: history_backend,
             },
         )
     }
@@ -618,6 +722,7 @@ impl InventoryView {
         let ViewBackends {
             settings: settings_backend,
             appearance: appearance_source,
+            history: history_backend,
         } = backends;
         let default_locale = locale;
         let settings = UiSettings::default();
@@ -734,6 +839,11 @@ impl InventoryView {
             settings_backend,
             settings_revision: 0,
             settings_error: None,
+            history: HistoryState::default(),
+            history_backend,
+            history_generation: 0,
+            history_scroll: ScrollHandle::new(),
+            restore_origin: RestoreOrigin::Backups,
             system_appearance: initial_system,
             resolved_appearance: initial_appearance,
             appearance_source,
@@ -795,6 +905,7 @@ impl InventoryView {
         view.load_settings(window, cx);
         view.reload(cx);
         view.refresh_backups(cx);
+        view.refresh_history(cx);
         view.search.update(cx, |input, cx| {
             input.focus(window, cx);
         });
@@ -859,6 +970,71 @@ impl InventoryView {
             });
         }));
         cx.notify();
+    }
+
+    fn refresh_history(&mut self, cx: &mut Context<Self>) {
+        self.history_generation = self.history_generation.wrapping_add(1);
+        let generation = self.history_generation;
+        self.history.loading = true;
+        self.history.error = None;
+        let backend = self.history_backend.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { backend.load() });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.history_generation != generation {
+                    return;
+                }
+                view.history.loading = false;
+                match result {
+                    Ok(refresh) => {
+                        view.apply_history_refresh(refresh);
+                        view.history.save_error = None;
+                    }
+                    Err(error) => view.history.error = Some(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn record_history(&mut self, kind: HistoryKind, cx: &mut Context<Self>) {
+        self.history_generation = self.history_generation.wrapping_add(1);
+        let generation = self.history_generation;
+        let backend = self.history_backend.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { backend.record(kind) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |view, cx| match result {
+                Ok(_) => {
+                    view.history.save_error = None;
+                    view.refresh_history(cx);
+                }
+                Err(error) => {
+                    view.history.save_error = Some(error);
+                    if view.history_generation == generation {
+                        view.history.loading = false;
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn apply_history_refresh(&mut self, refresh: HistoryRefresh) {
+        self.history.history = refresh.history;
+        self.history.utc_offset_seconds = refresh.utc_offset_seconds;
+        self.history.loaded = true;
+        self.history.loading = false;
+        self.history.error = None;
     }
 
     fn apply_snapshot(&mut self, snapshot: Arc<[InstalledApp]>, cx: &mut Context<Self>) {
@@ -1509,7 +1685,7 @@ impl InventoryView {
         // The search field and table unmount on the settings page; hand focus
         // to the page root so shortcuts keep working without stealing focus
         // from the tab that was just clicked.
-        if page == InventoryPage::Settings && content_focused {
+        if matches!(page, InventoryPage::Settings | InventoryPage::History) && content_focused {
             self.page_focus.focus(window, cx);
         }
         cx.notify();
@@ -2016,9 +2192,15 @@ impl InventoryView {
                 rescan,
                 cleanup: CleanupState::Idle,
             }),
-            Modal::RestoreConfirm { .. } | Modal::DeleteBackupConfirm { .. } => {
-                Some(Modal::Backups { error: None })
+            Modal::RestoreConfirm {
+                origin: RestoreOrigin::Backups,
+                ..
             }
+            | Modal::DeleteBackupConfirm { .. } => Some(Modal::Backups { error: None }),
+            Modal::RestoreConfirm {
+                origin: RestoreOrigin::History,
+                ..
+            } => None,
             _ => None,
         };
         if self.modal.is_some() {
@@ -2185,9 +2367,29 @@ impl InventoryView {
         receipt: Option<UninstallReceipt>,
         cx: &mut Context<Self>,
     ) {
+        let history_kind = match (&result, receipt.as_ref()) {
+            (_, Some(receipt)) => Some(HistoryKind::Uninstall {
+                app_id: app.id.clone(),
+                app_name: app.name.clone(),
+                receipt: Some(receipt.clone()),
+                error: None,
+                rechecked_at: None,
+            }),
+            (Err(error), None) => Some(HistoryKind::Uninstall {
+                app_id: app.id.clone(),
+                app_name: app.name.clone(),
+                receipt: None,
+                error: Some(error.clone()),
+                rechecked_at: None,
+            }),
+            (Ok(_), None) => None,
+        };
         self.clear_leftover_cache();
         self.reload(cx);
         self.uninstall_receipt = result.as_ref().ok().and(receipt);
+        if let Some(kind) = history_kind {
+            self.record_history(kind, cx);
+        }
         match result {
             Ok(outcome)
                 if matches!(
@@ -2752,6 +2954,7 @@ impl InventoryView {
     ) {
         let strings = self.locale.strings();
         let mut receipt = self.uninstall_receipt.clone();
+        let history_kind = cleanup_history_kind(&app_name, &result);
         match result {
             Ok(CleanupOutcome::Completed {
                 manifest,
@@ -2886,6 +3089,9 @@ impl InventoryView {
                 self.tasks.show_outcome(outcome);
             }
         }
+        if let Some(kind) = history_kind {
+            self.record_history(kind, cx);
+        }
         cx.notify();
     }
 
@@ -2903,8 +3109,9 @@ impl InventoryView {
         cx.notify();
     }
 
-    fn begin_restore(&mut self, backup_id: String, cx: &mut Context<Self>) {
+    fn begin_restore(&mut self, backup_id: String, origin: RestoreOrigin, cx: &mut Context<Self>) {
         let strings = self.locale.strings();
+        self.restore_origin = origin;
         self.modal = Some(Modal::Busy {
             title: strings.backup_preparing_title.clone(),
             message: strings.backup_preparing_body.clone(),
@@ -2926,20 +3133,30 @@ impl InventoryView {
         cx: &mut Context<Self>,
     ) {
         let strings = self.locale.strings();
+        let origin = self.restore_origin;
         match result {
             Ok(plan) => {
+                let selected = vec![true; plan.items.len()];
                 self.modal = Some(Modal::RestoreConfirm {
                     plan,
                     overwrite: false,
+                    selected,
+                    origin,
                 });
             }
             Err(error) => {
-                self.modal = Some(Modal::Backups {
-                    error: Some(Strings::fill(
-                        &strings.backups_action_error,
-                        &[("detail", &error)],
-                    )),
-                });
+                let detail = Strings::fill(&strings.backups_action_error, &[("detail", &error)]);
+                match origin {
+                    RestoreOrigin::Backups => {
+                        self.modal = Some(Modal::Backups {
+                            error: Some(detail),
+                        });
+                    }
+                    RestoreOrigin::History => {
+                        self.history.error = Some(detail);
+                        self.modal = None;
+                    }
+                }
             }
         }
         cx.notify();
@@ -2952,8 +3169,39 @@ impl InventoryView {
         }
     }
 
+    fn toggle_restore_item(&mut self, index: usize, checked: bool, cx: &mut Context<Self>) {
+        if let Some(Modal::RestoreConfirm { selected, .. }) = &mut self.modal
+            && let Some(slot) = selected.get_mut(index)
+        {
+            *slot = checked;
+            cx.notify();
+        }
+    }
+
     fn confirm_restore(&mut self, cx: &mut Context<Self>) {
-        let Some(Modal::RestoreConfirm { plan, overwrite }) = self.modal.take() else {
+        let Some(Modal::RestoreConfirm {
+            plan,
+            overwrite,
+            selected,
+            origin,
+        }) = self.modal.as_ref()
+        else {
+            return;
+        };
+        let targets: Vec<LeftoverTarget> = plan
+            .items
+            .iter()
+            .zip(selected.iter())
+            .filter(|(_, selected)| **selected)
+            .map(|(item, _)| item.target.clone())
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let overwrite = *overwrite;
+        let origin = *origin;
+        let all_selected = targets.len() == plan.items.len();
+        let Some(Modal::RestoreConfirm { plan, .. }) = self.modal.take() else {
             return;
         };
         let backup_id = plan.manifest.id;
@@ -2963,23 +3211,45 @@ impl InventoryView {
             message: strings.restore_running_body.clone(),
         });
         let actions = self.actions.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { actions.restore_backup(&backup_id, overwrite) });
+        let task_backup_id = backup_id.clone();
+        let task = cx.background_executor().spawn(async move {
+            if all_selected {
+                actions.restore_backup(&task_backup_id, overwrite)
+            } else {
+                actions.restore_backup_selected(&task_backup_id, &targets, overwrite)
+            }
+        });
         self._flow_task = Some(cx.spawn(async move |this, cx| {
             let result = task.await;
-            let _ = this.update(cx, |view, cx| view.finish_restore(result, cx));
+            let _ = this.update(cx, |view, cx| {
+                view.finish_restore(!all_selected, origin, result, cx);
+            });
         }));
         cx.notify();
     }
 
-    fn finish_restore(&mut self, result: Result<RestoreReport, String>, cx: &mut Context<Self>) {
+    fn finish_restore(
+        &mut self,
+        selected: bool,
+        origin: RestoreOrigin,
+        result: Result<RestoreReport, String>,
+        cx: &mut Context<Self>,
+    ) {
         let strings = self.locale.strings();
         match result {
             Ok(report) => {
                 self.clear_leftover_cache();
                 self.reload(cx);
                 self.refresh_backups(cx);
+                self.record_history(
+                    HistoryKind::Restore {
+                        backup_id: report.backup_id.clone(),
+                        restored_targets: report.restored_count,
+                        overwritten_targets: report.overwritten_count,
+                        selected,
+                    },
+                    cx,
+                );
                 self.modal = Some(Modal::Notice {
                     tone: NoticeTone::Success,
                     title: strings.restore_success_title.clone(),
@@ -2994,12 +3264,18 @@ impl InventoryView {
                 });
             }
             Err(error) => {
-                self.modal = Some(Modal::Backups {
-                    error: Some(Strings::fill(
-                        &strings.backups_action_error,
-                        &[("detail", &error)],
-                    )),
-                });
+                let detail = Strings::fill(&strings.backups_action_error, &[("detail", &error)]);
+                match origin {
+                    RestoreOrigin::Backups => {
+                        self.modal = Some(Modal::Backups {
+                            error: Some(detail),
+                        });
+                    }
+                    RestoreOrigin::History => {
+                        self.history.error = Some(detail);
+                        self.modal = None;
+                    }
+                }
             }
         }
         cx.notify();
@@ -3254,6 +3530,12 @@ impl InventoryView {
                 strings.page_updates.clone(),
             ),
             (
+                InventoryPage::History,
+                "nav-history",
+                IconName::Clock,
+                strings.page_history.clone(),
+            ),
+            (
                 InventoryPage::Settings,
                 "nav-settings",
                 IconName::Settings,
@@ -3381,6 +3663,11 @@ impl InventoryView {
                     this.select_page(InventoryPage::Updates, window, cx);
                 }
             }))
+            .on_action(cx.listener(|this, _: &ShowHistory, window, cx| {
+                if this.modal.is_none() {
+                    this.select_page(InventoryPage::History, window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &ShowSettings, window, cx| {
                 if this.modal.is_none() {
                     this.select_page(InventoryPage::Settings, window, cx);
@@ -3414,6 +3701,7 @@ impl InventoryView {
     ) -> AnyElement {
         let content = match self.page {
             InventoryPage::Settings => self.render_settings_page(strings, cx),
+            InventoryPage::History => self.render_history_page(strings, cx),
             _ => self.render_content(strings, window, cx),
         };
         let spec = theme::motion_spec(theme::effective_motion(cx));
@@ -4122,9 +4410,16 @@ impl InventoryView {
                 px(760.),
                 self.render_backups_modal(error.as_deref(), strings, &tokens, cx),
             ),
-            Modal::RestoreConfirm { plan, overwrite } => (
+            Modal::RestoreConfirm {
+                plan,
+                overwrite,
+                selected,
+                origin,
+            } => (
                 px(580.),
-                self.render_restore_confirm(plan, *overwrite, strings, &tokens, cx),
+                self.render_restore_confirm(
+                    plan, *overwrite, selected, *origin, strings, &tokens, cx,
+                ),
             ),
             Modal::DeleteBackupConfirm { backup } => (
                 px(500.),
@@ -4223,6 +4518,387 @@ impl InventoryView {
             self.modal_scroll.clone(),
             matches!(self.resolved_appearance.motion, EffectiveMotion::Full),
         )
+    }
+
+    fn render_history_page(&self, strings: &'static Strings, cx: &mut Context<Self>) -> AnyElement {
+        let tokens = theme::tokens(cx);
+        let offset = self.history.utc_offset_seconds;
+        let header = h_flex()
+            .flex_shrink_0()
+            .w_full()
+            .justify_center()
+            .border_b_1()
+            .border_color(tokens.border)
+            .bg(tokens.surface)
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(metrics::SETTINGS_CONTENT_WIDTH)
+                    .gap(metrics::SPACE_1)
+                    .px(metrics::SPACE_5)
+                    .py(metrics::SPACE_4)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(metrics::SPACE_2)
+                            .child(
+                                Icon::new(IconName::Clock)
+                                    .with_size(metrics::ICON_MD)
+                                    .text_color(tokens.accent),
+                            )
+                            .child(
+                                div()
+                                    .text_size(metrics::FONT_XL)
+                                    .font_semibold()
+                                    .text_color(tokens.text)
+                                    .child(strings.history_title.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(metrics::FONT_SM)
+                            .text_color(tokens.text_muted)
+                            .child(strings.history_intro.clone()),
+                    ),
+            );
+        let footer = h_flex()
+            .id("history-footer")
+            .test_support()
+            .flex_shrink_0()
+            .w_full()
+            .justify_center()
+            .border_t_1()
+            .border_color(tokens.border)
+            .bg(tokens.chrome)
+            .child(
+                h_flex()
+                    .w_full()
+                    .max_w(metrics::SETTINGS_CONTENT_WIDTH)
+                    .justify_end()
+                    .px(metrics::SPACE_5)
+                    .py(metrics::SPACE_3)
+                    .child(
+                        Button::new("history-refresh")
+                            .secondary()
+                            .small()
+                            .icon(IconName::RefreshCw)
+                            .label(strings.history_refresh.clone())
+                            .loading(self.history.loading)
+                            .disabled(self.history.loading)
+                            .on_click(cx.listener(|this, _, _, cx| this.refresh_history(cx))),
+                    ),
+            );
+        let page = v_flex()
+            .id("history-page")
+            .test_support()
+            .size_full()
+            .min_h_0()
+            .bg(tokens.surface);
+        if !self.history.loaded {
+            let content: AnyElement = if let Some(error) = self.history.error.clone() {
+                v_flex()
+                    .id("history-error")
+                    .test_support()
+                    .flex_1()
+                    .size_full()
+                    .items_center()
+                    .justify_center()
+                    .gap(metrics::SPACE_2)
+                    .child(state_icon(
+                        IconName::CircleAlert,
+                        tokens.danger,
+                        metrics::ICON_XL,
+                    ))
+                    .child(
+                        div()
+                            .text_size(metrics::FONT_LG)
+                            .font_semibold()
+                            .child(strings.history_title.clone()),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(440.))
+                            .text_center()
+                            .text_size(metrics::FONT_MD)
+                            .text_color(tokens.text_muted)
+                            .child(Strings::fill(&strings.history_error, &[("detail", &error)])),
+                    )
+                    .child(
+                        Button::new("history-retry")
+                            .secondary()
+                            .small()
+                            .label(strings.history_retry.clone())
+                            .on_click(cx.listener(|this, _, _, cx| this.refresh_history(cx))),
+                    )
+                    .into_any_element()
+            } else {
+                v_flex()
+                    .id("history-loading")
+                    .test_support()
+                    .flex_1()
+                    .size_full()
+                    .items_center()
+                    .justify_center()
+                    .gap(metrics::SPACE_3)
+                    .child(loading_spinner(metrics::ICON_LG, tokens.text_muted))
+                    .child(
+                        div()
+                            .text_size(metrics::FONT_MD)
+                            .text_color(tokens.text_muted)
+                            .child(strings.history_loading.clone()),
+                    )
+                    .into_any_element()
+            };
+            return page
+                .child(header)
+                .child(div().flex_1().min_h_0().w_full().child(content))
+                .child(footer)
+                .into_any_element();
+        }
+        if self.history.history.entries.is_empty() {
+            let content = v_flex()
+                .id("history-empty")
+                .test_support()
+                .flex_1()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap(metrics::SPACE_2)
+                .px(metrics::SPACE_6)
+                .child(state_icon(IconName::Clock, tokens.accent, metrics::ICON_XL))
+                .child(
+                    div()
+                        .text_size(metrics::FONT_LG)
+                        .font_semibold()
+                        .child(strings.history_empty_title.clone()),
+                )
+                .child(
+                    div()
+                        .max_w(px(440.))
+                        .text_center()
+                        .text_size(metrics::FONT_MD)
+                        .text_color(tokens.text_muted)
+                        .child(strings.history_empty_body.clone()),
+                );
+            return page
+                .child(header)
+                .child(div().flex_1().min_h_0().w_full().child(content))
+                .child(footer)
+                .into_any_element();
+        }
+        let mut list = v_flex()
+            .id("history-entries")
+            .test_support()
+            .w_full()
+            .max_w(metrics::SETTINGS_CONTENT_WIDTH)
+            .gap(metrics::SPACE_2);
+        if let Some(error) = &self.history.error {
+            list = list.child(
+                h_flex()
+                    .id("history-error-banner")
+                    .test_support()
+                    .items_start()
+                    .gap(metrics::SPACE_2)
+                    .rounded(metrics::RADIUS_MD)
+                    .border_1()
+                    .border_color(tokens.danger)
+                    .px(metrics::SPACE_3)
+                    .py(metrics::SPACE_2)
+                    .child(
+                        Icon::new(IconName::CircleAlert)
+                            .with_size(metrics::ICON_SM)
+                            .text_color(tokens.danger),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(metrics::FONT_SM)
+                            .text_color(tokens.danger)
+                            .child(error.clone()),
+                    ),
+            );
+        }
+        if let Some(error) = &self.history.save_error {
+            list = list.child(
+                h_flex()
+                    .id("history-save-error")
+                    .test_support()
+                    .items_start()
+                    .gap(metrics::SPACE_2)
+                    .rounded(metrics::RADIUS_MD)
+                    .border_1()
+                    .border_color(tokens.warning)
+                    .px(metrics::SPACE_3)
+                    .py(metrics::SPACE_2)
+                    .child(
+                        Icon::new(IconName::TriangleAlert)
+                            .with_size(metrics::ICON_SM)
+                            .text_color(tokens.warning),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(metrics::FONT_SM)
+                            .text_color(tokens.warning)
+                            .child(Strings::fill(
+                                &strings.history_save_error,
+                                &[("detail", error)],
+                            )),
+                    ),
+            );
+        }
+        let pending = self.history.history.pending_rechecks().len();
+        if pending > 0 {
+            list = list.child(
+                h_flex()
+                    .id("history-reboot-hint")
+                    .test_support()
+                    .items_start()
+                    .gap(metrics::SPACE_2)
+                    .rounded(metrics::RADIUS_MD)
+                    .border_1()
+                    .border_color(tokens.warning)
+                    .px(metrics::SPACE_3)
+                    .py(metrics::SPACE_2)
+                    .child(
+                        Icon::new(IconName::Clock)
+                            .with_size(metrics::ICON_SM)
+                            .text_color(tokens.warning),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(metrics::FONT_SM)
+                            .child(Strings::fill(
+                                &strings.history_reboot_pending,
+                                &[("count", &pending.to_string())],
+                            )),
+                    ),
+            );
+        }
+        for (index, entry) in self.history.history.entries.iter().enumerate() {
+            let summary = summarize_history_entry(entry, strings, offset);
+            let (tone_background, tone_foreground) = history_tone_colors(summary.tone, &tokens);
+            let icon = match &entry.kind {
+                HistoryKind::Uninstall { .. } => IconName::Package,
+                HistoryKind::Cleanup { .. } | HistoryKind::Restore { .. } => {
+                    IconName::ArchiveRestore
+                }
+            };
+            let mut card = v_flex()
+                .id(format!("history-entry-{index}"))
+                .test_support()
+                .w_full()
+                .gap(metrics::SPACE_1)
+                .rounded(metrics::RADIUS_MD)
+                .border_1()
+                .border_color(tokens.border)
+                .bg(tokens.raised)
+                .px(metrics::SPACE_3)
+                .py(metrics::SPACE_3)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_start()
+                        .gap(metrics::SPACE_3)
+                        .child(
+                            Icon::new(icon)
+                                .with_size(metrics::ICON_MD)
+                                .text_color(tokens.accent),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(metrics::SPACE_1)
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .gap(metrics::SPACE_2)
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_size(metrics::FONT_MD)
+                                                .font_semibold()
+                                                .truncate()
+                                                .child(summary.title.clone()),
+                                        )
+                                        .child(pill(
+                                            summary.status.clone(),
+                                            tone_background,
+                                            tone_foreground,
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(metrics::FONT_XS)
+                                        .text_color(tokens.text_muted)
+                                        .child(format!("{} · {}", summary.kind, summary.timestamp)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(metrics::FONT_SM)
+                                        .child(summary.detail.clone()),
+                                ),
+                        ),
+                );
+            for note in &summary.notes {
+                card = card.child(
+                    div()
+                        .pl(px(28.))
+                        .text_size(metrics::FONT_XS)
+                        .text_color(tokens.text_muted)
+                        .child(note.clone()),
+                );
+            }
+            if let Some(backup_id) = summary.restore_backup.clone() {
+                let restore_button = Button::new(format!("history-restore-{index}"))
+                    .secondary()
+                    .small()
+                    .icon(IconName::ArchiveRestore)
+                    .label(strings.history_restore_action.clone())
+                    .tooltip(strings.history_restore_tooltip.clone())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.begin_restore(backup_id.clone(), RestoreOrigin::History, cx);
+                    }));
+                card = card.child(
+                    h_flex()
+                        .pl(px(28.))
+                        .pt(metrics::SPACE_1)
+                        .child(restore_button),
+                );
+            }
+            list = list.child(card);
+        }
+        let scroll_handle = self.history_scroll.clone();
+        let smooth = matches!(self.resolved_appearance.motion, EffectiveMotion::Full);
+        let scroll_body = v_flex()
+            .id("history-scroll-body")
+            .test_support()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(SmoothScroll::new(
+                "history-smooth-scroll",
+                self.history_scroll.clone(),
+                v_flex()
+                    .id("history-scroll-area")
+                    .size_full()
+                    .track_scroll(&scroll_handle)
+                    .overflow_y_scroll()
+                    .vertical_scrollbar(&scroll_handle)
+                    .items_center()
+                    .px(metrics::SPACE_5)
+                    .py(metrics::SPACE_5)
+                    .child(list),
+                smooth,
+            ));
+        page.child(header)
+            .child(scroll_body)
+            .child(footer)
+            .into_any_element()
     }
 
     fn render_settings_page(
@@ -6330,7 +7006,11 @@ impl InventoryView {
                                                 strings.backup_restore_tooltip.clone(),
                                             )
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.begin_restore(restore_id.clone(), cx);
+                                                this.begin_restore(
+                                                    restore_id.clone(),
+                                                    RestoreOrigin::Backups,
+                                                    cx,
+                                                );
                                             })),
                                     )
                                     .child(
@@ -6392,12 +7072,20 @@ impl InventoryView {
         &self,
         plan: &RestorePlan,
         overwrite: bool,
+        selected: &[bool],
+        origin: RestoreOrigin,
         strings: &'static Strings,
         tokens: &theme::Tokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mono_font = cx.theme().mono_font_family.clone();
-        let conflicts = plan.conflict_count();
+        let selected_count = selected.iter().filter(|selected| **selected).count();
+        let conflicts = plan
+            .items
+            .iter()
+            .zip(selected.iter())
+            .filter(|(item, selected)| **selected && item.exists)
+            .count();
         let app_name = plan
             .manifest
             .app_name
@@ -6409,7 +7097,7 @@ impl InventoryView {
             .gap(metrics::SPACE_3)
             .child(div().text_size(metrics::FONT_MD).child(Strings::fill(
                 &strings.restore_confirm_body,
-                &[("count", &plan.items.len().to_string())],
+                &[("count", &selected_count.to_string())],
             )))
             .child(
                 v_flex()
@@ -6488,8 +7176,9 @@ impl InventoryView {
                     ),
             );
         }
-        let visible_items = plan.items.iter().take(5).collect::<Vec<_>>();
         let mut items_box = v_flex()
+            .id("restore-items")
+            .test_support()
             .w_full()
             .gap(metrics::SPACE_1)
             .rounded(metrics::RADIUS_MD)
@@ -6497,11 +7186,21 @@ impl InventoryView {
             .border_color(tokens.border)
             .px(metrics::SPACE_3)
             .py(metrics::SPACE_2);
-        for item in &visible_items {
+        for (index, item) in plan.items.iter().enumerate() {
+            let checked = selected.get(index).copied().unwrap_or(false);
             items_box = items_box.child(
                 h_flex()
+                    .id(format!("restore-item-{index}"))
+                    .test_support()
                     .items_center()
                     .gap(metrics::SPACE_2)
+                    .child(
+                        Checkbox::new(format!("restore-item-check-{index}"))
+                            .checked(checked)
+                            .on_click(cx.listener(move |this, checked, _window, cx| {
+                                this.toggle_restore_item(index, *checked, cx);
+                            })),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -6518,18 +7217,6 @@ impl InventoryView {
                             tokens.warning,
                         ))
                     }),
-            );
-        }
-        let remaining = plan.items.len().saturating_sub(visible_items.len());
-        if remaining > 0 {
-            items_box = items_box.child(
-                div()
-                    .text_size(metrics::FONT_XS)
-                    .text_color(tokens.text_muted)
-                    .child(Strings::fill(
-                        &strings.leftover_cleanup_more,
-                        &[("count", &remaining.to_string())],
-                    )),
             );
         }
         body = body.child(items_box);
@@ -6554,17 +7241,25 @@ impl InventoryView {
             Button::new("restore-confirm").primary().small()
         }
         .label(confirm_label)
-        .disabled(conflicts > 0 && !overwrite)
+        .disabled(selected_count == 0 || (conflicts > 0 && !overwrite))
         .on_click(cx.listener(|this, _, _, cx| this.confirm_restore(cx)));
+        let back_button = match origin {
+            RestoreOrigin::Backups => Button::new("restore-back")
+                .secondary()
+                .small()
+                .label(strings.back_to_backups.clone())
+                .on_click(cx.listener(|this, _, _, cx| this.back_to_backups(cx)))
+                .into_any_element(),
+            RestoreOrigin::History => Button::new("restore-back")
+                .secondary()
+                .small()
+                .label(strings.close.clone())
+                .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx)))
+                .into_any_element(),
+        };
         let footer = h_flex()
             .gap(metrics::SPACE_2)
-            .child(
-                Button::new("restore-back")
-                    .secondary()
-                    .small()
-                    .label(strings.back_to_backups.clone())
-                    .on_click(cx.listener(|this, _, _, cx| this.back_to_backups(cx))),
-            )
+            .child(back_button)
             .child(confirm_button)
             .into_any_element();
         modal_frame(
@@ -7959,6 +8654,312 @@ fn cleanup_cancelled_message(cancellation: &CleanupCancellation, strings: &Strin
             ("total", &cancellation.total_targets.to_string()),
         ],
     )
+}
+
+fn cleanup_history_kind(
+    app_name: &str,
+    result: &Result<CleanupOutcome, String>,
+) -> Option<HistoryKind> {
+    let app_name = (app_name != unis_core::GLOBAL_SCAN_APP_NAME && !app_name.trim().is_empty())
+        .then(|| app_name.to_string());
+    match result {
+        Ok(CleanupOutcome::Completed {
+            manifest,
+            skipped_targets,
+        }) => Some(HistoryKind::Cleanup {
+            app_name,
+            backup_id: Some(manifest.id.clone()),
+            quarantined_targets: manifest.entries.len(),
+            permanently_deleted_targets: 0,
+            skipped_targets: *skipped_targets,
+            cancelled: false,
+            rolled_back: false,
+        }),
+        Ok(CleanupOutcome::Deleted {
+            deleted_targets,
+            skipped_targets,
+        }) => Some(HistoryKind::Cleanup {
+            app_name,
+            backup_id: None,
+            quarantined_targets: 0,
+            permanently_deleted_targets: *deleted_targets,
+            skipped_targets: *skipped_targets,
+            cancelled: false,
+            rolled_back: false,
+        }),
+        Ok(CleanupOutcome::Cancelled(cancellation)) => Some(HistoryKind::Cleanup {
+            app_name,
+            backup_id: None,
+            quarantined_targets: 0,
+            permanently_deleted_targets: if cancellation.mode == CleanupMode::Permanent {
+                cancellation.completed_targets
+            } else {
+                0
+            },
+            skipped_targets: 0,
+            cancelled: true,
+            rolled_back: cancellation.rolled_back,
+        }),
+        Ok(CleanupOutcome::NothingToDo) | Err(_) => None,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HistoryTone {
+    Success,
+    Warning,
+    Danger,
+    Neutral,
+}
+
+struct HistoryEntrySummary {
+    title: String,
+    kind: String,
+    timestamp: String,
+    status: String,
+    tone: HistoryTone,
+    detail: String,
+    notes: Vec<String>,
+    restore_backup: Option<String>,
+}
+
+fn history_tone_colors(tone: HistoryTone, tokens: &theme::Tokens) -> (Hsla, Hsla) {
+    match tone {
+        HistoryTone::Success => (tokens.success_subtle, tokens.success),
+        HistoryTone::Warning => (tokens.warning_subtle, tokens.warning),
+        HistoryTone::Danger => (tokens.danger_subtle, tokens.danger),
+        HistoryTone::Neutral => (tokens.muted, tokens.text_muted),
+    }
+}
+
+fn summarize_history_entry(
+    entry: &HistoryEntry,
+    strings: &'static Strings,
+    utc_offset_seconds: i64,
+) -> HistoryEntrySummary {
+    let timestamp = format_local_timestamp(entry.timestamp, utc_offset_seconds);
+    match &entry.kind {
+        HistoryKind::Uninstall {
+            app_name,
+            receipt,
+            error,
+            rechecked_at,
+            ..
+        } => {
+            let title = if app_name.trim().is_empty() {
+                strings.backup_unknown_app.clone()
+            } else {
+                app_name.clone()
+            };
+            let mut notes = Vec::new();
+            if let Some(receipt) = receipt
+                && let Some(code) = receipt.exit_code
+            {
+                notes.push(Strings::fill(
+                    &strings.history_exit_code,
+                    &[("code", &code.to_string())],
+                ));
+            }
+            let (status, tone, detail) = match (receipt, error) {
+                (Some(receipt), _) => match receipt.outcome {
+                    ExitOutcome::Success | ExitOutcome::SuccessRebootRequired => {
+                        match receipt.verification.state {
+                            RemovalState::ConfirmedRemoved => (
+                                strings.history_status_removed.clone(),
+                                HistoryTone::Success,
+                                strings.history_uninstall_removed_detail.clone(),
+                            ),
+                            RemovalState::RebootPending => (
+                                strings.history_status_reboot_pending.clone(),
+                                HistoryTone::Warning,
+                                strings.history_uninstall_reboot_detail.clone(),
+                            ),
+                            RemovalState::StillPresent => (
+                                strings.history_status_still_present.clone(),
+                                HistoryTone::Warning,
+                                strings.history_uninstall_still_detail.clone(),
+                            ),
+                            RemovalState::Unknown => (
+                                strings.history_status_unknown.clone(),
+                                HistoryTone::Neutral,
+                                strings.history_uninstall_unknown_detail.clone(),
+                            ),
+                        }
+                    }
+                    ExitOutcome::UserCancelled | ExitOutcome::WaitCancelled => (
+                        strings.history_status_cancelled.clone(),
+                        HistoryTone::Neutral,
+                        strings.history_uninstall_cancelled_detail.clone(),
+                    ),
+                    ExitOutcome::TimedOut => (
+                        strings.history_status_timed_out.clone(),
+                        HistoryTone::Danger,
+                        strings.history_uninstall_timed_out_detail.clone(),
+                    ),
+                    ExitOutcome::Failed => (
+                        strings.history_status_failed.clone(),
+                        HistoryTone::Danger,
+                        strings.history_uninstall_failed_detail.clone(),
+                    ),
+                },
+                (None, Some(error)) => (
+                    strings.history_status_failed.clone(),
+                    HistoryTone::Danger,
+                    Strings::fill(
+                        &strings.history_uninstall_error_detail,
+                        &[("detail", error)],
+                    ),
+                ),
+                (None, None) => (
+                    strings.history_status_unknown.clone(),
+                    HistoryTone::Neutral,
+                    strings.history_uninstall_unknown_detail.clone(),
+                ),
+            };
+            if let Some(rechecked_at) = rechecked_at {
+                notes.push(Strings::fill(
+                    &strings.history_rechecked_at,
+                    &[(
+                        "time",
+                        &format_local_timestamp(*rechecked_at, utc_offset_seconds),
+                    )],
+                ));
+            }
+            HistoryEntrySummary {
+                title,
+                kind: strings.history_kind_uninstall.clone(),
+                timestamp,
+                status,
+                tone,
+                detail,
+                notes,
+                restore_backup: None,
+            }
+        }
+        HistoryKind::Cleanup {
+            app_name,
+            backup_id,
+            quarantined_targets,
+            permanently_deleted_targets,
+            skipped_targets,
+            cancelled,
+            rolled_back,
+        } => {
+            let title = app_name
+                .clone()
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| strings.history_kind_cleanup.clone());
+            let (status, tone, detail) = if *cancelled {
+                (
+                    strings.history_status_cancelled.clone(),
+                    if *rolled_back {
+                        HistoryTone::Neutral
+                    } else {
+                        HistoryTone::Warning
+                    },
+                    if *rolled_back {
+                        strings.history_cleanup_cancelled_rolled_back.clone()
+                    } else {
+                        strings.history_cleanup_cancelled_incomplete.clone()
+                    },
+                )
+            } else if *quarantined_targets > 0 {
+                let id = backup_id.as_deref().unwrap_or("-");
+                let detail = if *skipped_targets > 0 {
+                    Strings::fill(
+                        &strings.history_cleanup_backup_skipped_detail,
+                        &[
+                            ("count", &quarantined_targets.to_string()),
+                            ("id", id),
+                            ("skipped", &skipped_targets.to_string()),
+                        ],
+                    )
+                } else {
+                    Strings::fill(
+                        &strings.history_cleanup_backup_detail,
+                        &[("count", &quarantined_targets.to_string()), ("id", id)],
+                    )
+                };
+                (
+                    Strings::fill(
+                        &strings.history_status_quarantined,
+                        &[("count", &quarantined_targets.to_string())],
+                    ),
+                    HistoryTone::Success,
+                    detail,
+                )
+            } else {
+                let detail = if *skipped_targets > 0 {
+                    Strings::fill(
+                        &strings.history_cleanup_permanent_skipped_detail,
+                        &[
+                            ("count", &permanently_deleted_targets.to_string()),
+                            ("skipped", &skipped_targets.to_string()),
+                        ],
+                    )
+                } else {
+                    Strings::fill(
+                        &strings.history_cleanup_permanent_detail,
+                        &[("count", &permanently_deleted_targets.to_string())],
+                    )
+                };
+                (
+                    Strings::fill(
+                        &strings.history_status_permanent,
+                        &[("count", &permanently_deleted_targets.to_string())],
+                    ),
+                    HistoryTone::Warning,
+                    detail,
+                )
+            };
+            HistoryEntrySummary {
+                title,
+                kind: strings.history_kind_cleanup.clone(),
+                timestamp,
+                status,
+                tone,
+                detail,
+                notes: Vec::new(),
+                restore_backup: entry.restorable_backup().map(str::to_string),
+            }
+        }
+        HistoryKind::Restore {
+            backup_id,
+            restored_targets,
+            overwritten_targets,
+            selected,
+        } => {
+            let detail = if *selected {
+                Strings::fill(
+                    &strings.history_restore_selected_detail,
+                    &[
+                        ("selected", &restored_targets.to_string()),
+                        ("id", backup_id),
+                        ("overwritten", &overwritten_targets.to_string()),
+                    ],
+                )
+            } else {
+                Strings::fill(
+                    &strings.history_restore_detail,
+                    &[
+                        ("count", &restored_targets.to_string()),
+                        ("id", backup_id),
+                        ("overwritten", &overwritten_targets.to_string()),
+                    ],
+                )
+            };
+            HistoryEntrySummary {
+                title: backup_id.clone(),
+                kind: strings.history_kind_restore.clone(),
+                timestamp,
+                status: strings.history_status_completed.clone(),
+                tone: HistoryTone::Success,
+                detail,
+                notes: Vec::new(),
+                restore_backup: None,
+            }
+        }
+    }
 }
 
 fn uninstall_result_copy(
@@ -9933,7 +10934,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-1", ShowSoftware, Some("UnisInventory")),
         KeyBinding::new("ctrl-2", ShowSystemComponents, Some("UnisInventory")),
         KeyBinding::new("ctrl-3", ShowUpdates, Some("UnisInventory")),
-        KeyBinding::new("ctrl-4", ShowSettings, Some("UnisInventory")),
+        KeyBinding::new("ctrl-4", ShowHistory, Some("UnisInventory")),
+        KeyBinding::new("ctrl-5", ShowSettings, Some("UnisInventory")),
     ]);
 }
 
@@ -10200,14 +11202,14 @@ mod headless_tests {
     use unis_core::{
         AccentPreference, AccentPreset, AppLanguage, AppSource, AppearanceSettings, BackupEntry,
         BackupManifest, BackupPayload, BackupSummary, BasePalettePreference, ClassifiedLeftover,
-        ColorHex, ColumnWidths, EffectiveMotion, EffectiveWindowMaterial, ExitOutcome,
+        ColorHex, ColumnWidths, EffectiveMotion, EffectiveWindowMaterial, ExitOutcome, HistoryKind,
         InstallScope, InstalledApp, LeftoverCandidate, LeftoverClass, LeftoverReason,
         LeftoverReport, LeftoverSource, LeftoverTarget, MaterialCapabilities,
-        MaterialUnavailableReason, MotionPreference, OwnershipEvidence, PathFacts,
-        PlannedUninstallCommand, RegistryHive, RegistryKeyRef, RegistryView, RemovalState,
-        ResolvedTheme, SystemAppearance, SystemHighContrastColors, SystemTheme, ThemePreference,
-        UiSettings, UninstallMode, UninstallPlan, UninstallReceipt, UninstallResult,
-        UninstallSnapshot, UninstallVerification, WindowMaterialPreference,
+        MaterialUnavailableReason, MotionPreference, OperationHistory, OwnershipEvidence,
+        PathFacts, PlannedUninstallCommand, RegistryHive, RegistryKeyRef, RegistryView,
+        RemovalState, ResolvedTheme, SystemAppearance, SystemHighContrastColors, SystemTheme,
+        ThemePreference, UiSettings, UninstallMode, UninstallPlan, UninstallReceipt,
+        UninstallResult, UninstallSnapshot, UninstallVerification, WindowMaterialPreference,
         mica_unavailable_reason,
     };
 
@@ -10216,9 +11218,10 @@ mod headless_tests {
 
     use super::{
         AppCategory, AppSortKey, AppTable, AppearanceSource, CancelEffect, CleanupState,
-        IconSource, InventorySource, InventoryView, LeftoverRescan, Locale, Modal, NoopIconSource,
-        NoticeTone, ScanRetry, SettingsBackend, SortDirection, TaskOutcome, TaskOutcomeAction,
-        TaskStage, bind_keys, cleanup_cancelled_message, texture_from_icon,
+        HistoryBackend, HistoryRefresh, IconSource, InventorySource, InventoryView, LeftoverRescan,
+        Locale, Modal, NoopIconSource, NoticeTone, ScanRetry, SettingsBackend, SortDirection,
+        TaskOutcome, TaskOutcomeAction, TaskStage, bind_keys, cleanup_cancelled_message,
+        texture_from_icon,
     };
 
     struct FakeSource {
@@ -10261,6 +11264,7 @@ mod headless_tests {
         backups: Result<Vec<BackupSummary>, String>,
         restore_plan: Result<RestorePlan, String>,
         restore: Result<RestoreReport, String>,
+        restore_selected_calls: Vec<(String, Vec<String>, bool)>,
         delete: Result<(), String>,
     }
 
@@ -10307,6 +11311,7 @@ mod headless_tests {
                         restored_count: 1,
                         overwritten_count: 0,
                     }),
+                    restore_selected_calls: Vec::new(),
                     delete: Ok(()),
                 }),
             }
@@ -10376,6 +11381,10 @@ mod headless_tests {
 
         fn set_restore_result(&self, result: Result<RestoreReport, String>) {
             self.state.lock().restore = result;
+        }
+
+        fn restore_selected_calls(&self) -> Vec<(String, Vec<String>, bool)> {
+            self.state.lock().restore_selected_calls.clone()
         }
 
         fn set_delete_result(&self, result: Result<(), String>) {
@@ -10575,6 +11584,28 @@ mod headless_tests {
                 .calls
                 .push(format!("restore:{backup_id}:{overwrite_existing}"));
             state.restore.clone()
+        }
+
+        fn restore_backup_selected(
+            &self,
+            backup_id: &str,
+            targets: &[LeftoverTarget],
+            overwrite_existing: bool,
+        ) -> Result<RestoreReport, String> {
+            let mut state = self.state.lock();
+            state.restore_selected_calls.push((
+                backup_id.to_string(),
+                targets.iter().map(crate::leftover::target_label).collect(),
+                overwrite_existing,
+            ));
+            state
+                .calls
+                .push(format!("restore_selected:{backup_id}:{overwrite_existing}"));
+            let mut report = state.restore.clone()?;
+            if report.backup_id == backup_id {
+                report.restored_count = targets.len();
+            }
+            Ok(report)
         }
 
         fn delete_backup(&self, backup_id: &str) -> Result<(), String> {
@@ -10961,6 +11992,107 @@ mod headless_tests {
             self.state.lock().resets += 1;
             Ok(())
         }
+    }
+
+    struct MemoryHistoryState {
+        load: Result<HistoryRefresh, String>,
+        record_error: Option<String>,
+        recorded: Vec<HistoryKind>,
+    }
+
+    struct MemoryHistoryBackend {
+        state: Mutex<MemoryHistoryState>,
+    }
+
+    impl MemoryHistoryBackend {
+        fn new(refresh: HistoryRefresh) -> Self {
+            Self {
+                state: Mutex::new(MemoryHistoryState {
+                    load: Ok(refresh),
+                    record_error: None,
+                    recorded: Vec::new(),
+                }),
+            }
+        }
+
+        fn empty() -> Self {
+            Self::new(HistoryRefresh {
+                history: OperationHistory::default(),
+                utc_offset_seconds: 8 * 3_600,
+                rechecked: 0,
+            })
+        }
+
+        fn failing_load(error: &str) -> Self {
+            Self {
+                state: Mutex::new(MemoryHistoryState {
+                    load: Err(error.to_string()),
+                    record_error: None,
+                    recorded: Vec::new(),
+                }),
+            }
+        }
+
+        fn recorded(&self) -> Vec<HistoryKind> {
+            self.state.lock().recorded.clone()
+        }
+    }
+
+    impl HistoryBackend for MemoryHistoryBackend {
+        fn load(&self) -> Result<HistoryRefresh, String> {
+            self.state.lock().load.clone()
+        }
+
+        fn record(&self, kind: HistoryKind) -> Result<HistoryRefresh, String> {
+            let mut state = self.state.lock();
+            if let Some(error) = &state.record_error {
+                return Err(error.clone());
+            }
+            state.recorded.push(kind.clone());
+            let mut refreshed = state.load.clone().unwrap_or(HistoryRefresh {
+                history: OperationHistory::default(),
+                utc_offset_seconds: 0,
+                rechecked: 0,
+            });
+            let timestamp = refreshed
+                .history
+                .entries
+                .iter()
+                .map(|entry| entry.timestamp)
+                .max()
+                .unwrap_or(1_700_000_000)
+                + 1;
+            refreshed.history.push(timestamp, kind);
+            state.load = Ok(refreshed.clone());
+            Ok(refreshed)
+        }
+    }
+
+    fn open_view_with_history(
+        cx: &mut TestAppContext,
+        source: FakeSource,
+        actions: Arc<FakeActions>,
+        locale: Locale,
+        history: Arc<MemoryHistoryBackend>,
+    ) -> (
+        gpui_kit::Entity<InventoryView>,
+        &mut gpui_kit::VisualTestContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            bind_keys(cx);
+        });
+        cx.add_window_view(move |window, cx| {
+            InventoryView::new_with_history(
+                window,
+                cx,
+                Arc::new(source),
+                Arc::new(NoopIconSource),
+                actions,
+                locale,
+                history,
+            )
+        })
     }
 
     fn open_view_with_settings(
@@ -11969,11 +13101,15 @@ mod headless_tests {
         });
         cx.simulate_keystrokes("ctrl-4");
         view.read_with(cx, |view, _| {
+            assert_eq!(view.page, super::InventoryPage::History);
+        });
+        cx.simulate_keystrokes("ctrl-5");
+        view.read_with(cx, |view, _| {
             assert_eq!(view.page, super::InventoryPage::Settings);
         });
         cx.simulate_keystrokes("ctrl-shift-tab");
         view.read_with(cx, |view, _| {
-            assert_eq!(view.page, super::InventoryPage::Updates);
+            assert_eq!(view.page, super::InventoryPage::History);
         });
         cx.simulate_keystrokes("ctrl-1");
         view.read_with(cx, |view, _| {
@@ -17053,7 +18189,9 @@ mod headless_tests {
         cx.run_until_parked();
         cx.update(|window, cx| window.render_frame(cx));
         view.read_with(cx, |view, _| match &view.modal {
-            Some(Modal::RestoreConfirm { plan, overwrite }) => {
+            Some(Modal::RestoreConfirm {
+                plan, overwrite, ..
+            }) => {
                 assert!(!overwrite);
                 assert_eq!(plan.conflict_count(), 1);
             }
@@ -17230,6 +18368,258 @@ mod headless_tests {
                 .calls()
                 .contains(&"delete:1700000100-fabrikam".to_string())
         );
+    }
+
+    fn history_reboot_pending_kind(timestamp: u64) -> HistoryKind {
+        let app = app("registry:hkcu:64:Contoso", "Contoso Editor");
+        let mut result = uninstall_result(ExitOutcome::SuccessRebootRequired, Some(3010));
+        result.app_id = app.id.clone();
+        let mut receipt = UninstallReceipt::after_vendor(&app, &result, Some(&[]), Some(false));
+        receipt.verification = UninstallVerification {
+            state: RemovalState::RebootPending,
+            registration_present: Some(true),
+            installation_present: Some(true),
+        };
+        let _ = timestamp;
+        HistoryKind::Uninstall {
+            app_id: app.id.clone(),
+            app_name: app.name.clone(),
+            receipt: Some(receipt),
+            error: None,
+            rechecked_at: None,
+        }
+    }
+
+    fn history_backend_with_entries(entries: Vec<(u64, HistoryKind)>) -> Arc<MemoryHistoryBackend> {
+        let mut history = OperationHistory::default();
+        for (timestamp, kind) in entries.into_iter().rev() {
+            history.push(timestamp, kind);
+        }
+        Arc::new(MemoryHistoryBackend::new(HistoryRefresh {
+            history,
+            utc_offset_seconds: 8 * 3_600,
+            rechecked: 0,
+        }))
+    }
+
+    #[gpui_kit::test]
+    fn history_page_lists_outcomes_and_marks_restorable_cleanups(cx: &mut TestAppContext) {
+        let backend = history_backend_with_entries(vec![
+            (1_700_000_100, history_reboot_pending_kind(1_700_000_100)),
+            (
+                1_700_000_200,
+                HistoryKind::Cleanup {
+                    app_name: Some("Contoso Editor".to_string()),
+                    backup_id: Some("1700000000-contoso".to_string()),
+                    quarantined_targets: 2,
+                    permanently_deleted_targets: 0,
+                    skipped_targets: 1,
+                    cancelled: false,
+                    rolled_back: false,
+                },
+            ),
+            (
+                1_700_000_300,
+                HistoryKind::Uninstall {
+                    app_id: "contoso".to_string(),
+                    app_name: "Contoso Editor".to_string(),
+                    receipt: None,
+                    error: Some("access denied".to_string()),
+                    rechecked_at: None,
+                },
+            ),
+        ]);
+        let actions = Arc::new(FakeActions::new());
+        let (view, cx) = open_view_with_history(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            actions,
+            Locale::En,
+            backend,
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.simulate_keystrokes("ctrl-4");
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.page, super::InventoryPage::History);
+            assert!(view.history.loaded);
+            assert_eq!(view.history.history.entries.len(), 3);
+        });
+        cx.update(|window, _| {
+            assert!(window.try_find("history-entry-0").is_some());
+            assert!(window.try_find("history-entry-1").is_some());
+            assert!(window.try_find("history-entry-2").is_some());
+            assert!(window.try_find("history-restore-1").is_some());
+            assert!(window.try_find("history-restore-0").is_none());
+            assert!(window.try_find("history-restore-2").is_none());
+            assert!(window.try_find("history-reboot-hint").is_some());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn history_restore_selection_only_restores_checked_items(cx: &mut TestAppContext) {
+        let manifest = cleanup_manifest();
+        let first = LeftoverTarget::FileSystem(PathBuf::from(r"C:\Program Files\Contoso"));
+        let second = LeftoverTarget::FileSystem(PathBuf::from(r"C:\ProgramData\Contoso"));
+        let actions = Arc::new(FakeActions::new());
+        actions.set_restore_plan_result(Ok(RestorePlan {
+            manifest: manifest.clone(),
+            items: vec![
+                RestorePlanItem {
+                    target: first.clone(),
+                    exists: false,
+                },
+                RestorePlanItem {
+                    target: second.clone(),
+                    exists: false,
+                },
+            ],
+        }));
+        actions.set_restore_result(Ok(RestoreReport {
+            backup_id: manifest.id.clone(),
+            restored_count: 2,
+            overwritten_count: 0,
+        }));
+        let backend = history_backend_with_entries(vec![(
+            1_700_000_100,
+            HistoryKind::Cleanup {
+                app_name: Some("Contoso Editor".to_string()),
+                backup_id: Some(manifest.id.clone()),
+                quarantined_targets: 2,
+                permanently_deleted_targets: 0,
+                skipped_targets: 0,
+                cancelled: false,
+                rolled_back: false,
+            },
+        )]);
+        let (view, cx) = open_view_with_history(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            actions.clone(),
+            Locale::En,
+            backend.clone(),
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.simulate_keystrokes("ctrl-4");
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|window, cx| {
+            window.click("history-restore-0", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, _| {
+            assert!(matches!(
+                view.modal,
+                Some(Modal::RestoreConfirm {
+                    origin: super::RestoreOrigin::History,
+                    ..
+                })
+            ));
+        });
+        cx.update(|window, cx| {
+            window.click("restore-item-check-1", cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, _| match &view.modal {
+            Some(Modal::RestoreConfirm { selected, .. }) => {
+                assert_eq!(selected, &vec![true, false]);
+            }
+            _ => panic!("expected restore confirmation"),
+        });
+        cx.update(|window, cx| {
+            window.click("restore-confirm", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        let calls = actions.restore_selected_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, manifest.id);
+        assert_eq!(calls[0].1, vec![r"C:\Program Files\Contoso".to_string()]);
+        assert!(!calls[0].2);
+        assert!(
+            !actions
+                .calls()
+                .iter()
+                .any(|call| call.starts_with("restore:")),
+            "a partial selection must not restore the whole backup"
+        );
+        let recorded = backend.recorded();
+        assert_eq!(recorded.len(), 1);
+        assert!(matches!(
+            &recorded[0],
+            HistoryKind::Restore {
+                restored_targets: 1,
+                overwritten_targets: 0,
+                selected: true,
+                ..
+            }
+        ));
+    }
+
+    #[gpui_kit::test]
+    fn history_records_uninstall_and_cleanup_outcomes(cx: &mut TestAppContext) {
+        let actions = Arc::new(FakeActions::new());
+        let backend = Arc::new(MemoryHistoryBackend::empty());
+        let (view, cx) = open_view_with_history(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            actions.clone(),
+            Locale::En,
+            backend.clone(),
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        begin_uninstall(cx);
+        run_uninstall(cx);
+        open_cleanup_confirm(cx);
+        cx.update(|window, cx| {
+            window.click("leftover-cleanup-confirm", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        let recorded = backend.recorded();
+        assert_eq!(recorded.len(), 2);
+        assert!(matches!(&recorded[0], HistoryKind::Uninstall { .. }));
+        assert!(matches!(
+            &recorded[1],
+            HistoryKind::Cleanup {
+                quarantined_targets: 1,
+                skipped_targets: 0,
+                cancelled: false,
+                ..
+            }
+        ));
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.history.history.entries.len(), 2);
+            assert!(view.history.save_error.is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn history_load_error_offers_retry(cx: &mut TestAppContext) {
+        let backend = Arc::new(MemoryHistoryBackend::failing_load("disk unreadable"));
+        let actions = Arc::new(FakeActions::new());
+        let (view, cx) = open_view_with_history(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            actions,
+            Locale::En,
+            backend,
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.simulate_keystrokes("ctrl-4");
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, _| {
+            assert!(!view.history.loaded);
+            assert_eq!(view.history.error.as_deref(), Some("disk unreadable"));
+        });
+        cx.update(|window, _| {
+            assert!(window.try_find("history-error").is_some());
+            assert!(window.try_find("history-retry").is_some());
+        });
     }
 
     #[gpui_kit::test]

@@ -1,6 +1,6 @@
 //! Application use cases for quarantine backups and restores.
 
-use unis_core::{BackupManifest, BackupSummary, normalize_backup_targets};
+use unis_core::{BackupManifest, BackupSummary, LeftoverTarget, normalize_backup_targets};
 use unis_platform::{
     BackupObserver, BackupPhase, BackupProgress, BackupRequest, BackupRunOutcome, BackupStore,
     DirectDeleteObserver, DirectDeleteOutcome, DirectDeleteProgress, DirectDeleteStore,
@@ -375,6 +375,42 @@ pub fn restore_backup_with(
     Ok(store.restore(backup_id, overwrite_existing)?)
 }
 
+/// Restore only the selected targets from a backup using the standard store.
+pub fn restore_backup_selected(
+    backup_id: &str,
+    targets: &[LeftoverTarget],
+    overwrite_existing: bool,
+) -> Result<RestoreReport, AppError> {
+    let store = WindowsBackupStore::default_location()?;
+    restore_backup_selected_with(&store, backup_id, targets, overwrite_existing)
+}
+
+/// Restore selected targets using an injected store.
+///
+/// Conflicts among the selected targets are rejected unless
+/// `overwrite_existing` is true. Targets that are not in the manifest are
+/// rejected by the platform store.
+pub fn restore_backup_selected_with(
+    store: &(impl BackupStore + ?Sized),
+    backup_id: &str,
+    targets: &[LeftoverTarget],
+    overwrite_existing: bool,
+) -> Result<RestoreReport, AppError> {
+    if targets.is_empty() {
+        return Err(AppError::NoTargetsSelected);
+    }
+    let plan = store.prepare_restore(backup_id)?;
+    let conflicts = plan
+        .items
+        .iter()
+        .filter(|item| item.exists && targets.contains(&item.target))
+        .count();
+    if conflicts > 0 && !overwrite_existing {
+        return Err(AppError::RestoreConflict { count: conflicts });
+    }
+    Ok(store.restore_selected(backup_id, targets, overwrite_existing)?)
+}
+
 /// Delete a backup from the standard quarantine.
 pub fn delete_backup(backup_id: &str) -> Result<(), AppError> {
     let store = WindowsBackupStore::default_location()?;
@@ -437,6 +473,7 @@ mod tests {
     struct FakeStore {
         backups: Mutex<Vec<BackupRequest>>,
         restore_calls: Mutex<Vec<(String, bool)>>,
+        restore_selected_calls: Mutex<Vec<(String, Vec<LeftoverTarget>, bool)>>,
         deleted: Mutex<Vec<String>>,
         plan: RestorePlan,
         manifest: BackupManifest,
@@ -448,6 +485,7 @@ mod tests {
             Self {
                 backups: Mutex::new(Vec::new()),
                 restore_calls: Mutex::new(Vec::new()),
+                restore_selected_calls: Mutex::new(Vec::new()),
                 deleted: Mutex::new(Vec::new()),
                 plan: RestorePlan {
                     manifest: manifest.clone(),
@@ -523,6 +561,24 @@ mod tests {
                 } else {
                     0
                 },
+            })
+        }
+
+        fn restore_selected(
+            &self,
+            backup_id: &str,
+            targets: &[LeftoverTarget],
+            overwrite_existing: bool,
+        ) -> Result<RestoreReport, PlatformError> {
+            self.restore_selected_calls.lock().push((
+                backup_id.to_string(),
+                targets.to_vec(),
+                overwrite_existing,
+            ));
+            Ok(RestoreReport {
+                backup_id: backup_id.to_string(),
+                restored_count: targets.len(),
+                overwritten_count: 0,
             })
         }
 
@@ -680,6 +736,60 @@ mod tests {
         ));
         assert!(checker.requests.lock().is_empty());
         assert!(store.backups.lock().is_empty());
+    }
+
+    #[test]
+    fn selected_restore_only_requires_overwrite_for_selected_conflicts() {
+        let mut store = FakeStore::new();
+        let first = fs(r"C:\Program Files\Contoso");
+        let second = fs(r"C:\ProgramData\Contoso");
+        store.plan = RestorePlan {
+            manifest: store.manifest.clone(),
+            items: vec![
+                RestorePlanItem {
+                    target: first.clone(),
+                    exists: false,
+                },
+                RestorePlanItem {
+                    target: second.clone(),
+                    exists: true,
+                },
+            ],
+        };
+        let report = restore_backup_selected_with(
+            &store,
+            &store.manifest.id,
+            std::slice::from_ref(&first),
+            false,
+        )
+        .expect("selected restore without conflicts");
+        assert_eq!(report.restored_count, 1);
+        assert!(matches!(
+            restore_backup_selected_with(
+                &store,
+                &store.manifest.id,
+                std::slice::from_ref(&second),
+                false
+            ),
+            Err(AppError::RestoreConflict { count: 1 })
+        ));
+        assert!(matches!(
+            restore_backup_selected_with(&store, &store.manifest.id, &[], false),
+            Err(AppError::NoTargetsSelected)
+        ));
+
+        restore_backup_selected_with(
+            &store,
+            &store.manifest.id,
+            std::slice::from_ref(&second),
+            true,
+        )
+        .expect("overwrite selected restore");
+        let calls = store.restore_selected_calls.lock();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].1, vec![first]);
+        assert_eq!(calls[1].1, vec![second]);
+        assert!(calls[1].2);
     }
 
     #[test]

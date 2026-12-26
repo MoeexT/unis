@@ -7,6 +7,7 @@ pub mod appearance;
 pub mod backup;
 pub mod discovery;
 pub mod elevation;
+pub mod history;
 pub mod icons;
 pub mod locations;
 pub mod msi;
@@ -16,6 +17,7 @@ pub mod registry;
 pub mod self_uninstall;
 pub mod settings;
 pub mod snapshot;
+pub mod time;
 pub mod verification;
 
 pub use backup::{
@@ -34,6 +36,7 @@ pub use elevation::{
     read_elevation_request_in, read_elevation_response, remove_ipc_file, result_path_for,
     write_elevation_response,
 };
+pub use history::{FileHistoryStore, HistoryStore, default_history_path, history_path_with};
 pub use icons::{
     FileIconCache, IconCache, IconExtractor, IconImage, WindowsIconExtractor,
     default_icon_cache_dir, icon_cache_dir_with,
@@ -56,6 +59,7 @@ pub use snapshot::{
     NoopSnapshotObserver, SnapshotLimits, SnapshotObserver, SnapshotPhase, SnapshotProgress,
     SnapshotSource, WindowsSnapshotSource,
 };
+pub use time::{local_utc_offset_seconds, unix_now};
 pub use verification::{InstallationProbe, WindowsInstallationProbe};
 
 /// Whether this build targets Windows.
@@ -140,6 +144,10 @@ pub enum PlatformError {
     SettingsUnavailable,
     #[error("reading or writing settings failed")]
     SettingsIo,
+    #[error("the history location is unavailable or invalid")]
+    HistoryUnavailable,
+    #[error("reading or writing history failed")]
+    HistoryIo,
     #[error("the unis application data locations are unavailable or invalid")]
     SelfUninstallUnavailable,
     #[error("removing unis application data failed")]

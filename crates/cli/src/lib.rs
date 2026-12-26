@@ -10,18 +10,19 @@ use serde::Serialize;
 use unis_app::{
     AppError, CleanupMode, CleanupOutcome, LeftoverPreviewSession, LeftoverSnapshotSession,
     backup_selected_leftovers, delete_selected_leftovers, execute_uninstall, plan_uninstall,
-    prepare_restore, resolve_target, restore_backup, scan_global_leftovers, scan_leftovers,
-    scan_leftovers_after_uninstall, scan_leftovers_by_target, try_capture_leftover_session,
+    prepare_restore, resolve_target, restore_backup, restore_backup_selected,
+    scan_global_leftovers, scan_leftovers, scan_leftovers_after_uninstall,
+    scan_leftovers_by_target, try_capture_leftover_session,
 };
 use unis_core::{
-    BackupManifest, ExitOutcome, InstalledApp, JobState, LeftoverClass, LeftoverPreview,
-    LeftoverSelectionSummary, LeftoverTarget, PlannedUninstallCommand, RegistryHive,
-    RegistryKeyRef, RegistryView, RemovalState, SnapshotDiff, UninstallMode, UninstallPlan,
-    UninstallReceipt, UninstallResult,
+    BackupManifest, ExitOutcome, HistoryKind, InstalledApp, JobState, LeftoverClass,
+    LeftoverPreview, LeftoverSelectionSummary, LeftoverTarget, OperationHistory,
+    PlannedUninstallCommand, RegistryHive, RegistryKeyRef, RegistryView, RemovalState,
+    SnapshotDiff, UninstallMode, UninstallPlan, UninstallReceipt, UninstallResult,
 };
 use unis_platform::{
-    ElevationBroker, PlatformError, ProcessRunner, RestorePlan, RestoreReport, SelfUninstallReport,
-    TimeoutDecision, WindowsElevationBroker, WindowsProcessRunner,
+    ElevationBroker, PlatformError, ProcessRunner, RestorePlan, RestorePlanItem, RestoreReport,
+    SelfUninstallReport, TimeoutDecision, WindowsElevationBroker, WindowsProcessRunner,
 };
 
 const DEFAULT_TIMEOUT_SECONDS: u64 = 30 * 60;
@@ -118,9 +119,18 @@ pub enum Command {
         /// Replace targets that already exist.
         #[arg(long)]
         overwrite: bool,
+        /// Restore only this 1-based item number from the backup; repeat for more items.
+        #[arg(long = "item", value_name = "NUMBER")]
+        item: Vec<usize>,
         /// Show what would be restored without changing anything.
         #[arg(long)]
         dry_run: bool,
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show recent uninstall, cleanup, and restore outcomes.
+    History {
         /// Print machine-readable JSON.
         #[arg(long)]
         json: bool,
@@ -167,6 +177,23 @@ trait CliBackend {
 
     fn restore(&self, backup_id: &str, overwrite_existing: bool)
     -> Result<RestoreReport, AppError>;
+
+    fn restore_selected(
+        &self,
+        _backup_id: &str,
+        _targets: &[LeftoverTarget],
+        _overwrite_existing: bool,
+    ) -> Result<RestoreReport, AppError> {
+        Err(AppError::Platform(PlatformError::Unsupported))
+    }
+
+    fn history(&self) -> Result<OperationHistory, AppError> {
+        Ok(OperationHistory::default())
+    }
+
+    fn record_history(&self, _kind: HistoryKind) -> Result<(), AppError> {
+        Ok(())
+    }
 
     fn clean_self_data(&self) -> Result<SelfUninstallReport, AppError> {
         Err(AppError::Platform(PlatformError::Unsupported))
@@ -258,6 +285,23 @@ impl CliBackend for RealBackend {
         overwrite_existing: bool,
     ) -> Result<RestoreReport, AppError> {
         restore_backup(backup_id, overwrite_existing)
+    }
+
+    fn restore_selected(
+        &self,
+        backup_id: &str,
+        targets: &[LeftoverTarget],
+        overwrite_existing: bool,
+    ) -> Result<RestoreReport, AppError> {
+        restore_backup_selected(backup_id, targets, overwrite_existing)
+    }
+
+    fn history(&self) -> Result<OperationHistory, AppError> {
+        unis_app::load_history()
+    }
+
+    fn record_history(&self, kind: HistoryKind) -> Result<(), AppError> {
+        unis_app::record_history(kind).map(|_| ())
     }
 
     fn clean_self_data(&self) -> Result<SelfUninstallReport, AppError> {
@@ -380,7 +424,7 @@ fn run_cli(cli: Cli, backend: &dyn CliBackend, io: &mut CliIo<'_>) -> anyhow::Re
 
             let baseline = backend.capture_leftover_baseline(app);
             let timeout = Some(Duration::from_secs(timeout));
-            let result = {
+            let outcome = {
                 let mut observer = CliObserver { io };
                 execute_uninstall(
                     &plan,
@@ -388,9 +432,30 @@ fn run_cli(cli: Cli, backend: &dyn CliBackend, io: &mut CliIo<'_>) -> anyhow::Re
                     backend.elevation(),
                     timeout,
                     &mut observer,
-                )?
+                )
+            };
+            let result = match outcome {
+                Ok(result) => result,
+                Err(error) => {
+                    let recorded = backend.record_history(HistoryKind::Uninstall {
+                        app_id: app.id.clone(),
+                        app_name: app.name.clone(),
+                        receipt: None,
+                        error: Some(error.to_string()),
+                        rechecked_at: None,
+                    });
+                    warn_history(io, recorded)?;
+                    return Err(error.into());
+                }
             };
             let receipt = backend.verify_uninstall(app, &result);
+            let recorded = backend.record_history(HistoryKind::Uninstall {
+                app_id: app.id.clone(),
+                app_name: app.name.clone(),
+                receipt: Some(receipt.clone()),
+                error: None,
+                rechecked_at: None,
+            });
             let mut leftovers = None;
             let mut leftover_error = None;
             if matches!(
@@ -409,6 +474,7 @@ fn run_cli(cli: Cli, backend: &dyn CliBackend, io: &mut CliIo<'_>) -> anyhow::Re
             if let Some(error) = leftover_error {
                 writeln!(io.error, "Warning: could not scan leftovers: {error}")?;
             }
+            warn_history(io, recorded)?;
             Ok(exit_code_for_result(&result))
         }
         Command::Scan {
@@ -507,7 +573,12 @@ fn run_cli(cli: Cli, backend: &dyn CliBackend, io: &mut CliIo<'_>) -> anyhow::Re
                 return Ok(EXIT_USER_CANCELLED);
             }
 
-            match backend.clean(&session, mode)? {
+            let outcome = backend.clean(&session, mode)?;
+            let recorded = match cleanup_history_kind(session.preview(), &outcome) {
+                Some(kind) => backend.record_history(kind),
+                None => Ok(()),
+            };
+            match outcome {
                 CleanupOutcome::Completed {
                     manifest,
                     skipped_targets,
@@ -577,30 +648,40 @@ fn run_cli(cli: Cli, backend: &dyn CliBackend, io: &mut CliIo<'_>) -> anyhow::Re
                     unreachable!("the CLI cleanup path never cancels")
                 }
             }
+            warn_history(io, recorded)?;
             Ok(0)
         }
         Command::Restore {
             backup_id,
             overwrite,
+            item,
             dry_run,
             json,
         } => {
             let plan = backend.prepare_restore(&backup_id)?;
-            let conflicts = plan.conflict_count();
+            let selected_items = select_restore_items(&plan, &item)?;
+            let view = match &selected_items {
+                Some(items) => RestorePlan {
+                    manifest: plan.manifest.clone(),
+                    items: items.clone(),
+                },
+                None => plan.clone(),
+            };
+            let conflicts = view.conflict_count();
             if dry_run {
                 if json {
-                    write_restore_output(io.output, true, &plan, None)?;
+                    write_restore_output(io.output, true, &view, None)?;
                 } else {
-                    write_restore_plan(io.output, &plan)?;
+                    write_restore_plan(io.output, &view)?;
                     writeln!(io.output, "Dry run: nothing was changed.")?;
                 }
                 return Ok(0);
             }
             if conflicts > 0 && !overwrite {
                 if json {
-                    write_restore_output(io.output, false, &plan, None)?;
+                    write_restore_output(io.output, false, &view, None)?;
                 } else {
-                    write_restore_plan(io.output, &plan)?;
+                    write_restore_plan(io.output, &view)?;
                     writeln!(
                         io.error,
                         "Restoring would overwrite {conflicts} existing target(s); pass --overwrite to replace them."
@@ -608,15 +689,41 @@ fn run_cli(cli: Cli, backend: &dyn CliBackend, io: &mut CliIo<'_>) -> anyhow::Re
                 }
                 return Ok(EXIT_RESTORE_CONFLICT);
             }
-            let report = backend.restore(&backup_id, overwrite)?;
+            let selected_targets: Option<Vec<LeftoverTarget>> = selected_items.map(|items| {
+                items
+                    .into_iter()
+                    .map(|item| item.target)
+                    .collect::<Vec<_>>()
+            });
+            let report = match &selected_targets {
+                Some(targets) => backend.restore_selected(&backup_id, targets, overwrite)?,
+                None => backend.restore(&backup_id, overwrite)?,
+            };
             if json {
-                write_restore_output(io.output, false, &plan, Some(&report))?;
+                write_restore_output(io.output, false, &view, Some(&report))?;
             } else {
                 writeln!(
                     io.output,
                     "Restored {} item(s) from backup {} ({} overwritten).",
                     report.restored_count, report.backup_id, report.overwritten_count
                 )?;
+            }
+            let recorded = backend.record_history(HistoryKind::Restore {
+                backup_id: report.backup_id.clone(),
+                restored_targets: report.restored_count,
+                overwritten_targets: report.overwritten_count,
+                selected: selected_targets.is_some(),
+            });
+            warn_history(io, recorded)?;
+            Ok(0)
+        }
+        Command::History { json } => {
+            let history = backend.history()?;
+            if json {
+                serde_json::to_writer_pretty(&mut *io.output, &history)?;
+                writeln!(io.output)?;
+            } else {
+                write_history(io.output, &history)?;
             }
             Ok(0)
         }
@@ -878,6 +985,7 @@ struct SelfUninstallCleanupOutput {
     removed_cache: bool,
     removed_logs: bool,
     removed_ipc: bool,
+    removed_history: bool,
     preserved_backups: bool,
 }
 
@@ -888,6 +996,7 @@ impl From<SelfUninstallReport> for SelfUninstallCleanupOutput {
             removed_cache: report.removed_cache,
             removed_logs: report.removed_logs,
             removed_ipc: report.removed_ipc,
+            removed_history: report.removed_history,
             preserved_backups: report.preserved_backups,
         }
     }
@@ -918,6 +1027,9 @@ fn write_self_uninstall_cleanup(
     }
     if report.removed_ipc {
         removed.push("IPC files");
+    }
+    if report.removed_history {
+        removed.push("history");
     }
     if removed.is_empty() {
         writeln!(output, "No unis application data was found to remove.")?;
@@ -1323,11 +1435,233 @@ fn write_restore_plan(output: &mut dyn Write, plan: &RestorePlan) -> anyhow::Res
         writeln!(output, "Application: {name}")?;
     }
     writeln!(output, "Targets ({}):", plan.items.len())?;
-    for item in &plan.items {
+    for (index, item) in plan.items.iter().enumerate() {
         let status = if item.exists { "exists" } else { "new" };
-        writeln!(output, "  [{status}] {}", display_target(&item.target))?;
+        writeln!(
+            output,
+            "  {}. [{status}] {}",
+            index + 1,
+            display_target(&item.target)
+        )?;
     }
     Ok(())
+}
+
+fn select_restore_items(
+    plan: &RestorePlan,
+    requested: &[usize],
+) -> anyhow::Result<Option<Vec<RestorePlanItem>>> {
+    if requested.is_empty() {
+        return Ok(None);
+    }
+    let mut chosen = vec![false; plan.items.len()];
+    for &number in requested {
+        let index = number
+            .checked_sub(1)
+            .filter(|&index| index < plan.items.len());
+        let Some(index) = index else {
+            bail!(
+                "item {number} is out of range: backup {} has {} item(s)",
+                plan.manifest.id,
+                plan.items.len()
+            );
+        };
+        chosen[index] = true;
+    }
+    Ok(Some(
+        plan.items
+            .iter()
+            .zip(chosen)
+            .filter(|(_, chosen)| *chosen)
+            .map(|(item, _)| item.clone())
+            .collect(),
+    ))
+}
+
+fn cleanup_history_kind(
+    preview: &LeftoverPreview,
+    outcome: &CleanupOutcome,
+) -> Option<HistoryKind> {
+    let app_name = (preview.app_name != unis_core::GLOBAL_SCAN_APP_NAME
+        && !preview.app_name.trim().is_empty())
+    .then(|| preview.app_name.clone());
+    match outcome {
+        CleanupOutcome::Completed {
+            manifest,
+            skipped_targets,
+        } => Some(HistoryKind::Cleanup {
+            app_name,
+            backup_id: Some(manifest.id.clone()),
+            quarantined_targets: manifest.entries.len(),
+            permanently_deleted_targets: 0,
+            skipped_targets: *skipped_targets,
+            cancelled: false,
+            rolled_back: false,
+        }),
+        CleanupOutcome::Deleted {
+            deleted_targets,
+            skipped_targets,
+        } => Some(HistoryKind::Cleanup {
+            app_name,
+            backup_id: None,
+            quarantined_targets: 0,
+            permanently_deleted_targets: *deleted_targets,
+            skipped_targets: *skipped_targets,
+            cancelled: false,
+            rolled_back: false,
+        }),
+        CleanupOutcome::Cancelled(cancellation) => Some(HistoryKind::Cleanup {
+            app_name,
+            backup_id: None,
+            quarantined_targets: 0,
+            permanently_deleted_targets: if cancellation.mode == CleanupMode::Permanent {
+                cancellation.completed_targets
+            } else {
+                0
+            },
+            skipped_targets: 0,
+            cancelled: true,
+            rolled_back: cancellation.rolled_back,
+        }),
+        CleanupOutcome::NothingToDo => None,
+    }
+}
+
+fn warn_history(io: &mut CliIo<'_>, result: Result<(), AppError>) -> anyhow::Result<()> {
+    if let Err(error) = result {
+        writeln!(
+            io.error,
+            "Warning: could not record operation history: {error}"
+        )?;
+    }
+    Ok(())
+}
+
+fn write_history(output: &mut dyn Write, history: &OperationHistory) -> anyhow::Result<()> {
+    if history.entries.is_empty() {
+        writeln!(output, "No operations recorded.")?;
+        return Ok(());
+    }
+    let offset = unis_app::local_utc_offset_seconds();
+    for entry in &history.entries {
+        writeln!(
+            output,
+            "{}\t{}",
+            format_history_timestamp(entry.timestamp, offset),
+            describe_history_kind(&entry.kind, offset),
+        )?;
+    }
+    Ok(())
+}
+
+fn describe_history_kind(kind: &HistoryKind, offset: i64) -> String {
+    match kind {
+        HistoryKind::Uninstall {
+            app_name,
+            receipt,
+            error,
+            rechecked_at,
+            ..
+        } => {
+            let status = match (receipt, error) {
+                (Some(receipt), _) => match receipt.verification.state {
+                    RemovalState::ConfirmedRemoved => "confirmed removed".to_string(),
+                    RemovalState::RebootPending => "reboot pending".to_string(),
+                    RemovalState::StillPresent => "still present".to_string(),
+                    RemovalState::Unknown => "could not be checked".to_string(),
+                },
+                (None, Some(error)) => format!("failed: {error}"),
+                (None, None) => "recorded".to_string(),
+            };
+            let mut line = format!("uninstall\t{app_name}\t{status}");
+            if let Some(rechecked_at) = rechecked_at {
+                line.push_str(&format!(
+                    "\trechecked {}",
+                    format_history_timestamp(*rechecked_at, offset)
+                ));
+            }
+            line
+        }
+        HistoryKind::Cleanup {
+            app_name,
+            backup_id,
+            quarantined_targets,
+            permanently_deleted_targets,
+            skipped_targets,
+            cancelled,
+            rolled_back,
+        } => {
+            let name = app_name.as_deref().unwrap_or("this PC");
+            let mut parts = Vec::new();
+            if *quarantined_targets > 0 {
+                let backup = backup_id.as_deref().unwrap_or("unknown");
+                parts.push(format!(
+                    "quarantined {quarantined_targets} item(s) in backup {backup}"
+                ));
+            }
+            if *permanently_deleted_targets > 0 {
+                parts.push(format!(
+                    "permanently deleted {permanently_deleted_targets} item(s)"
+                ));
+            }
+            if *skipped_targets > 0 {
+                parts.push(format!("skipped {skipped_targets}"));
+            }
+            if *cancelled {
+                parts.push(
+                    if *rolled_back {
+                        "cancelled; rolled back"
+                    } else {
+                        "cancelled"
+                    }
+                    .to_string(),
+                );
+            }
+            if parts.is_empty() {
+                parts.push("nothing changed".to_string());
+            }
+            format!("cleanup\t{name}\t{}", parts.join(", "))
+        }
+        HistoryKind::Restore {
+            backup_id,
+            restored_targets,
+            overwritten_targets,
+            selected,
+        } => {
+            let mut line = format!(
+                "restore\t{backup_id}\trestored {restored_targets} item(s), overwritten {overwritten_targets}"
+            );
+            if *selected {
+                line.push_str(", selected items only");
+            }
+            line
+        }
+    }
+}
+
+fn format_history_timestamp(unix_seconds: u64, utc_offset_seconds: i64) -> String {
+    let shifted = unix_seconds as i64 + utc_offset_seconds;
+    let days = shifted.div_euclid(86_400);
+    let seconds_of_day = shifted.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let hour = seconds_of_day / 3_600;
+    let minute = (seconds_of_day % 3_600) / 60;
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}")
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let shifted = days + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let day_of_era = shifted - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = shifted_month + if shifted_month < 10 { 3 } else { -9 };
+    let year = year + i64::from(month <= 2);
+    (year, month as u32, day as u32)
 }
 
 fn display_target(target: &LeftoverTarget) -> String {
@@ -2036,6 +2370,9 @@ mod tests {
         cleaned: RefCell<Vec<LeftoverPreviewSession>>,
         modes: RefCell<Vec<CleanupMode>>,
         restored: RefCell<Vec<(String, bool)>>,
+        restore_selected_calls: RefCell<Vec<(String, Vec<LeftoverTarget>, bool)>>,
+        history: RefCell<OperationHistory>,
+        recorded: RefCell<Vec<HistoryKind>>,
         runner: FakeRunner,
         elevation: FakeElevation,
     }
@@ -2073,6 +2410,9 @@ mod tests {
                 cleaned: RefCell::new(Vec::new()),
                 modes: RefCell::new(Vec::new()),
                 restored: RefCell::new(Vec::new()),
+                restore_selected_calls: RefCell::new(Vec::new()),
+                history: RefCell::new(OperationHistory::default()),
+                recorded: RefCell::new(Vec::new()),
                 runner: FakeRunner::exited(0),
                 elevation: FakeElevation {
                     result: Ok(ElevatedRunOutcome::Exited { exit_code: 0 }),
@@ -2133,6 +2473,45 @@ mod tests {
                 .push((backup_id.to_string(), overwrite_existing));
             Ok(self.report.clone())
         }
+
+        fn restore_selected(
+            &self,
+            backup_id: &str,
+            targets: &[LeftoverTarget],
+            overwrite_existing: bool,
+        ) -> Result<RestoreReport, AppError> {
+            self.restore_selected_calls.borrow_mut().push((
+                backup_id.to_string(),
+                targets.to_vec(),
+                overwrite_existing,
+            ));
+            let overwritten = targets
+                .iter()
+                .filter(|target| {
+                    self.plan
+                        .items
+                        .iter()
+                        .any(|item| item.exists && &item.target == *target)
+                })
+                .count();
+            Ok(RestoreReport {
+                backup_id: backup_id.to_string(),
+                restored_count: targets.len(),
+                overwritten_count: overwritten,
+            })
+        }
+
+        fn history(&self) -> Result<OperationHistory, AppError> {
+            Ok(self.history.borrow().clone())
+        }
+
+        fn record_history(&self, kind: HistoryKind) -> Result<(), AppError> {
+            self.recorded.borrow_mut().push(kind.clone());
+            let mut history = self.history.borrow_mut();
+            let timestamp = 1_700_000_000 + history.entries.len() as u64;
+            history.push(timestamp, kind);
+            Ok(())
+        }
     }
 
     #[test]
@@ -2190,16 +2569,38 @@ mod tests {
             Command::Restore {
                 backup_id,
                 overwrite,
+                item,
                 dry_run,
                 json,
             } => {
                 assert_eq!(backup_id, "1700000000-contoso");
                 assert!(overwrite);
+                assert!(item.is_empty());
                 assert!(dry_run);
                 assert!(json);
             }
             other => panic!("unexpected command: {other:?}"),
         }
+        match parse_command(&[
+            "restore",
+            "1700000000-contoso",
+            "--item",
+            "2",
+            "--item",
+            "1",
+        ]) {
+            Command::Restore { item, .. } => assert_eq!(item, vec![2, 1]),
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(Cli::try_parse_from(["unis", "restore", "id", "--item", "zero"]).is_err());
+        assert!(matches!(
+            parse_command(&["history", "--json"]),
+            Command::History { json: true }
+        ));
+        assert!(matches!(
+            parse_command(&["history"]),
+            Command::History { json: false }
+        ));
     }
 
     #[test]
@@ -2604,6 +3005,300 @@ mod tests {
         assert_eq!(value["result"]["overwritten_count"], 0);
     }
 
+    #[test]
+    fn restore_records_history_for_full_and_selected_restores() {
+        let backend = FakeServiceBackend::new();
+        let (result, _, _) = execute(
+            &["restore", "1700000000-contoso", "--overwrite", "--json"],
+            &backend,
+            "",
+            false,
+        );
+        assert_eq!(result.expect("exit code"), 0);
+        assert!(backend.restore_selected_calls.borrow().is_empty());
+        let recorded = backend.recorded.borrow();
+        assert_eq!(recorded.len(), 1);
+        match &recorded[0] {
+            HistoryKind::Restore {
+                backup_id,
+                restored_targets,
+                overwritten_targets,
+                selected,
+            } => {
+                assert_eq!(backup_id, "1700000000-contoso");
+                assert_eq!(*restored_targets, 2);
+                assert_eq!(*overwritten_targets, 1);
+                assert!(!selected);
+            }
+            other => panic!("unexpected history: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn restore_selected_items_only_restores_requested_targets() {
+        let backend = FakeServiceBackend::new();
+        let (result, output, _) = execute(
+            &[
+                "restore",
+                "1700000000-contoso",
+                "--item",
+                "2",
+                "--dry-run",
+                "--json",
+            ],
+            &backend,
+            "",
+            false,
+        );
+        assert_eq!(result.expect("exit code"), 0);
+        let value: serde_json::Value = serde_json::from_str(&output).expect("json");
+        assert_eq!(value["plan"]["items"].as_array().expect("items").len(), 1);
+        assert_eq!(value["plan"]["items"][0]["exists"], false);
+        assert!(backend.restore_selected_calls.borrow().is_empty());
+        assert!(backend.recorded.borrow().is_empty());
+
+        let (result, output, _) = execute(
+            &["restore", "1700000000-contoso", "--item", "2", "--json"],
+            &backend,
+            "",
+            false,
+        );
+        assert_eq!(result.expect("exit code"), 0);
+        {
+            let calls = backend.restore_selected_calls.borrow();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].0, "1700000000-contoso");
+            assert_eq!(calls[0].1, vec![registry_key()]);
+            assert!(!calls[0].2);
+        }
+        assert!(backend.restored.borrow().is_empty());
+        let value: serde_json::Value = serde_json::from_str(&output).expect("json");
+        assert_eq!(value["result"]["restored_count"], 1);
+        assert_eq!(value["result"]["overwritten_count"], 0);
+        match &backend.recorded.borrow()[0] {
+            HistoryKind::Restore {
+                restored_targets,
+                overwritten_targets,
+                selected,
+                ..
+            } => {
+                assert_eq!(*restored_targets, 1);
+                assert_eq!(*overwritten_targets, 0);
+                assert!(*selected);
+            }
+            other => panic!("unexpected history: {other:?}"),
+        }
+
+        let (result, output, _) = execute(
+            &["restore", "1700000000-contoso", "--item", "1", "--json"],
+            &backend,
+            "",
+            false,
+        );
+        assert_eq!(result.expect("exit code"), EXIT_RESTORE_CONFLICT);
+        let value: serde_json::Value = serde_json::from_str(&output).expect("json");
+        assert_eq!(value["plan"]["items"].as_array().expect("items").len(), 1);
+        assert_eq!(backend.restore_selected_calls.borrow().len(), 1);
+
+        let (result, output, _) = execute(
+            &[
+                "restore",
+                "1700000000-contoso",
+                "--item",
+                "1",
+                "--overwrite",
+                "--json",
+            ],
+            &backend,
+            "",
+            false,
+        );
+        assert_eq!(result.expect("exit code"), 0);
+        let calls = backend.restore_selected_calls.borrow();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].1, vec![fs(r"C:\Program Files\Contoso")]);
+        assert!(calls[1].2);
+        let value: serde_json::Value = serde_json::from_str(&output).expect("json");
+        assert_eq!(value["result"]["overwritten_count"], 1);
+        assert_eq!(backend.recorded.borrow().len(), 2);
+    }
+
+    #[test]
+    fn restore_selected_rejects_out_of_range_and_deduplicates_items() {
+        let backend = FakeServiceBackend::new();
+        for bad in ["0", "3"] {
+            let (result, _, _) = execute(
+                &["restore", "1700000000-contoso", "--item", bad, "--json"],
+                &backend,
+                "",
+                false,
+            );
+            let message = result.expect_err("out of range").to_string();
+            assert!(message.contains("out of range"), "{message}");
+        }
+        assert!(backend.restore_selected_calls.borrow().is_empty());
+        assert!(backend.recorded.borrow().is_empty());
+
+        let (result, _, _) = execute(
+            &[
+                "restore",
+                "1700000000-contoso",
+                "--item",
+                "2",
+                "--item",
+                "2",
+                "--json",
+            ],
+            &backend,
+            "",
+            false,
+        );
+        assert_eq!(result.expect("exit code"), 0);
+        let calls = backend.restore_selected_calls.borrow();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1, vec![registry_key()]);
+    }
+
+    #[test]
+    fn scan_records_cleanup_outcomes_only_after_changes() {
+        let backend = FakeServiceBackend::new();
+        let (result, _, _) = execute(&["scan", "Contoso App", "--dry-run"], &backend, "", false);
+        assert_eq!(result.expect("dry run"), 0);
+        let (result, _, _) = execute(&["scan", "Contoso App", "--json"], &backend, "n\n", true);
+        assert_eq!(result.expect("decline"), EXIT_USER_CANCELLED);
+        assert!(backend.recorded.borrow().is_empty());
+
+        let (result, _, _) = execute(
+            &["scan", "Contoso App", "--yes", "--json"],
+            &backend,
+            "",
+            false,
+        );
+        assert_eq!(result.expect("exit code"), 0);
+        {
+            let recorded = backend.recorded.borrow();
+            assert_eq!(recorded.len(), 1);
+            match &recorded[0] {
+                HistoryKind::Cleanup {
+                    app_name,
+                    backup_id,
+                    quarantined_targets,
+                    permanently_deleted_targets,
+                    skipped_targets,
+                    cancelled,
+                    rolled_back,
+                } => {
+                    assert_eq!(app_name.as_deref(), Some("Contoso Editor"));
+                    assert_eq!(backup_id.as_deref(), Some("1700000000-contoso"));
+                    assert_eq!(*quarantined_targets, 1);
+                    assert_eq!(*permanently_deleted_targets, 0);
+                    assert_eq!(*skipped_targets, 0);
+                    assert!(!cancelled);
+                    assert!(!rolled_back);
+                }
+                other => panic!("unexpected history: {other:?}"),
+            }
+        }
+
+        *backend.outcome.borrow_mut() = CleanupOutcome::Deleted {
+            deleted_targets: 2,
+            skipped_targets: 1,
+        };
+        let (result, _, _) = execute(
+            &["scan", "Contoso App", "--no-backup", "--yes", "--json"],
+            &backend,
+            "",
+            false,
+        );
+        assert_eq!(result.expect("exit code"), 0);
+        match &backend.recorded.borrow()[1] {
+            HistoryKind::Cleanup {
+                backup_id,
+                quarantined_targets,
+                permanently_deleted_targets,
+                skipped_targets,
+                cancelled,
+                ..
+            } => {
+                assert!(backup_id.is_none());
+                assert_eq!(*quarantined_targets, 0);
+                assert_eq!(*permanently_deleted_targets, 2);
+                assert_eq!(*skipped_targets, 1);
+                assert!(!cancelled);
+            }
+            other => panic!("unexpected history: {other:?}"),
+        }
+
+        *backend.outcome.borrow_mut() = CleanupOutcome::NothingToDo;
+        let (result, _, _) = execute(&["scan", "Contoso App", "--yes"], &backend, "", false);
+        assert_eq!(result.expect("exit code"), 0);
+        assert_eq!(backend.recorded.borrow().len(), 2);
+    }
+
+    #[test]
+    fn history_lists_recorded_outcomes_and_json() {
+        let backend = FakeServiceBackend::new();
+        let (result, output, _) = execute(&["history"], &backend, "", false);
+        assert_eq!(result.expect("exit code"), 0);
+        assert!(output.contains("No operations recorded."));
+        let (result, output, _) = execute(&["history", "--json"], &backend, "", false);
+        assert_eq!(result.expect("exit code"), 0);
+        let value: serde_json::Value = serde_json::from_str(&output).expect("json");
+        assert_eq!(value["version"], 1);
+        assert_eq!(value["entries"].as_array().expect("entries").len(), 0);
+
+        {
+            let mut history = backend.history.borrow_mut();
+            history.push(
+                1_700_000_000,
+                HistoryKind::Cleanup {
+                    app_name: Some("Contoso Editor".to_string()),
+                    backup_id: Some("1700000000-contoso".to_string()),
+                    quarantined_targets: 2,
+                    permanently_deleted_targets: 0,
+                    skipped_targets: 1,
+                    cancelled: false,
+                    rolled_back: false,
+                },
+            );
+            history.push(
+                1_700_000_100,
+                HistoryKind::Restore {
+                    backup_id: "1700000000-contoso".to_string(),
+                    restored_targets: 1,
+                    overwritten_targets: 0,
+                    selected: true,
+                },
+            );
+        }
+
+        let (result, output, _) = execute(&["history"], &backend, "", false);
+        assert_eq!(result.expect("exit code"), 0);
+        let lines: Vec<&str> = output.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(
+            lines[0].contains(
+                "restore\t1700000000-contoso\trestored 1 item(s), overwritten 0, selected items only"
+            ),
+            "{output}"
+        );
+        assert!(
+            lines[1].contains(
+                "cleanup\tContoso Editor\tquarantined 2 item(s) in backup 1700000000-contoso, skipped 1"
+            ),
+            "{output}"
+        );
+
+        let (result, output, _) = execute(&["history", "--json"], &backend, "", false);
+        assert_eq!(result.expect("exit code"), 0);
+        let value: serde_json::Value = serde_json::from_str(&output).expect("json");
+        assert_eq!(value["entries"].as_array().expect("entries").len(), 2);
+        assert_eq!(value["entries"][0]["kind"], "restore");
+        assert_eq!(value["entries"][0]["selected"], true);
+        assert_eq!(value["entries"][1]["kind"], "cleanup");
+        assert_eq!(value["entries"][1]["quarantined_targets"], 2);
+    }
+
     struct RecordingRunner {
         events: Rc<RefCell<Vec<String>>>,
         outcome: Result<ProcessRunOutcome, PlatformError>,
@@ -2633,6 +3328,7 @@ mod tests {
 
     struct FlowBackend {
         events: Rc<RefCell<Vec<String>>>,
+        recorded: Rc<RefCell<Vec<HistoryKind>>>,
         apps: Vec<InstalledApp>,
         runner: RecordingRunner,
         elevation: FakeElevation,
@@ -2650,6 +3346,7 @@ mod tests {
         ) -> Self {
             Self {
                 events: events.clone(),
+                recorded: Rc::new(RefCell::new(Vec::new())),
                 apps: vec![app(InstallScope::CurrentUser)],
                 runner: RecordingRunner::exited(events, exit_code),
                 elevation: FakeElevation {
@@ -2729,6 +3426,11 @@ mod tests {
         ) -> Result<RestoreReport, AppError> {
             Err(AppError::Platform(PlatformError::Unsupported))
         }
+
+        fn record_history(&self, kind: HistoryKind) -> Result<(), AppError> {
+            self.recorded.borrow_mut().push(kind);
+            Ok(())
+        }
     }
 
     fn baseline_session() -> LeftoverSnapshotSession {
@@ -2782,6 +3484,45 @@ mod tests {
         );
         assert!(value["leftovers"].get("diff").is_some());
         assert!(value.get("backup").is_none());
+    }
+
+    #[test]
+    fn uninstall_records_a_receipt_entry_in_history() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let backend = FlowBackend::new(
+            events,
+            0,
+            Some(baseline_session()),
+            preview_session_with_diff(),
+        );
+
+        let (result, _, _) = execute(
+            &["uninstall", "Contoso App", "--silent", "--yes"],
+            &backend,
+            "",
+            false,
+        );
+
+        assert_eq!(result.expect("exit code"), 0);
+        let recorded = backend.recorded.borrow();
+        assert_eq!(recorded.len(), 1);
+        match &recorded[0] {
+            HistoryKind::Uninstall {
+                app_id,
+                app_name,
+                receipt,
+                error,
+                rechecked_at,
+            } => {
+                assert_eq!(app_id, "registry:hkcu:64:Contoso");
+                assert_eq!(app_name, "Contoso App");
+                let receipt = receipt.as_ref().expect("receipt");
+                assert_eq!(receipt.verification.state, RemovalState::StillPresent);
+                assert!(error.is_none());
+                assert!(rechecked_at.is_none());
+            }
+            other => panic!("unexpected history: {other:?}"),
+        }
     }
 
     #[test]
@@ -2934,6 +3675,7 @@ mod tests {
                     removed_cache: true,
                     removed_logs: true,
                     removed_ipc: true,
+                    removed_history: true,
                     preserved_backups: true,
                 }),
                 cleaned: RefCell::new(0),
@@ -3115,7 +3857,9 @@ mod tests {
         assert!(backend.launched.borrow().is_empty());
         assert!(error.contains("Delete unis.exe manually"));
         assert!(
-            output.contains("Removed unis application data: settings, cache, logs, IPC files.")
+            output.contains(
+                "Removed unis application data: settings, cache, logs, IPC files, history."
+            )
         );
         assert!(output.contains("Quarantine backups were preserved."));
         assert!(output.contains("Delete the portable unis.exe manually to finish."));
@@ -3140,6 +3884,7 @@ mod tests {
         assert_eq!(value["cleanup"]["removed_cache"], true);
         assert_eq!(value["cleanup"]["removed_logs"], true);
         assert_eq!(value["cleanup"]["removed_ipc"], true);
+        assert_eq!(value["cleanup"]["removed_history"], true);
         assert_eq!(value["cleanup"]["preserved_backups"], true);
     }
 

@@ -15,6 +15,7 @@ const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SelfUninstallTargets {
     pub settings_file: Option<PathBuf>,
+    pub history_file: Option<PathBuf>,
     pub cache_dir: Option<PathBuf>,
     pub logs_dir: Option<PathBuf>,
     pub ipc_dir: Option<PathBuf>,
@@ -28,6 +29,7 @@ pub struct SelfUninstallTargets {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SelfUninstallReport {
     pub removed_settings: bool,
+    pub removed_history: bool,
     pub removed_cache: bool,
     pub removed_logs: bool,
     pub removed_ipc: bool,
@@ -36,7 +38,11 @@ pub struct SelfUninstallReport {
 
 impl SelfUninstallReport {
     pub fn removed_any(&self) -> bool {
-        self.removed_settings || self.removed_cache || self.removed_logs || self.removed_ipc
+        self.removed_settings
+            || self.removed_history
+            || self.removed_cache
+            || self.removed_logs
+            || self.removed_ipc
     }
 }
 
@@ -58,6 +64,7 @@ pub fn self_uninstall_targets_with(
     if let Some(root) = absolute_base(sandbox_root)? {
         return Ok(SelfUninstallTargets {
             settings_file: Some(root.join("settings.json")),
+            history_file: Some(root.join("history.json")),
             cache_dir: Some(root.join("cache")),
             logs_dir: Some(root.join("logs")),
             ipc_dir: Some(root.join("ipc")),
@@ -78,6 +85,7 @@ pub fn self_uninstall_targets_with(
     let local_root = local.map(|base| base.join("unis"));
     Ok(SelfUninstallTargets {
         settings_file: roaming_root.as_ref().map(|root| root.join("settings.json")),
+        history_file: local_root.as_ref().map(|root| root.join("history.json")),
         cache_dir: local_root.as_ref().map(|root| root.join("cache")),
         logs_dir: local_root.as_ref().map(|root| root.join("logs")),
         ipc_dir: local_root.as_ref().map(|root| root.join("ipc")),
@@ -103,6 +111,11 @@ pub fn clean_self_data(
 
     if let Some(path) = &targets.settings_file
         && let Err(error) = remove_owned_file(path, &mut report.removed_settings)
+    {
+        first_error = Some(error);
+    }
+    if let Some(path) = &targets.history_file
+        && let Err(error) = remove_owned_file(path, &mut report.removed_history)
     {
         first_error = Some(error);
     }
@@ -318,6 +331,9 @@ fn validate_targets(targets: &SelfUninstallTargets) -> Result<(), PlatformError>
         return Err(PlatformError::SelfUninstallUnavailable);
     }
     let local = targets.remove_local_root.as_deref();
+    if !matches_target(targets.history_file.as_deref(), local, "history.json") {
+        return Err(PlatformError::SelfUninstallUnavailable);
+    }
     if !matches_target(targets.cache_dir.as_deref(), local, "cache")
         || !matches_target(targets.logs_dir.as_deref(), local, "logs")
         || !matches_target(targets.ipc_dir.as_deref(), local, "ipc")
@@ -334,6 +350,7 @@ fn ensure_children_of(root: &Path, targets: &SelfUninstallTargets) -> Result<(),
         Some(root),
         "settings.json",
     ) && matches_target(targets.cache_dir.as_deref(), Some(root), "cache")
+        && matches_target(targets.history_file.as_deref(), Some(root), "history.json")
         && matches_target(targets.logs_dir.as_deref(), Some(root), "logs")
         && matches_target(targets.ipc_dir.as_deref(), Some(root), "ipc")
         && matches_target(targets.backups_dir.as_deref(), Some(root), "backups")
@@ -353,9 +370,15 @@ fn matches_target(path: Option<&Path>, root: Option<&Path>, name: &str) -> bool 
 }
 
 fn preflight_targets(targets: &SelfUninstallTargets) -> Result<(), PlatformError> {
-    if let Some(path) = &targets.settings_file {
-        ensure_no_reparse_ancestors(path)?;
-        ensure_optional_kind(path, false)?;
+    for file in [
+        targets.settings_file.as_deref(),
+        targets.history_file.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        ensure_no_reparse_ancestors(file)?;
+        ensure_optional_kind(file, false)?;
     }
     for directory in [
         targets.cache_dir.as_deref(),
@@ -447,6 +470,10 @@ mod tests {
             sandbox.settings_file,
             Some(PathBuf::from(r"C:\Sandbox\settings.json"))
         );
+        assert_eq!(
+            sandbox.history_file,
+            Some(PathBuf::from(r"C:\Sandbox\history.json"))
+        );
         assert_eq!(sandbox.cache_dir, Some(PathBuf::from(r"C:\Sandbox\cache")));
         assert_eq!(sandbox.logs_dir, Some(PathBuf::from(r"C:\Sandbox\logs")));
         assert_eq!(sandbox.ipc_dir, Some(PathBuf::from(r"C:\Sandbox\ipc")));
@@ -472,6 +499,12 @@ mod tests {
         assert_eq!(
             user.cache_dir,
             Some(PathBuf::from(r"C:\Users\Contoso\AppData\Local\unis\cache"))
+        );
+        assert_eq!(
+            user.history_file,
+            Some(PathBuf::from(
+                r"C:\Users\Contoso\AppData\Local\unis\history.json"
+            ))
         );
         assert_eq!(
             user.remove_roaming_root,
@@ -505,6 +538,7 @@ mod tests {
         fs::create_dir_all(root.join("ipc")).expect("ipc dir");
         fs::create_dir_all(root.join("backups").join("1700-contoso")).expect("backups dir");
         fs::write(root.join("settings.json"), b"{}").expect("settings");
+        fs::write(root.join("history.json"), b"{}").expect("history");
         fs::write(root.join("cache").join("icons").join("blob"), b"icon").expect("cache file");
         fs::write(root.join("logs").join("unis.log"), b"log").expect("log file");
         fs::write(root.join("ipc").join("request.json"), b"{}").expect("ipc file");
@@ -519,11 +553,13 @@ mod tests {
 
         let report = clean_self_data(&targets).expect("clean");
         assert!(report.removed_settings);
+        assert!(report.removed_history);
         assert!(report.removed_cache);
         assert!(report.removed_logs);
         assert!(report.removed_ipc);
         assert!(report.preserved_backups);
         assert!(!root.join("settings.json").exists());
+        assert!(!root.join("history.json").exists());
         assert!(!root.join("cache").exists());
         assert!(!root.join("logs").exists());
         assert!(!root.join("ipc").exists());

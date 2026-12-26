@@ -210,6 +210,18 @@ pub trait BackupStore {
         backup_id: &str,
         overwrite_existing: bool,
     ) -> Result<RestoreReport, PlatformError>;
+    /// Restore only the listed targets from a verified backup.
+    ///
+    /// Every requested target must match a manifest entry exactly.
+    fn restore_selected(
+        &self,
+        backup_id: &str,
+        targets: &[LeftoverTarget],
+        overwrite_existing: bool,
+    ) -> Result<RestoreReport, PlatformError> {
+        let _ = (backup_id, targets, overwrite_existing);
+        Err(PlatformError::Unsupported)
+    }
     fn delete_backup(&self, backup_id: &str) -> Result<(), PlatformError>;
 }
 
@@ -373,6 +385,23 @@ impl BackupStore for WindowsBackupStore {
         #[cfg(not(windows))]
         {
             let _ = (backup_id, overwrite_existing);
+            Err(PlatformError::Unsupported)
+        }
+    }
+
+    fn restore_selected(
+        &self,
+        backup_id: &str,
+        targets: &[LeftoverTarget],
+        overwrite_existing: bool,
+    ) -> Result<RestoreReport, PlatformError> {
+        #[cfg(windows)]
+        {
+            system::restore_selected(self, backup_id, targets, overwrite_existing)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (backup_id, targets, overwrite_existing);
             Err(PlatformError::Unsupported)
         }
     }
@@ -1349,23 +1378,64 @@ mod system {
         overwrite_existing: bool,
     ) -> Result<RestoreReport, PlatformError> {
         let (manifest, backup_dir) = load_verified(store, backup_id)?;
-        for entry in &manifest.entries {
+        let entries = manifest.entries.iter().collect::<Vec<_>>();
+        restore_entries(store, backup_id, &backup_dir, &entries, overwrite_existing)
+    }
+
+    pub(super) fn restore_selected(
+        store: &WindowsBackupStore,
+        backup_id: &str,
+        targets: &[LeftoverTarget],
+        overwrite_existing: bool,
+    ) -> Result<RestoreReport, PlatformError> {
+        if targets.is_empty() {
+            return Err(PlatformError::BackupInvalidRequest);
+        }
+        let (manifest, backup_dir) = load_verified(store, backup_id)?;
+        let mut entries = Vec::with_capacity(targets.len());
+        for target in targets {
+            let Some(entry) = manifest
+                .entries
+                .iter()
+                .find(|entry| &entry.target == target)
+            else {
+                return Err(PlatformError::BackupInvalidRequest);
+            };
+            if entries
+                .iter()
+                .any(|selected: &&BackupEntry| &selected.target == target)
+            {
+                return Err(PlatformError::BackupInvalidRequest);
+            }
+            entries.push(entry);
+        }
+        restore_entries(store, backup_id, &backup_dir, &entries, overwrite_existing)
+    }
+
+    fn restore_entries(
+        store: &WindowsBackupStore,
+        backup_id: &str,
+        backup_dir: &Path,
+        entries: &[&BackupEntry],
+        overwrite_existing: bool,
+    ) -> Result<RestoreReport, PlatformError> {
+        for entry in entries {
             validate_target(store, &entry.target)?;
             if !overwrite_existing && target_exists(&entry.target)? {
                 return Err(PlatformError::BackupTargetExists);
             }
         }
         let mut overwritten_count = 0usize;
-        for entry in &manifest.entries {
+        for entry in entries {
             let existed = target_exists(&entry.target)?;
-            restore_entry(store, &backup_dir, entry, overwrite_existing)?;
+            restore_entry(store, backup_dir, entry, overwrite_existing)?;
             if existed {
                 overwritten_count += 1;
             }
         }
         Ok(RestoreReport {
             backup_id: backup_id.to_string(),
-            restored_count: manifest.entries.len(),
+            restored_count: entries.len(),
             overwritten_count,
         })
     }
@@ -3257,6 +3327,104 @@ mod tests {
             store.delete_backup("../escape"),
             Err(PlatformError::BackupInvalidRequest)
         ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn restores_only_the_selected_targets_from_a_backup() {
+        let dir = tempdir().expect("temp dir");
+        let store = store(dir.path());
+        let work = dir.path().join("work");
+        let first = work.join("Contoso.txt");
+        let second = work.join("Contoso.log");
+        fs::create_dir_all(&work).expect("work dir");
+        fs::write(&first, b"first-contoso-data").expect("fixture first");
+        fs::write(&second, b"second-contoso-data").expect("fixture second");
+
+        let manifest = completed(
+            store
+                .backup(&BackupRequest::new(vec![
+                    filesystem_target(&first),
+                    filesystem_target(&second),
+                ]))
+                .expect("backup"),
+        );
+        assert_eq!(manifest.entries.len(), 2);
+        assert!(!first.exists());
+        assert!(!second.exists());
+
+        let report = store
+            .restore_selected(&manifest.id, &[filesystem_target(&first)], false)
+            .expect("restore selected");
+        assert_eq!(report.backup_id, manifest.id);
+        assert_eq!(report.restored_count, 1);
+        assert_eq!(report.overwritten_count, 0);
+        assert_eq!(
+            fs::read(&first).expect("first restored"),
+            b"first-contoso-data"
+        );
+        assert!(!second.exists());
+
+        fs::write(&first, b"replacement").expect("conflict fixture");
+        assert!(matches!(
+            store.restore_selected(&manifest.id, &[filesystem_target(&first)], false),
+            Err(PlatformError::BackupTargetExists)
+        ));
+        let report = store
+            .restore_selected(
+                &manifest.id,
+                &[filesystem_target(&first), filesystem_target(&second)],
+                true,
+            )
+            .expect("overwrite selected");
+        assert_eq!(report.restored_count, 2);
+        assert_eq!(report.overwritten_count, 1);
+        assert_eq!(
+            fs::read(&first).expect("first restored"),
+            b"first-contoso-data"
+        );
+        assert_eq!(
+            fs::read(&second).expect("second restored"),
+            b"second-contoso-data"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn selected_restore_rejects_empty_unknown_and_duplicate_targets() {
+        let dir = tempdir().expect("temp dir");
+        let store = store(dir.path());
+        let work = dir.path().join("work");
+        let target = work.join("Contoso.txt");
+        fs::create_dir_all(&work).expect("work dir");
+        fs::write(&target, b"contoso-data").expect("fixture");
+        let manifest = completed(
+            store
+                .backup(&BackupRequest::new(vec![filesystem_target(&target)]))
+                .expect("backup"),
+        );
+
+        assert!(matches!(
+            store.restore_selected(&manifest.id, &[], false),
+            Err(PlatformError::BackupInvalidRequest)
+        ));
+        assert!(matches!(
+            store.restore_selected(
+                &manifest.id,
+                &[filesystem_target(&work.join("Other.txt"))],
+                false
+            ),
+            Err(PlatformError::BackupInvalidRequest)
+        ));
+        assert!(matches!(
+            store.restore_selected(
+                &manifest.id,
+                &[filesystem_target(&target), filesystem_target(&target)],
+                false
+            ),
+            Err(PlatformError::BackupInvalidRequest)
+        ));
+        assert!(!target.exists());
     }
 
     #[cfg(windows)]

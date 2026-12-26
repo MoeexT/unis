@@ -5,6 +5,7 @@
 
 pub mod backup;
 pub mod elevation;
+pub mod history;
 pub mod icons;
 pub mod inventory;
 pub mod leftover;
@@ -21,9 +22,15 @@ pub use backup::{
     backup_selected_leftovers_with, delete_backup, delete_backup_with, delete_selected_leftovers,
     delete_selected_leftovers_observed, delete_selected_leftovers_observed_with,
     delete_selected_leftovers_with, list_backups, list_backups_with, prepare_restore,
-    prepare_restore_with, restore_backup, restore_backup_with,
+    prepare_restore_with, restore_backup, restore_backup_selected, restore_backup_selected_with,
+    restore_backup_with,
 };
 pub use elevation::{ELEVATED_FLAG, run_elevated_request, run_elevated_request_with};
+pub use history::{
+    HistoryRefresh, load_history, load_history_and_recheck, load_history_and_recheck_with,
+    load_history_with, recheck_pending, record_history, record_history_and_refresh,
+    record_history_with, save_history, save_history_with,
+};
 pub use icons::{
     AppIcon, app_icon_candidates, app_icon_candidates_with, load_app_icons, load_app_icons_with,
 };
@@ -58,6 +65,7 @@ pub use uninstall::{
     execute_uninstall_system, plan_uninstall, resolve_target,
 };
 pub use unis_platform::{RestorePlan, RestorePlanItem, RestoreReport};
+pub use unis_platform::{local_utc_offset_seconds, unix_now};
 
 /// Errors surfaced by application use cases.
 #[derive(Debug, thiserror::Error)]

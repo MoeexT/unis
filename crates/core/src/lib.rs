@@ -5,6 +5,7 @@
 pub mod appearance;
 pub mod backup;
 pub mod hash;
+pub mod history;
 pub mod icon;
 pub mod inventory;
 pub mod leftover;
@@ -33,6 +34,10 @@ pub use backup::{
     render_registry_value_export, validate_backup_target, validate_manifest,
 };
 pub use hash::{Sha256, hex_encode, sha256, sha256_hex};
+pub use history::{
+    HISTORY_VERSION, HistoryEntry, HistoryKind, MAX_HISTORY_ENTRIES, OperationHistory,
+    PendingRecheck,
+};
 pub use icon::{IconLocation, expand_environment_variables, parse_icon_location};
 pub use inventory::{
     AppCategory, AppFilter, compare_apps, parse_install_date, parse_registry_app_id,
