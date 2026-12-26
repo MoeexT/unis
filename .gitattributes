@@ -1,0 +1,4 @@
+# Keep text files LF so rustfmt and checks behave the same on Windows runners.
+* text=auto eol=lf
+*.png binary
+*.ico binary
