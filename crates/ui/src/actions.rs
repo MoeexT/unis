@@ -10,8 +10,9 @@ use unis_app::{
     LeftoverSnapshotSession, RestorePlan, RestoreReport, UninstallObserver, WindowPickerCopy,
 };
 use unis_core::{
-    BackupSummary, ExportFormat, InstalledApp, JobState, LeftoverTarget, OwnerObservation,
-    OwnerWindow, OwnershipLookup, UninstallMode, UninstallPlan, UninstallReceipt, UninstallResult,
+    AppEnrichment, BackupSummary, ExportFormat, ForceRemovalPlan, HighRiskSettings, InstalledApp,
+    JobState, LeftoverTarget, OwnerObservation, OwnerWindow, OwnershipLookup, UninstallMode,
+    UninstallPlan, UninstallReceipt, UninstallResult,
 };
 
 const UNINSTALL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -214,6 +215,57 @@ pub trait AppActions: Send + Sync + 'static {
         _format: ExportFormat,
     ) -> Result<PathBuf, String> {
         Err("inventory export is unavailable".to_string())
+    }
+
+    /// Read-only rich metadata enrichment for one app (signature, modify path, broken status, silent hint, footprint).
+    fn enrich_app(
+        &self,
+        app: &InstalledApp,
+        _compute_footprint: bool,
+        _cancel: &AtomicBool,
+    ) -> AppEnrichment {
+        AppEnrichment {
+            app_id: app.id.clone(),
+            ..AppEnrichment::default()
+        }
+    }
+
+    /// Build a guarded force-removal plan for a broken entry or unlocked system component.
+    fn plan_force_removal(
+        &self,
+        app: &InstalledApp,
+        policy: &HighRiskSettings,
+    ) -> ForceRemovalPlan {
+        unis_app::plan_force_removal(app, policy)
+    }
+
+    /// Remove a verified current-user AppX/MSIX package when unlocked in Settings.
+    fn remove_appx_package(
+        &self,
+        _full_name: &str,
+        _policy: &HighRiskSettings,
+    ) -> Result<UninstallReceipt, String> {
+        Err("in-app AppX removal is unavailable".to_string())
+    }
+
+    /// Launch an app's Modify/Repair command.
+    fn launch_modify(&self, _modify_path: &str) -> Result<(), String> {
+        Err("modify command is unavailable".to_string())
+    }
+
+    /// Terminate a user-confirmed locking process when unlocked in Settings.
+    fn terminate_locking_process(
+        &self,
+        _pid: u32,
+        _start_ticks: u64,
+        _policy: &HighRiskSettings,
+    ) -> Result<(), String> {
+        Err("process termination is unavailable".to_string())
+    }
+
+    /// Schedule a locked file for deletion on next Windows reboot.
+    fn schedule_delete_on_reboot(&self, _path: &Path) -> Result<(), String> {
+        Err("delete-on-reboot is unavailable".to_string())
     }
 }
 
@@ -436,6 +488,41 @@ impl AppActions for SystemActions {
         let dest = unis_app::default_export_path(format).map_err(|error| error.to_string())?;
         unis_app::export_apps_to_file(apps, format, &dest).map_err(|error| error.to_string())?;
         Ok(dest)
+    }
+
+    fn enrich_app(
+        &self,
+        app: &InstalledApp,
+        compute_footprint: bool,
+        cancel: &AtomicBool,
+    ) -> AppEnrichment {
+        unis_app::enrich_app(app, compute_footprint, cancel)
+    }
+
+    fn remove_appx_package(
+        &self,
+        full_name: &str,
+        policy: &HighRiskSettings,
+    ) -> Result<UninstallReceipt, String> {
+        unis_app::remove_appx_package_verified(full_name, policy).map_err(|error| error.to_string())
+    }
+
+    fn launch_modify(&self, modify_path: &str) -> Result<(), String> {
+        unis_app::launch_modify_command(modify_path).map_err(|error| error.to_string())
+    }
+
+    fn terminate_locking_process(
+        &self,
+        pid: u32,
+        start_ticks: u64,
+        policy: &HighRiskSettings,
+    ) -> Result<(), String> {
+        unis_app::terminate_locking_process_checked(pid, start_ticks, policy)
+            .map_err(|error| error.to_string())
+    }
+
+    fn schedule_delete_on_reboot(&self, path: &Path) -> Result<(), String> {
+        unis_app::schedule_delete_on_reboot_checked(path).map_err(|error| error.to_string())
     }
 }
 

@@ -256,7 +256,7 @@ pub struct InventoryView {
     pub(crate) settings_search: Entity<InputState>,
     pub(crate) about_whats_new_open: bool,
     pub(crate) about_licenses_open: bool,
-    history: HistoryState,
+    pub(crate) history: HistoryState,
     history_backend: Arc<dyn HistoryBackend>,
     history_generation: u64,
     history_scroll: ScrollHandle,
@@ -283,6 +283,11 @@ pub struct InventoryView {
     pub(crate) filter: AppFilter,
     pub(crate) selected_id: Option<String>,
     pub(crate) context_menu: Option<AppContextMenu>,
+    pub(crate) enrichment_cache: HashMap<String, unis_core::AppEnrichment>,
+    pub(crate) enrichment_in_flight: Option<String>,
+    pub(crate) reappeared_apps: Vec<unis_core::ReappearedApp>,
+    pub(crate) install_cohorts: BTreeMap<String, unis_core::InstallCohortHint>,
+    pub(crate) batch_queue: Vec<InstalledApp>,
     loading: bool,
     error: Option<String>,
     generation: u64,
@@ -302,10 +307,11 @@ pub struct InventoryView {
     table_exits: Vec<TableRowExit>,
     page_focus: FocusHandle,
     pub(crate) modal_focus: FocusHandle,
-    task_focus: FocusHandle,
+    pub(crate) task_focus: FocusHandle,
     task_details_generation: u64,
     _load_task: Option<Task<()>>,
     _icon_task: Option<Task<()>>,
+    pub(crate) _enrichment_task: Option<Task<()>>,
     pub(crate) _flow_task: Option<Task<()>>,
     _backup_task: Option<Task<()>>,
     _settings_load_task: Option<Task<()>>,
@@ -441,13 +447,13 @@ struct BackupListState {
 }
 
 #[derive(Default)]
-struct HistoryState {
-    loading: bool,
-    loaded: bool,
-    history: OperationHistory,
-    utc_offset_seconds: i64,
-    error: Option<String>,
-    save_error: Option<String>,
+pub(crate) struct HistoryState {
+    pub(crate) loading: bool,
+    pub(crate) loaded: bool,
+    pub(crate) history: OperationHistory,
+    pub(crate) utc_offset_seconds: i64,
+    pub(crate) error: Option<String>,
+    pub(crate) save_error: Option<String>,
 }
 
 #[derive(Clone)]
@@ -583,6 +589,18 @@ pub(crate) enum Modal {
         installed: bool,
     },
     Shortcuts,
+    AppxRemoveConfirm {
+        app: Box<InstalledApp>,
+        full_name: String,
+        is_system: bool,
+    },
+    ForceRemovalConfirm {
+        app: Box<InstalledApp>,
+        plan: Box<unis_core::ForceRemovalPlan>,
+    },
+    PermissionDenied {
+        recovery: unis_core::PermissionDeniedRecovery,
+    },
 }
 
 fn modal_motion_key(modal: &Modal) -> &'static str {
@@ -600,6 +618,9 @@ fn modal_motion_key(modal: &Modal) -> &'static str {
         Modal::DeleteBackupConfirm { .. } => "delete-backup-confirm",
         Modal::SelfUninstallConfirm { .. } => "self-uninstall-confirm",
         Modal::Shortcuts => "shortcuts",
+        Modal::AppxRemoveConfirm { .. } => "appx-remove-confirm",
+        Modal::ForceRemovalConfirm { .. } => "force-removal-confirm",
+        Modal::PermissionDenied { .. } => "permission-denied",
     }
 }
 
@@ -963,6 +984,11 @@ impl InventoryView {
             filter: AppFilter::new(),
             selected_id: None,
             context_menu: None,
+            enrichment_cache: HashMap::new(),
+            enrichment_in_flight: None,
+            reappeared_apps: Vec::new(),
+            install_cohorts: BTreeMap::new(),
+            batch_queue: Vec::new(),
             loading: false,
             error: None,
             generation: 0,
@@ -986,6 +1012,7 @@ impl InventoryView {
             task_details_generation: 0,
             _load_task: None,
             _icon_task: None,
+            _enrichment_task: None,
             _flow_task: None,
             _backup_task: None,
             _settings_load_task: None,
@@ -1014,7 +1041,7 @@ impl InventoryView {
         view
     }
 
-    fn reload(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn reload(&mut self, cx: &mut Context<Self>) {
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
         self.loading = true;
@@ -1104,7 +1131,7 @@ impl InventoryView {
         cx.notify();
     }
 
-    fn record_history(&mut self, kind: HistoryKind, cx: &mut Context<Self>) {
+    pub(crate) fn record_history(&mut self, kind: HistoryKind, cx: &mut Context<Self>) {
         self.history_generation = self.history_generation.wrapping_add(1);
         let generation = self.history_generation;
         let backend = self.history_backend.clone();
@@ -1133,6 +1160,7 @@ impl InventoryView {
 
     fn apply_history_refresh(&mut self, refresh: HistoryRefresh) {
         self.history.history = refresh.history;
+        self.recompute_intelligence_caches();
         self.history.utc_offset_seconds = refresh.utc_offset_seconds;
         self.history.loaded = true;
         self.history.loading = false;
@@ -1158,6 +1186,9 @@ impl InventoryView {
             )
         };
         self.snapshot = Some(snapshot.clone());
+        self.enrichment_cache.clear();
+        self.enrichment_in_flight = None;
+        self.recompute_intelligence_caches();
         self.table.update(cx, |table, cx| {
             table.delegate_mut().replace_snapshot_with_motion(
                 snapshot.clone(),
@@ -1905,7 +1936,7 @@ impl InventoryView {
         }
     }
 
-    fn clear_leftover_cache(&mut self) {
+    pub(crate) fn clear_leftover_cache(&mut self) {
         self.leftover_cache = LeftoverScanCache::default();
         self.detached_review = None;
     }
@@ -2798,6 +2829,10 @@ impl InventoryView {
         });
         self.modal_focus.focus(window, cx);
         cx.notify();
+    }
+
+    pub(crate) fn open_appx_in_settings_public(&mut self, cx: &mut Context<Self>) {
+        self.open_appx_in_settings("Windows Settings", cx);
     }
 
     fn open_appx_in_settings(&mut self, app_name: &str, cx: &mut Context<Self>) {
@@ -4521,6 +4556,16 @@ impl InventoryView {
         } else {
             None
         };
+        let reappearance_banner = if self.page.category().is_some() {
+            self.render_reappearance_banner(strings, cx)
+        } else {
+            None
+        };
+        let batch_queue_bar = if self.page.category().is_some() {
+            self.render_batch_queue_bar(strings, cx)
+        } else {
+            None
+        };
         let context_menu = self.render_context_menu_overlay(strings, window, cx);
         let drop_overlay = cx.has_active_drag().then(|| {
             crate::locator::render_external_drop_overlay(
@@ -4603,6 +4648,8 @@ impl InventoryView {
             .child(self.render_navigation(strings, cx))
             .when_some(toolbar, |this, toolbar| this.child(toolbar))
             .when_some(quick_filter_bar, |this, bar| this.child(bar))
+            .when_some(reappearance_banner, |this, banner| this.child(banner))
+            .when_some(batch_queue_bar, |this, bar| this.child(bar))
             .child(
                 div()
                     .flex_1()
@@ -4948,6 +4995,7 @@ impl InventoryView {
         };
         let content = match selected {
             Some(app) => {
+                self.ensure_app_enrichment(&app, cx);
                 let animation_id = format!("app-details-enter-{}", app.id);
                 let body = v_flex()
                     .flex_1()
@@ -5155,6 +5203,10 @@ impl InventoryView {
                         v_flex()
                             .w_full()
                             .gap(metrics::SPACE_3)
+                            .when_some(
+                                self.render_details_intelligence(app, strings, &tokens, cx),
+                                |this, intel| this.child(intel),
+                            )
                             .child(detail_code_field(
                                 strings.detail_install_location.clone(),
                                 "copy-install-location",
@@ -5198,6 +5250,8 @@ impl InventoryView {
         let has_quick_links = install_location.is_some() || reg_path.is_some();
         let app = app.clone();
         let appx = is_appx(&app);
+        let appx_remove_enabled = appx && self.settings.high_risk.allow_appx_removal;
+        let appx_remove_app = app.clone();
         let button = if appx {
             let accessibility_label =
                 Strings::fill(&strings.appx_manage_tooltip, &[("app", &app.name)]);
@@ -5272,6 +5326,20 @@ impl InventoryView {
                                     })),
                             )
                         }),
+                )
+            })
+            .when(appx_remove_enabled, |this| {
+                this.child(
+                    action_button(
+                        "details-remove-appx",
+                        strings.appx_remove_action.clone(),
+                        ActionTone::Danger,
+                    )
+                    .w_full()
+                    .disabled(self.tasks.active().is_some())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_appx_remove_confirm(appx_remove_app.clone(), window, cx);
+                    })),
                 )
             })
             .child(button)
@@ -5463,6 +5531,22 @@ impl InventoryView {
                 self.render_self_uninstall_confirm(*installed, strings, &tokens, cx),
             ),
             Modal::Shortcuts => (px(440.), self.render_shortcuts_modal(strings, &tokens, cx)),
+            Modal::AppxRemoveConfirm {
+                app,
+                full_name,
+                is_system,
+            } => (
+                px(520.),
+                self.render_appx_remove_confirm(app, full_name, *is_system, strings, &tokens, cx),
+            ),
+            Modal::ForceRemovalConfirm { app, plan } => (
+                px(560.),
+                self.render_force_removal_confirm(app, plan, strings, &tokens, cx),
+            ),
+            Modal::PermissionDenied { recovery } => (
+                px(480.),
+                self.render_permission_denied_modal(recovery, strings, &tokens, cx),
+            ),
         };
         let viewport = self.layout_viewport(window);
         let backdrop_height = f32::from(viewport.height)
@@ -8859,6 +8943,20 @@ impl InventoryView {
                 .text_color(tokens.text_muted)
                 .child(strings.delete_running_body.clone())
                 .into_any_element(),
+            TaskStage::AppxRemove { full_name, .. } => div()
+                .text_size(metrics::FONT_SM)
+                .text_color(tokens.text_muted)
+                .child(full_name.clone())
+                .into_any_element(),
+            TaskStage::BatchUninstall {
+                current_index,
+                total,
+                current_app,
+            } => div()
+                .text_size(metrics::FONT_SM)
+                .text_color(tokens.text_muted)
+                .child(format!("{}/{} · {}", current_index + 1, total, current_app))
+                .into_any_element(),
         }
     }
 
@@ -8937,6 +9035,24 @@ impl InventoryView {
                 details = details.child(fact_line(
                     "task-detail-backup-id",
                     Strings::fill(&strings.backup_id_line, &[("id", backup_id)]),
+                    tokens,
+                ));
+            }
+            TaskStage::AppxRemove { full_name, .. } => {
+                details = details.child(fact_line(
+                    "task-detail-appx-full-name",
+                    full_name.clone(),
+                    tokens,
+                ));
+            }
+            TaskStage::BatchUninstall {
+                current_index,
+                total,
+                current_app,
+            } => {
+                details = details.child(fact_line(
+                    "task-detail-batch",
+                    format!("{}/{} · {}", current_index + 1, total, current_app),
                     tokens,
                 ));
             }
@@ -10121,7 +10237,16 @@ fn task_cancel_label(stage: &TaskStage, cancelling: bool, strings: &Strings) -> 
                 strings.leftover_cancel_cleaning.clone()
             }
         }
-        TaskStage::BackupRestore { .. } | TaskStage::BackupDelete { .. } => String::new(),
+        TaskStage::BackupRestore { .. }
+        | TaskStage::BackupDelete { .. }
+        | TaskStage::AppxRemove { .. } => String::new(),
+        TaskStage::BatchUninstall { .. } => {
+            if cancelling {
+                strings.uninstall_cancelling.clone()
+            } else {
+                strings.uninstall_cancel_wait.clone()
+            }
+        }
     }
 }
 
@@ -10132,6 +10257,8 @@ fn task_cancel_button_id(stage: &TaskStage) -> &'static str {
         TaskStage::Cleanup { .. } => "cleanup-progress-cancel",
         TaskStage::BackupRestore { .. } => "restore-progress-cancel",
         TaskStage::BackupDelete { .. } => "delete-progress-cancel",
+        TaskStage::AppxRemove { .. } => "appx-remove-cancel-noop",
+        TaskStage::BatchUninstall { .. } => "batch-progress-cancel",
     }
 }
 
@@ -10216,6 +10343,12 @@ fn task_strip_summary(stage: &TaskStage, cancelling: bool, strings: &Strings) ->
             &[("count", &target_count.to_string())],
         ),
         TaskStage::BackupDelete { .. } => strings.delete_running_body.clone(),
+        TaskStage::AppxRemove { app_name, .. } => app_name.clone(),
+        TaskStage::BatchUninstall {
+            current_index,
+            total,
+            current_app,
+        } => format!("{}/{} · {}", current_index + 1, total, current_app),
     }
 }
 
@@ -12891,6 +13024,34 @@ mod headless_tests {
                 r"C:\Users\Contoso\Downloads\unis-apps.{}",
                 format.extension()
             )))
+        }
+
+        fn remove_appx_package(
+            &self,
+            full_name: &str,
+            policy: &unis_core::HighRiskSettings,
+        ) -> Result<UninstallReceipt, String> {
+            let mut state = self.state.lock();
+            state.calls.push(format!("remove_appx:{full_name}"));
+            if !policy.allow_appx_removal {
+                return Err("permission denied: allow_appx_removal is off".to_string());
+            }
+            Ok(UninstallReceipt {
+                app_id: format!("appx:{full_name}"),
+                app_name: "Contoso Store".to_string(),
+                install_location: None,
+                outcome: ExitOutcome::Success,
+                exit_code: Some(0),
+                elevated: false,
+                process_left_running: false,
+                verification: UninstallVerification {
+                    state: RemovalState::ConfirmedRemoved,
+                    registration_present: Some(false),
+                    installation_present: None,
+                },
+                cleanup: unis_core::CleanupReceipt::default(),
+                irreversible_changes: vec![unis_core::IrreversibleChange::VendorUninstaller],
+            })
         }
     }
 
@@ -22646,5 +22807,129 @@ mod headless_tests {
                 "old backups trigger the quarantine review notice"
             );
         });
+    }
+
+    #[gpui_kit::test]
+    fn m8_batch_uninstall_appx_opt_in_and_reappearance_flows_work(cx: &mut TestAppContext) {
+        let actions = Arc::new(FakeActions::new());
+        let backend = Arc::new(MemorySettingsBackend::with_settings(UiSettings {
+            high_risk: unis_core::HighRiskSettings {
+                allow_appx_removal: true,
+                ..unis_core::HighRiskSettings::default()
+            },
+            ..UiSettings::default()
+        }));
+        let mut apps = fixture_apps();
+        apps.push(InstalledApp {
+            id: "appx:Contoso.Store_abc".to_string(),
+            name: "Contoso Store".to_string(),
+            version: Some("1.0.0.0".to_string()),
+            publisher: Some("Contoso".to_string()),
+            install_location: None,
+            display_icon: None,
+            uninstall_string: None,
+            quiet_uninstall_string: None,
+            estimated_size_kb: None,
+            install_date: None,
+            source: AppSource::Appx {
+                family_name: "Contoso.Store_abc".to_string(),
+                full_name: "Contoso.Store_1.0.0.0_x64__abc".to_string(),
+            },
+            install_scope: InstallScope::CurrentUser,
+            system_component: false,
+            is_update: false,
+        });
+        let (view, cx) = open_view_with_settings(
+            cx,
+            FakeSource::sequence([Ok(apps.clone()), Ok(apps.clone()), Ok(apps.clone())]),
+            actions.clone(),
+            Locale::En,
+            backend.clone(),
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+
+        // 1. Enqueue two desktop apps into batch queue and run sequential batch uninstall.
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.enqueue_batch_uninstall(apps[0].clone(), cx);
+                view.enqueue_batch_uninstall(apps[1].clone(), cx);
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("batch-queue-bar").is_some());
+            window.click("batch-start", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(view.batch_queue.is_empty());
+            let outcome = view.tasks.outcome().expect("batch outcome");
+            assert_eq!(outcome.title, "Batch uninstall complete");
+        });
+
+        // 2. Store app shows in-app Remove package button when allow_appx_removal is on.
+        cx.update(|window, cx| {
+            window.click("nav-store-apps", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("details-remove-appx").is_some());
+            window.click("details-remove-appx", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("appx-remove-confirm-modal").is_some());
+            window.click("appx-remove-confirm", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        assert!(
+            actions
+                .calls()
+                .contains(&"remove_appx:Contoso.Store_1.0.0.0_x64__abc".to_string())
+        );
+
+        // 3. Reappearance banner surfaces previously removed app and persists dismissal.
+        cx.update(|window, cx| {
+            window.click("nav-software", cx);
+            window.render_frame(cx);
+            view.update(cx, |view, cx| {
+                view.history.history.push(
+                    1_700_000_000,
+                    HistoryKind::Uninstall {
+                        app_id: apps[0].id.clone(),
+                        app_name: apps[0].name.clone(),
+                        receipt: Some(UninstallReceipt {
+                            app_id: apps[0].id.clone(),
+                            app_name: apps[0].name.clone(),
+                            install_location: None,
+                            outcome: ExitOutcome::Success,
+                            exit_code: Some(0),
+                            elevated: false,
+                            process_left_running: false,
+                            verification: UninstallVerification {
+                                state: RemovalState::ConfirmedRemoved,
+                                registration_present: Some(false),
+                                installation_present: Some(false),
+                            },
+                            cleanup: unis_core::CleanupReceipt::default(),
+                            irreversible_changes: Vec::new(),
+                        }),
+                        error: None,
+                        rechecked_at: None,
+                    },
+                );
+                view.recompute_intelligence_caches();
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("reappearance-banner").is_some());
+            window.click("reappearance-dismiss-0", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("reappearance-banner").is_none());
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            backend
+                .last_saved()
+                .map(|s| s.intelligence.dismissed_reappearances.len()),
+            Some(1)
+        );
     }
 }

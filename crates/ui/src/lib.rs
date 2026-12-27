@@ -8,6 +8,7 @@ pub mod i18n;
 pub mod inventory;
 pub mod leftover;
 pub mod locator;
+pub mod m8_flows;
 pub mod row_motion;
 pub mod scroll_motion;
 pub mod settings_page;

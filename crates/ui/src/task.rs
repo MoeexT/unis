@@ -36,6 +36,15 @@ pub enum TaskStage {
     BackupDelete {
         backup_id: String,
     },
+    AppxRemove {
+        app_name: String,
+        full_name: String,
+    },
+    BatchUninstall {
+        current_index: usize,
+        total: usize,
+        current_app: String,
+    },
 }
 
 /// The real effect of requesting cancellation, shown next to the cancel action.
@@ -63,7 +72,10 @@ impl TaskStage {
                 ..
             } => CancelEffect::CleanupPermanent,
             Self::Cleanup { .. } => CancelEffect::CleanupBackup,
-            Self::BackupRestore { .. } | Self::BackupDelete { .. } => CancelEffect::NotCancellable,
+            Self::BackupRestore { .. } | Self::BackupDelete { .. } | Self::AppxRemove { .. } => {
+                CancelEffect::NotCancellable
+            }
+            Self::BatchUninstall { .. } => CancelEffect::UninstallWait,
         }
     }
 }

@@ -20,7 +20,7 @@ use unis_app::LeftoverPreviewSession;
 use unis_core::{
     CleanupDecision, CleanupImpact, InferredAppGroup, LeftoverCounts, LeftoverPreviewItem,
     LeftoverReason, LeftoverReport, LeftoverSelectionSummary, LeftoverSource, LeftoverTarget,
-    OwnershipEvidence, RegistryHive, RegistryView,
+    OwnershipEvidence, RegistryHive, RegistryView, SemanticCategory, classify_semantic_target,
 };
 
 use crate::components::{pill, state_icon};
@@ -607,6 +607,7 @@ impl LeftoverPreviewView {
         } else {
             tokens.text
         };
+        let semantic_pill = semantic_badge(&item.target, strings, tokens);
         let size = match item.target {
             LeftoverTarget::FileSystem(_) => item.size_bytes.map(format_size_bytes),
             _ => None,
@@ -660,6 +661,7 @@ impl LeftoverPreviewView {
                             .flex_wrap()
                             .gap(metrics::SPACE_2)
                             .child(pill(source.to_string(), tokens.muted, tokens.text_muted))
+                            .when_some(semantic_pill, |this, badge| this.child(badge))
                             .child(
                                 div()
                                     .text_size(metrics::FONT_XS)
@@ -741,6 +743,7 @@ impl LeftoverPreviewView {
                         ("impact", impact_label(item.impact(), strings)),
                     ],
                 );
+                let semantic_pill = semantic_badge(&item.target, strings, tokens);
                 let size = match item.target {
                     LeftoverTarget::FileSystem(_) => item.size_bytes.map(format_size_bytes),
                     _ => None,
@@ -773,6 +776,7 @@ impl LeftoverPreviewView {
                                         tokens.muted,
                                         tokens.text_muted,
                                     ))
+                                    .when_some(semantic_pill, |this, badge| this.child(badge))
                                     .child(
                                         div()
                                             .text_size(metrics::FONT_XS)
@@ -1167,6 +1171,50 @@ fn registry_key_label(key: &unis_core::RegistryKeyRef) -> String {
         view_label(key.view),
         key.path
     )
+}
+
+fn semantic_badge(
+    target: &LeftoverTarget,
+    strings: &Strings,
+    tokens: &theme::Tokens,
+) -> Option<AnyElement> {
+    match classify_semantic_target(target) {
+        SemanticCategory::UserDataOrSaves => Some(
+            pill(
+                strings.semantic_user_data.clone(),
+                tokens.warning_subtle,
+                tokens.warning,
+            )
+            .into_any_element(),
+        ),
+        SemanticCategory::Config => Some(
+            pill(
+                strings.semantic_config.clone(),
+                tokens.muted,
+                tokens.text_muted,
+            )
+            .into_any_element(),
+        ),
+        SemanticCategory::CacheOrTemp => Some(
+            pill(
+                strings.semantic_cache.clone(),
+                tokens.accent_subtle,
+                tokens.accent_text,
+            )
+            .into_any_element(),
+        ),
+        SemanticCategory::LogsOrDumps => Some(
+            pill(
+                strings.semantic_logs.clone(),
+                tokens.muted,
+                tokens.text_muted,
+            )
+            .into_any_element(),
+        ),
+        SemanticCategory::ProgramBinary
+        | SemanticCategory::SystemIntegration
+        | SemanticCategory::Other => None,
+    }
 }
 
 pub(crate) fn target_label(target: &LeftoverTarget) -> String {

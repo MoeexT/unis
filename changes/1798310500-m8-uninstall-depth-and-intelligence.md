@@ -1,0 +1,2 @@
+category: added
+summary: "Implemented M8 uninstall depth and intelligence: tiered high-risk policy and guided force removal, verified in-app AppX/MSIX removal, locked-file process termination and delete-on-reboot, sequential batch uninstall queue, installer engine fingerprinting, semantic leftover badges, zero-daemon re-appearance alerts, Authenticode status, true disk footprint breakdown, install-cohort hints, ecosystem discovery, and structured permission-denied recovery"

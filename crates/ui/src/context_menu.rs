@@ -544,6 +544,20 @@ impl InventoryView {
                     this.start_target_leftover_scan(scan_name.clone(), window, cx);
                 }),
             ));
+            if !is_appx {
+                let batch_app = app.clone();
+                list = list.child(menu_item(
+                    "ctx-add-batch",
+                    IconName::Package,
+                    strings.ctx_add_batch.clone(),
+                    false,
+                    &tokens,
+                    cx.listener(move |this, _, _, cx| {
+                        this.context_menu = None;
+                        this.enqueue_batch_uninstall(batch_app.clone(), cx);
+                    }),
+                ));
+            }
             list = list.child(menu_divider(&tokens));
         }
 
