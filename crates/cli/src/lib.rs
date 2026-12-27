@@ -1,5 +1,7 @@
 //! Command-line interface for unis.
 
+pub mod mcp;
+
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -203,6 +205,8 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Run an on-demand, read-only local MCP (Model Context Protocol) server over stdio.
+    Mcp,
 }
 
 #[derive(Debug, Subcommand)]
@@ -965,6 +969,39 @@ fn run_cli(cli: Cli, backend: &dyn CliBackend, io: &mut CliIo<'_>) -> anyhow::Re
                 selected: selected_targets.is_some(),
             });
             warn_history(io, recorded)?;
+            Ok(0)
+        }
+        Command::Mcp => {
+            struct CliMcpAdapter<'a>(&'a dyn CliBackend);
+            impl mcp::McpBackend for CliMcpAdapter<'_> {
+                fn list_installed(&self) -> Result<Vec<InstalledApp>, AppError> {
+                    self.0.list_installed()
+                }
+                fn enrich_app(
+                    &self,
+                    app: &InstalledApp,
+                    compute_footprint: bool,
+                ) -> unis_core::AppEnrichment {
+                    self.0.enrich_app(app, compute_footprint)
+                }
+                fn history(&self) -> Result<OperationHistory, AppError> {
+                    self.0.history()
+                }
+                fn lookup_owner_path(&self, path: &str) -> Result<OwnershipLookup, AppError> {
+                    self.0.lookup_owner_path(path)
+                }
+                fn scan_leftovers_preview(
+                    &self,
+                    target: &str,
+                ) -> Result<LeftoverPreview, AppError> {
+                    Ok(self.0.scan(target)?.preview().clone())
+                }
+                fn list_backups(&self) -> Result<Vec<unis_core::BackupSummary>, AppError> {
+                    unis_app::list_backups()
+                }
+            }
+            let adapter = CliMcpAdapter(backend);
+            mcp::serve_stdio(&mut *io.input, &mut *io.output, &adapter)?;
             Ok(0)
         }
         Command::History { json } => {
