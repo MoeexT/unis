@@ -96,11 +96,11 @@ Close the everyday functional gaps needed to replace mature uninstall utilities 
 
 Make real-world failures diagnosable without telemetry and protect the main process from hostile drivers, broken shell extensions, and interrupted operations.
 
-- [ ] Bounded, redacted diagnostic logging: implement the `%LOCALAPPDATA%\unis\logs\` file logger specified in [safety.md](safety.md) with buffered/background writes, size-based rotation, automatic scrubbing of usernames, machine names, and user profile paths, and clean handle closure before self-uninstall
-- [ ] Crash capture and release symbols: install a panic hook and Windows SEH exception recorder that flush queued diagnostic logs before exit, and ship `.pdb` symbol archives alongside releases for post-mortem triage
-- [ ] In-app "Report a problem" diagnostics composer: assemble a locally scrubbed report (unis version, Windows build, install mode, settings summary, memory/window facts, recent rotated logs) that users can inspect in full before copying, saving, or opening a prefilled GitHub Issue
-- [ ] Graphics and host resilience: add a one-shot graphics-startup crash marker that automatically falls back to software rendering (WARP) after a DirectX startup abort, verify DWM/compositor-loss recovery, isolate third-party Shell icon extraction from crashing the main UI process, and detect/recover stale `.staging-*` quarantine directories or leftover IPC files on startup
-- [ ] Explicit data schema migrations: introduce versioned migration steps for `settings.json`, `history.json`, and backup manifests so upgrades preserve user data cleanly across releases
+- [x] Bounded, redacted diagnostic logging: implement the `%LOCALAPPDATA%\unis\logs\` file logger specified in [safety.md](safety.md) with buffered/background writes, size-based rotation, automatic scrubbing of usernames, machine names, and user profile paths, and clean handle closure before self-uninstall
+- [x] Crash capture and release symbols: install a panic hook and Windows SEH exception recorder that flush queued diagnostic logs before exit, and ship `.pdb` symbol archives alongside releases for post-mortem triage
+- [x] In-app "Report a problem" diagnostics composer: assemble a locally scrubbed report (unis version, Windows build, install mode, settings summary, memory/window facts, recent rotated logs) that users can inspect in full before copying, saving, or opening a prefilled GitHub Issue
+- [x] Graphics and host resilience: add a one-shot graphics-startup crash marker that automatically falls back to software rendering (WARP) after a DirectX startup abort, verify DWM/compositor-loss recovery, isolate third-party Shell icon extraction from crashing the main UI process, and detect/recover stale `.staging-*` quarantine directories or leftover IPC files on startup
+- [x] Explicit data schema migrations: introduce versioned migration steps for `settings.json`, `history.json`, and backup manifests so upgrades preserve user data cleanly across releases
 
 ## M10 Distribution, trusted updates, and multi-arch delivery
 
