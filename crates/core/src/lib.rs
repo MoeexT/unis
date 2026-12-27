@@ -5,6 +5,7 @@
 pub mod appearance;
 pub mod appx;
 pub mod backup;
+pub mod broken_refs;
 pub mod build_info;
 pub mod export;
 pub mod fingerprint;
@@ -20,10 +21,13 @@ pub mod migrations;
 pub mod model;
 pub mod occupancy;
 pub mod owner;
+pub mod portable;
 pub mod receipt;
+pub mod runtime_advisor;
 pub mod scrub;
 pub mod semantic;
 pub mod settings;
+pub mod slimming;
 pub mod snapshot;
 pub mod uninstall;
 pub mod uninstall_plan;
@@ -44,6 +48,11 @@ pub use backup::{
     RegistryValueRecord, TreeItem, directory_tree_digest, is_valid_backup_id, is_valid_sha256_hex,
     is_valid_stored_path, normalize_backup_targets, render_registry_key_export,
     render_registry_value_export, validate_backup_target, validate_manifest,
+};
+pub use broken_refs::{
+    BrokenRefBackupSnapshot, BrokenRefCandidate, BrokenRefKind, BrokenRefObservation,
+    BrokenRefSweepReport, VolumeDisposition, evaluate_broken_ref_candidates,
+    extract_command_executable, parse_firewall_rule_app_path,
 };
 pub use export::{ExportFormat, export_apps_csv, export_apps_json};
 pub use fingerprint::{
@@ -111,9 +120,18 @@ pub use owner::{
     OwnerMatch, OwnerObservation, OwnerWindow, OwnershipLookup, ParentProcessInfo, PeVersionInfo,
     ShortcutInfo, is_system_host_observation, is_system_host_path, lookup_ownership,
 };
+pub use portable::{
+    PortableAppEntry, is_protected_portable_container, is_safe_portable_child_target,
+    validate_portable_root_registration,
+};
 pub use receipt::{
     CleanupReceipt, CleanupRecoveryReceipt, IrreversibleChange, RemovalState, UninstallReceipt,
     UninstallVerification,
+};
+pub use runtime_advisor::{
+    RUNTIME_STATIC_DISCLAIMER, RuntimeAdvisory, RuntimeAdvisoryStatus, RuntimeFamily,
+    build_runtime_advisories, classify_imported_dll, classify_installed_runtime_name,
+    parse_pe_imported_dlls, parse_runtimeconfig_json,
 };
 pub use scrub::{ScrubContext, scrub_sensitive_text};
 pub use semantic::{
@@ -133,6 +151,7 @@ pub use settings::{
     VERSION_COLUMN_MIN_WIDTH, VisibleColumns, WINDOW_MAX_HEIGHT, WINDOW_MAX_WIDTH,
     WINDOW_MIN_HEIGHT, WINDOW_MIN_WIDTH, WindowPlacement,
 };
+pub use slimming::{SlimmingCandidate, SlimmingPlan, build_slimming_plan};
 pub use snapshot::{
     ChangedFilesystemEntry, ChangedRegistryEntry, FilesystemKind, FilesystemSnapshotEntry,
     RegistryKeyRef, RegistrySnapshotEntry, SnapshotDiff, SnapshotTimestamp, UninstallSnapshot,

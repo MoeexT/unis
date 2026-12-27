@@ -6,6 +6,7 @@
 pub mod appearance;
 pub mod appx;
 pub mod backup;
+pub mod broken_refs;
 pub mod crash;
 pub mod discovery;
 pub mod ecosystems;
@@ -22,10 +23,12 @@ pub mod occupancy;
 pub mod owner;
 pub mod pe_info;
 pub mod picker;
+pub mod portable;
 pub mod process;
 pub mod process_control;
 pub mod registry;
 pub mod resilience;
+pub mod runtime_advisor;
 pub mod self_uninstall;
 pub mod settings;
 pub mod shortcut;
@@ -40,6 +43,10 @@ pub use backup::{
     BackupRunOutcome, BackupStore, DirectDeleteObserver, DirectDeleteOutcome, DirectDeleteProgress,
     DirectDeleteStore, NoopBackupObserver, NoopDirectDeleteObserver, RestorePlan, RestorePlanItem,
     RestoreReport, WindowsBackupStore, backup_root_with, default_backup_root,
+};
+pub use broken_refs::{
+    classify_volume_disposition, load_broken_ref_backup, remove_broken_user_path_entry,
+    save_broken_ref_backup, scan_broken_references,
 };
 pub use crash::{install_crash_handlers, record_crash_summary};
 pub use discovery::{
@@ -84,6 +91,7 @@ pub use occupancy::{OccupancyChecker, OccupancyLimits, WindowsOccupancyChecker};
 pub use owner::{PathObservation, list_owner_windows, observe_path};
 pub use pe_info::{query_parent_process, read_pe_version_info, reveal_in_explorer};
 pub use picker::{WindowPickOutcome, WindowPickerCopy, pick_window_interactive};
+pub use portable::discover_portable_apps;
 pub use process::{
     NoopProcessObserver, ProcessObserver, ProcessRunOutcome, ProcessRunner, ProcessSpec,
     TimeoutDecision, WindowsProcessRunner,
@@ -100,6 +108,7 @@ pub use resilience::{
     GraphicsStartupGuard, SelfHealReport, apply_software_rendering_env,
     recover_stale_runtime_artifacts,
 };
+pub use runtime_advisor::{analyze_installed_runtimes, scan_app_folder_for_runtime_refs};
 pub use self_uninstall::{
     SelfUninstallReport, SelfUninstallTargets, clean_self_data, default_self_uninstall_targets,
     find_inno_uninstaller, installed_inno_uninstaller, launch_inno_uninstaller,

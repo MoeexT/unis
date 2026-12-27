@@ -724,6 +724,63 @@ impl InventoryView {
             }
         }
 
+        if !matches!(app.source, AppSource::Appx { .. }) {
+            any = true;
+            let slim_app = app.clone();
+            block = block.child(
+                h_flex().gap(metrics::SPACE_2).child(
+                    action_button(
+                        "details-slim-cache",
+                        strings.details_slim_cache_action.clone(),
+                        ActionTone::Secondary,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let actions = this.actions.clone();
+                        let target_app = slim_app.clone();
+                        let include_cfg = this.settings.intelligence.slim_include_config_by_default;
+                        let bg = cx.background_executor().spawn(async move {
+                            actions.plan_app_slimming(&target_app, include_cfg)
+                        });
+                        this._flow_task = Some(cx.spawn(async move |this, cx| {
+                            let plan = bg.await;
+                            let _ = this.update(cx, |view, cx| {
+                                let strings = view.locale.strings();
+                                let selected_count = plan.selected_targets().len();
+                                let body = if selected_count == 0 {
+                                    Strings::fill(
+                                        &strings.details_slim_cache_empty,
+                                        &[("app", &plan.app_name)],
+                                    )
+                                } else {
+                                    Strings::fill(
+                                        &strings.details_slim_cache_body,
+                                        &[
+                                            ("count", &selected_count.to_string()),
+                                            ("size", &format_size_bytes(plan.selected_bytes())),
+                                            (
+                                                "protected",
+                                                &plan.protected_user_data_skipped.to_string(),
+                                            ),
+                                        ],
+                                    )
+                                };
+                                view.modal = Some(Modal::Notice {
+                                    tone: NoticeTone::Info,
+                                    title: Strings::fill(
+                                        &strings.details_slim_cache_title,
+                                        &[("app", &plan.app_name)],
+                                    ),
+                                    body,
+                                    show_backups: false,
+                                });
+                                cx.notify();
+                            });
+                        }));
+                    })),
+                ),
+            );
+        }
+
         any.then(|| block.into_any_element())
     }
 

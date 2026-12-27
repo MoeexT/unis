@@ -10,10 +10,10 @@ use unis_app::{
     LeftoverSnapshotSession, RestorePlan, RestoreReport, UninstallObserver, WindowPickerCopy,
 };
 use unis_core::{
-    AppEnrichment, BackupSummary, DiagnosticLogLevel, ExportFormat, ForceRemovalPlan,
-    HighRiskSettings, InstalledApp, JobState, LeftoverTarget, OwnerObservation, OwnerWindow,
-    OwnershipLookup, UiSettings, UninstallMode, UninstallPlan, UninstallReceipt, UninstallResult,
-    UpdateCheckResult, UpdateSettings,
+    AppEnrichment, BackupSummary, BrokenRefSweepReport, DiagnosticLogLevel, ExportFormat,
+    ForceRemovalPlan, HighRiskSettings, InstalledApp, JobState, LeftoverTarget, OwnerObservation,
+    OwnerWindow, OwnershipLookup, RuntimeAdvisory, SlimmingPlan, UiSettings, UninstallMode,
+    UninstallPlan, UninstallReceipt, UninstallResult, UpdateCheckResult, UpdateSettings,
 };
 
 const UNINSTALL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -293,6 +293,25 @@ pub trait AppActions: Send + Sync + 'static {
             channel: settings.channel,
         })
     }
+
+    /// Scan broken references (404 sweeper) read-only.
+    fn scan_broken_refs(
+        &self,
+        _include_firewall: bool,
+        _skip_offline_drives: bool,
+    ) -> BrokenRefSweepReport {
+        BrokenRefSweepReport::default()
+    }
+
+    /// Analyze shared runtimes statically on demand.
+    fn analyze_shared_runtimes(&self, _apps: &[InstalledApp]) -> Vec<RuntimeAdvisory> {
+        Vec::new()
+    }
+
+    /// Build an in-place cache slimming / config reset plan for an app.
+    fn plan_app_slimming(&self, app: &InstalledApp, include_config: bool) -> SlimmingPlan {
+        unis_core::build_slimming_plan(&app.id, &app.name, &[], include_config)
+    }
 }
 
 /// Production actions backed by the Windows platform layer.
@@ -561,6 +580,22 @@ impl AppActions for SystemActions {
 
     fn check_for_updates(&self, settings: &UpdateSettings) -> Result<UpdateCheckResult, String> {
         unis_app::check_for_updates(settings).map_err(|error| error.to_string())
+    }
+
+    fn scan_broken_refs(
+        &self,
+        include_firewall: bool,
+        skip_offline_drives: bool,
+    ) -> BrokenRefSweepReport {
+        unis_app::scan_broken_refs(include_firewall, skip_offline_drives)
+    }
+
+    fn analyze_shared_runtimes(&self, apps: &[InstalledApp]) -> Vec<RuntimeAdvisory> {
+        unis_app::analyze_shared_runtimes(apps)
+    }
+
+    fn plan_app_slimming(&self, app: &InstalledApp, include_config: bool) -> SlimmingPlan {
+        unis_app::plan_app_slimming(app, include_config)
     }
 }
 

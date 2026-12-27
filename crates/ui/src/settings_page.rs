@@ -1462,6 +1462,240 @@ impl InventoryView {
                 tokens,
             ));
         }
+        if matches_query(
+            query,
+            &[
+                &strings.settings_sweep_firewall,
+                &strings.settings_sweep_firewall_hint,
+                "firewall",
+                "404",
+                "sweep",
+                "broken",
+            ],
+        ) {
+            intel_rows.push(l3_row(
+                strings.settings_sweep_firewall.clone(),
+                strings.settings_sweep_firewall_hint.clone(),
+                Switch::new("settings-sweep-firewall")
+                    .checked(intel.sweep_include_firewall_rules)
+                    .accessibility_label(strings.settings_sweep_firewall.clone())
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.settings.intelligence.sweep_include_firewall_rules = *checked;
+                        this.note_settings_changed(cx);
+                    }))
+                    .into_any_element(),
+                tokens,
+            ));
+        }
+        if matches_query(
+            query,
+            &[
+                &strings.settings_sweep_skip_offline,
+                &strings.settings_sweep_skip_offline_hint,
+                "offline",
+                "removable",
+                "usb",
+                "404",
+                "sweep",
+            ],
+        ) {
+            intel_rows.push(l3_row(
+                strings.settings_sweep_skip_offline.clone(),
+                strings.settings_sweep_skip_offline_hint.clone(),
+                Switch::new("settings-sweep-skip-offline")
+                    .checked(intel.sweep_skip_offline_drives)
+                    .accessibility_label(strings.settings_sweep_skip_offline.clone())
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.settings.intelligence.sweep_skip_offline_drives = *checked;
+                        this.note_settings_changed(cx);
+                    }))
+                    .into_any_element(),
+                tokens,
+            ));
+        }
+        if matches_query(
+            query,
+            &[
+                &strings.settings_slim_config,
+                &strings.settings_slim_config_hint,
+                "slim",
+                "cache",
+                "config",
+                "reset",
+            ],
+        ) {
+            intel_rows.push(l3_row(
+                strings.settings_slim_config.clone(),
+                strings.settings_slim_config_hint.clone(),
+                Switch::new("settings-slim-config")
+                    .checked(intel.slim_include_config_by_default)
+                    .accessibility_label(strings.settings_slim_config.clone())
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.settings.intelligence.slim_include_config_by_default = *checked;
+                        this.note_settings_changed(cx);
+                    }))
+                    .into_any_element(),
+                tokens,
+            ));
+        }
+        if matches_query(
+            query,
+            &[
+                &strings.settings_runtime_advisor,
+                &strings.settings_runtime_advisor_hint,
+                "runtime",
+                "vc++",
+                "dotnet",
+                "advisor",
+            ],
+        ) {
+            intel_rows.push(l3_row(
+                strings.settings_runtime_advisor.clone(),
+                strings.settings_runtime_advisor_hint.clone(),
+                Switch::new("settings-runtime-advisor")
+                    .checked(intel.runtime_advisor_enabled)
+                    .accessibility_label(strings.settings_runtime_advisor.clone())
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.settings.intelligence.runtime_advisor_enabled = *checked;
+                        this.note_settings_changed(cx);
+                    }))
+                    .into_any_element(),
+                tokens,
+            ));
+        }
+
+        // On-demand M12 tools: 404 Broken-Reference Sweeper & Shared Runtime Advisor
+        if matches_query(
+            query,
+            &[
+                &strings.settings_sweep_action,
+                &strings.settings_runtimes_action,
+                "sweep",
+                "404",
+                "runtime",
+                "advisor",
+            ],
+        ) {
+            let mut tools_block = v_flex()
+                .w_full()
+                .px(metrics::SPACE_4)
+                .py(metrics::SPACE_3)
+                .gap(metrics::SPACE_2)
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap(metrics::SPACE_2)
+                        .child(
+                            action_button(
+                                "settings-run-sweep",
+                                strings.settings_sweep_action.clone(),
+                                ActionTone::Secondary,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let actions = this.actions.clone();
+                                let include_fw =
+                                    this.settings.intelligence.sweep_include_firewall_rules;
+                                let skip_offline =
+                                    this.settings.intelligence.sweep_skip_offline_drives;
+                                let bg = cx.background_executor().spawn(async move {
+                                    actions.scan_broken_refs(include_fw, skip_offline)
+                                });
+                                this._flow_task = Some(cx.spawn(async move |this, cx| {
+                                    let report = bg.await;
+                                    let _ = this.update(cx, |view, cx| {
+                                        view.sweep_report = Some(report);
+                                        cx.notify();
+                                    });
+                                }));
+                            })),
+                        )
+                        .when(intel.runtime_advisor_enabled, |this| {
+                            this.child(
+                                action_button(
+                                    "settings-run-runtimes",
+                                    strings.settings_runtimes_action.clone(),
+                                    ActionTone::Secondary,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        let actions = this.actions.clone();
+                                        let apps: Vec<_> =
+                                            this.snapshot.as_deref().unwrap_or(&[]).to_vec();
+                                        let bg = cx.background_executor().spawn(async move {
+                                            actions.analyze_shared_runtimes(&apps)
+                                        });
+                                        this._flow_task = Some(cx.spawn(async move |this, cx| {
+                                            let advisories = bg.await;
+                                            let _ = this.update(cx, |view, cx| {
+                                                view.runtime_advisories = Some(advisories);
+                                                cx.notify();
+                                            });
+                                        }));
+                                    },
+                                )),
+                            )
+                        }),
+                );
+
+            if let Some(report) = &self.sweep_report {
+                tools_block = tools_block.child(
+                    div()
+                        .id("settings-sweep-result")
+                        .test_support()
+                        .w_full()
+                        .child(notice_panel(
+                            NoticeTone::Info,
+                            strings.settings_sweep_action.clone(),
+                            Strings::fill(
+                                &strings.settings_sweep_summary,
+                                &[
+                                    ("scanned", &report.scanned_count.to_string()),
+                                    ("broken", &report.broken.len().to_string()),
+                                    (
+                                        "skipped",
+                                        &report.skipped_offline_or_removable.len().to_string(),
+                                    ),
+                                ],
+                            ),
+                            tokens,
+                        )),
+                );
+            }
+
+            if let Some(advisories) = &self.runtime_advisories {
+                let body = if advisories.is_empty() {
+                    strings.settings_runtimes_empty.clone()
+                } else {
+                    let referenced = advisories
+                        .iter()
+                        .filter(|a| a.status == unis_core::RuntimeAdvisoryStatus::ReferencedByApps)
+                        .count();
+                    let unreferenced = advisories.len().saturating_sub(referenced);
+                    Strings::fill(
+                        &strings.settings_runtimes_summary,
+                        &[
+                            ("total", &advisories.len().to_string()),
+                            ("referenced", &referenced.to_string()),
+                            ("unreferenced", &unreferenced.to_string()),
+                        ],
+                    )
+                };
+                tools_block = tools_block.child(
+                    div()
+                        .id("settings-runtimes-result")
+                        .test_support()
+                        .w_full()
+                        .child(notice_panel(
+                            NoticeTone::Info,
+                            strings.settings_runtimes_action.clone(),
+                            body,
+                            tokens,
+                        )),
+                );
+            }
+
+            intel_rows.push(tools_block.into_any_element());
+        }
         if let Some(card) = l2_card_group(
             strings.settings_group_intelligence.clone(),
             intel_rows,
@@ -1762,21 +1996,51 @@ impl InventoryView {
                 "folder",
             ],
         ) {
-            let summary = if self.settings.portable_roots.is_empty() {
-                strings.settings_portable_empty.clone()
+            let mut list = v_flex().w_full().gap(metrics::SPACE_2);
+            if self.settings.portable_roots.is_empty() {
+                list = list.child(
+                    div()
+                        .text_size(metrics::FONT_XS)
+                        .text_color(tokens.text_muted)
+                        .child(strings.settings_portable_empty.clone()),
+                );
             } else {
-                self.settings.portable_roots.join("; ")
-            };
-            portable_rows.push(l3_row(
+                for (idx, root) in self.settings.portable_roots.iter().enumerate() {
+                    list = list.child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap(metrics::SPACE_2)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(metrics::FONT_XS)
+                                    .font_family("Consolas")
+                                    .text_color(tokens.text)
+                                    .child(root.clone()),
+                            )
+                            .child(
+                                Button::new(format!("settings-portable-remove-{idx}"))
+                                    .secondary()
+                                    .xsmall()
+                                    .label(strings.settings_portable_remove.clone())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if idx < this.settings.portable_roots.len() {
+                                            this.settings.portable_roots.remove(idx);
+                                            this.note_settings_changed(cx);
+                                        }
+                                    })),
+                            ),
+                    );
+                }
+            }
+            portable_rows.push(l3_stacked_row(
                 strings.settings_portable_roots.clone(),
                 strings.settings_portable_roots_hint.clone(),
-                div()
-                    .max_w(px(260.))
-                    .truncate()
-                    .text_size(metrics::FONT_XS)
-                    .text_color(tokens.text_muted)
-                    .child(summary)
-                    .into_any_element(),
+                list.into_any_element(),
                 tokens,
             ));
         }

@@ -207,6 +207,58 @@ pub enum Command {
     },
     /// Run an on-demand, read-only local MCP (Model Context Protocol) server over stdio.
     Mcp,
+    /// Scan for broken references (dead PATH entries, Shell verbs, URL protocols, Firewall rules).
+    Sweep {
+        /// Also inspect Windows Firewall rules pointing to missing executables.
+        #[arg(long)]
+        include_firewall: bool,
+        /// Include offline/removable drives instead of skipping them.
+        #[arg(long)]
+        include_offline_drives: bool,
+        /// Show broken references without modifying anything.
+        #[arg(long, default_value_t = true)]
+        dry_run: bool,
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Preview in-place cache/log slimming or opt-in config reset without uninstalling an app.
+    Slim {
+        /// Application id or exact name.
+        target: String,
+        /// Also include configuration files (never selects user data or saves).
+        #[arg(long)]
+        include_config: bool,
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage user-registered portable app directories and scan child portable tools.
+    Portable {
+        #[command(subcommand)]
+        action: PortableAction,
+        /// Print machine-readable JSON.
+        #[arg(long, global = true)]
+        json: bool,
+    },
+    /// Analyze shared runtime references (VC++ / .NET / Java) statically across installed apps.
+    Runtimes {
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PortableAction {
+    /// List registered portable-tool container roots.
+    List,
+    /// Register a portable-tool directory (container root is strictly protected from deletion).
+    Add { path: String },
+    /// Unregister a portable-tool directory.
+    Remove { path: String },
+    /// Scan top-level portable applications inside all registered directories.
+    Scan,
 }
 
 #[derive(Debug, Subcommand)]
@@ -267,6 +319,26 @@ trait CliBackend {
         settings: &unis_core::UpdateSettings,
     ) -> Result<unis_core::UpdateCheckResult, AppError> {
         unis_app::check_for_updates(settings)
+    }
+
+    fn scan_broken_refs(
+        &self,
+        include_firewall: bool,
+        skip_offline_drives: bool,
+    ) -> unis_core::BrokenRefSweepReport {
+        unis_app::scan_broken_refs(include_firewall, skip_offline_drives)
+    }
+
+    fn plan_app_slimming(
+        &self,
+        app: &InstalledApp,
+        include_config: bool,
+    ) -> unis_core::SlimmingPlan {
+        unis_app::plan_app_slimming(app, include_config)
+    }
+
+    fn analyze_shared_runtimes(&self, apps: &[InstalledApp]) -> Vec<unis_core::RuntimeAdvisory> {
+        unis_app::analyze_shared_runtimes(apps)
     }
 
     fn scan(&self, target: &str) -> Result<LeftoverPreviewSession, AppError>;
@@ -1002,6 +1074,147 @@ fn run_cli(cli: Cli, backend: &dyn CliBackend, io: &mut CliIo<'_>) -> anyhow::Re
             }
             let adapter = CliMcpAdapter(backend);
             mcp::serve_stdio(&mut *io.input, &mut *io.output, &adapter)?;
+            Ok(0)
+        }
+        Command::Sweep {
+            include_firewall,
+            include_offline_drives,
+            dry_run: _,
+            json,
+        } => {
+            let report = backend.scan_broken_refs(include_firewall, !include_offline_drives);
+            if json {
+                serde_json::to_writer_pretty(&mut *io.output, &report)?;
+                writeln!(io.output)?;
+            } else {
+                writeln!(
+                    io.output,
+                    "Scanned {} reference(s): {} broken on fixed local drives, {} skipped on removable/offline drives.",
+                    report.scanned_count,
+                    report.broken.len(),
+                    report.skipped_offline_or_removable.len()
+                )?;
+                for item in &report.broken {
+                    writeln!(
+                        io.output,
+                        "  [{:?}] {} -> {} ({})",
+                        item.kind, item.source_location, item.target_path, item.note
+                    )?;
+                }
+            }
+            Ok(0)
+        }
+        Command::Slim {
+            target,
+            include_config,
+            json,
+        } => {
+            let apps = backend.list_installed()?;
+            let app = resolve_target(&apps, &target)?;
+            let plan = backend.plan_app_slimming(app, include_config);
+            if json {
+                serde_json::to_writer_pretty(&mut *io.output, &plan)?;
+                writeln!(io.output)?;
+            } else {
+                writeln!(
+                    io.output,
+                    "Slimming plan for {}: {} selected target(s) ({} bytes), {} protected user-data path(s) skipped (backup on by default).",
+                    plan.app_name,
+                    plan.selected_targets().len(),
+                    plan.selected_bytes(),
+                    plan.protected_user_data_skipped
+                )?;
+            }
+            Ok(0)
+        }
+        Command::Portable { action, json } => {
+            let mut settings = unis_app::load_ui_settings().unwrap_or_default();
+            match action {
+                PortableAction::List => {
+                    if json {
+                        serde_json::to_writer_pretty(&mut *io.output, &settings.portable_roots)?;
+                        writeln!(io.output)?;
+                    } else if settings.portable_roots.is_empty() {
+                        writeln!(io.output, "No portable directories registered.")?;
+                    } else {
+                        for root in &settings.portable_roots {
+                            writeln!(io.output, "{root}")?;
+                        }
+                    }
+                }
+                PortableAction::Add { path } => {
+                    let registered = unis_app::register_portable_root(&mut settings, &path)
+                        .map_err(|msg| anyhow::anyhow!(msg))?;
+                    let _ = unis_app::save_ui_settings(&settings);
+                    if json {
+                        serde_json::to_writer_pretty(
+                            &mut *io.output,
+                            &serde_json::json!({ "added": registered, "roots": settings.portable_roots }),
+                        )?;
+                        writeln!(io.output)?;
+                    } else {
+                        writeln!(
+                            io.output,
+                            "Registered portable root: {registered} (container root is protected from deletion)."
+                        )?;
+                    }
+                }
+                PortableAction::Remove { path } => {
+                    let before = settings.portable_roots.len();
+                    settings
+                        .portable_roots
+                        .retain(|r| !r.eq_ignore_ascii_case(path.trim()));
+                    let _ = unis_app::save_ui_settings(&settings);
+                    if json {
+                        serde_json::to_writer_pretty(
+                            &mut *io.output,
+                            &serde_json::json!({ "removed": before.saturating_sub(settings.portable_roots.len()), "roots": settings.portable_roots }),
+                        )?;
+                        writeln!(io.output)?;
+                    } else {
+                        writeln!(io.output, "Removed portable root matching {path}.")?;
+                    }
+                }
+                PortableAction::Scan => {
+                    let apps =
+                        unis_app::discover_registered_portable_apps(&settings.portable_roots);
+                    if json {
+                        serde_json::to_writer_pretty(&mut *io.output, &apps)?;
+                        writeln!(io.output)?;
+                    } else if apps.is_empty() {
+                        writeln!(io.output, "No portable applications discovered.")?;
+                    } else {
+                        for entry in &apps {
+                            writeln!(io.output, "{} ({})", entry.name, entry.app_folder.display())?;
+                        }
+                    }
+                }
+            }
+            Ok(0)
+        }
+        Command::Runtimes { json } => {
+            let apps = backend.list_installed()?;
+            let advisories = backend.analyze_shared_runtimes(&apps);
+            if json {
+                serde_json::to_writer_pretty(&mut *io.output, &advisories)?;
+                writeln!(io.output)?;
+            } else if advisories.is_empty() {
+                writeln!(io.output, "No shared runtime packages detected.")?;
+            } else {
+                for adv in &advisories {
+                    writeln!(
+                        io.output,
+                        "[{}] {} — {}",
+                        match adv.status {
+                            unis_core::RuntimeAdvisoryStatus::ReferencedByApps => "REFERENCED",
+                            unis_core::RuntimeAdvisoryStatus::NoStaticReferenceFound =>
+                                "NO STATIC REF",
+                        },
+                        adv.runtime_name,
+                        adv.note
+                    )?;
+                }
+            }
             Ok(0)
         }
         Command::History { json } => {
@@ -5184,5 +5397,43 @@ mod tests {
 
         let (bad, _, _) = execute(&["update", "--channel", "invalid"], &backend, "", false);
         assert!(bad.is_err());
+    }
+
+    #[test]
+    fn m12_sweep_slim_and_runtimes_cli_contracts_work_in_json() {
+        let runner = FakeRunner::exited(0);
+        let elevation = FakeElevation {
+            result: Ok(ElevatedRunOutcome::Exited { exit_code: 0 }),
+            calls: RefCell::new(Vec::new()),
+        };
+        let mut desktop = app(InstallScope::CurrentUser);
+        desktop.name = "Contoso Studio".to_string();
+        let backend = FakeBackend {
+            apps: vec![desktop],
+            runner: &runner,
+            elevation: &elevation,
+        };
+
+        let (code, output, _) = execute(&["sweep", "--dry-run", "--json"], &backend, "", false);
+        assert_eq!(code.expect("sweep exit"), 0);
+        let parsed: serde_json::Value = serde_json::from_str(&output).expect("sweep json");
+        assert!(parsed.get("broken").is_some());
+
+        let (code, output, _) = execute(
+            &["slim", "Contoso Studio", "--include-config", "--json"],
+            &backend,
+            "",
+            false,
+        );
+        assert_eq!(code.expect("slim exit"), 0);
+        let parsed: serde_json::Value = serde_json::from_str(&output).expect("slim json");
+        assert_eq!(parsed["app_name"], "Contoso Studio");
+        assert_eq!(parsed["backup_by_default"], true);
+        assert_eq!(parsed["include_config"], true);
+
+        let (code, output, _) = execute(&["runtimes", "--json"], &backend, "", false);
+        assert_eq!(code.expect("runtimes exit"), 0);
+        let parsed: serde_json::Value = serde_json::from_str(&output).expect("runtimes json");
+        assert!(parsed.is_array());
     }
 }

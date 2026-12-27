@@ -10570,3 +10570,81 @@ fn m10_update_check_and_traditional_chinese_locale_switching_work(cx: &mut TestA
         Some(AppLanguage::ZhTw)
     );
 }
+
+#[gpui_kit::test]
+fn m12_sweep_runtimes_portable_and_cache_slimming_flows_work(cx: &mut TestAppContext) {
+    let backend = Arc::new(MemorySettingsBackend::with_settings(UiSettings {
+        portable_roots: vec![r"D:\PortableTools".to_string()],
+        ..UiSettings::default()
+    }));
+    let (view, cx) = open_view_with_settings(
+        cx,
+        FakeSource::ok(fixture_apps()),
+        Arc::new(FakeActions::new()),
+        Locale::En,
+        backend.clone(),
+    );
+
+    // 1. Details pane shows Slim cache button and opens preview notice.
+    cx.update(|window, cx| {
+        assert!(window.try_find("details-slim-cache").is_some());
+        window.click("details-slim-cache", cx);
+        window.render_frame(cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("modal-ok").is_some());
+        window.click("modal-ok", cx);
+        window.render_frame(cx);
+    });
+
+    // 2. Settings search filters to M12 404 sweeper controls and triggers on-demand sweep.
+    cx.update(|window, cx| {
+        window.click("nav-settings", cx);
+        window.render_frame(cx);
+        view.update(cx, |v, cx| {
+            v.settings_search
+                .update(cx, |s, cx| s.set_value("404", window, cx));
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("settings-sweep-firewall").is_some());
+        assert!(window.try_find("settings-sweep-skip-offline").is_some());
+        window.click("settings-sweep-firewall", cx);
+        window.click("settings-run-sweep", cx);
+        window.render_frame(cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("settings-sweep-result").is_some());
+        view.update(cx, |v, cx| {
+            v.settings_search
+                .update(cx, |s, cx| s.set_value("runtime", window, cx));
+        });
+        window.render_frame(cx);
+        window.click("settings-run-runtimes", cx);
+        window.render_frame(cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("settings-runtimes-result").is_some());
+    });
+
+    // 3. Settings search filters to registered portable root and removes it cleanly.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.settings_search
+                .update(cx, |s, cx| s.set_value("portable", window, cx));
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("settings-portable-remove-0").is_some());
+        window.click("settings-portable-remove-0", cx);
+        window.render_frame(cx);
+    });
+    cx.run_until_parked();
+    let saved = backend.last_saved().expect("saved settings");
+    assert!(saved.intelligence.sweep_include_firewall_rules);
+    assert!(saved.portable_roots.is_empty());
+}

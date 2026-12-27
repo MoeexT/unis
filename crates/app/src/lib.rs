@@ -12,6 +12,7 @@ pub mod icons;
 pub mod integration;
 pub mod inventory;
 pub mod leftover;
+pub mod m12;
 pub mod m8;
 pub mod occupancy;
 pub mod owner;
@@ -82,6 +83,10 @@ pub use m8::{
     remove_appx_package_verified_with, resolve_custom_rules_path,
     schedule_delete_on_reboot_checked, terminate_locking_process_checked,
     uninstaller_executable_path,
+};
+pub use m12::{
+    analyze_shared_runtimes, backup_broken_refs, discover_registered_portable_apps,
+    plan_app_slimming, register_portable_root, scan_broken_refs,
 };
 pub use occupancy::{
     check_occupancy, check_occupancy_with, check_selected_occupancy, check_selected_occupancy_with,

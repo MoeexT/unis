@@ -249,6 +249,10 @@ pub struct IntelligenceSettings {
     pub reappearance_alerts: bool,
     pub install_cohort_hints: bool,
     pub dismissed_reappearances: Vec<String>,
+    pub sweep_include_firewall_rules: bool,
+    pub sweep_skip_offline_drives: bool,
+    pub slim_include_config_by_default: bool,
+    pub runtime_advisor_enabled: bool,
 }
 
 impl Default for IntelligenceSettings {
@@ -260,6 +264,10 @@ impl Default for IntelligenceSettings {
             reappearance_alerts: true,
             install_cohort_hints: true,
             dismissed_reappearances: Vec::new(),
+            sweep_include_firewall_rules: false,
+            sweep_skip_offline_drives: true,
+            slim_include_config_by_default: false,
+            runtime_advisor_enabled: true,
         }
     }
 }
