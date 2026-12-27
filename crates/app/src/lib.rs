@@ -19,6 +19,7 @@ pub mod receipt;
 pub mod self_uninstall;
 pub mod settings;
 pub mod uninstall;
+pub mod updater;
 
 pub use appx::open_appx_management;
 pub use backup::{
@@ -106,6 +107,7 @@ pub use unis_platform::{
     InstanceGuard, SingleInstanceOutcome, acquire_single_instance, attach_parent_console,
     has_redirection_guard, local_utc_offset_seconds, relaunch_without_redirection_guard, unix_now,
 };
+pub use updater::{check_for_updates, check_for_updates_with, settle_startup_update_state};
 
 /// Errors surfaced by application use cases.
 #[derive(Debug, thiserror::Error)]

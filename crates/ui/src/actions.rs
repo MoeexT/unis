@@ -13,6 +13,7 @@ use unis_core::{
     AppEnrichment, BackupSummary, DiagnosticLogLevel, ExportFormat, ForceRemovalPlan,
     HighRiskSettings, InstalledApp, JobState, LeftoverTarget, OwnerObservation, OwnerWindow,
     OwnershipLookup, UiSettings, UninstallMode, UninstallPlan, UninstallReceipt, UninstallResult,
+    UpdateCheckResult, UpdateSettings,
 };
 
 const UNINSTALL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -284,6 +285,14 @@ pub trait AppActions: Send + Sync + 'static {
     fn save_diagnostic_report(&self, _report: &DiagnosticReport) -> Result<PathBuf, String> {
         Err("saving diagnostic report is unavailable".to_string())
     }
+
+    /// Check the configured release channel using cryptographic signature verification.
+    fn check_for_updates(&self, settings: &UpdateSettings) -> Result<UpdateCheckResult, String> {
+        Ok(UpdateCheckResult::UpToDate {
+            current_version: unis_core::build_info::VERSION.to_string(),
+            channel: settings.channel,
+        })
+    }
 }
 
 /// Production actions backed by the Windows platform layer.
@@ -548,6 +557,10 @@ impl AppActions for SystemActions {
 
     fn save_diagnostic_report(&self, report: &DiagnosticReport) -> Result<PathBuf, String> {
         unis_app::save_diagnostic_report(report).map_err(|error| error.to_string())
+    }
+
+    fn check_for_updates(&self, settings: &UpdateSettings) -> Result<UpdateCheckResult, String> {
+        unis_app::check_for_updates(settings).map_err(|error| error.to_string())
     }
 }
 

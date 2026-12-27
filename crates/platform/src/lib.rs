@@ -32,6 +32,7 @@ pub mod shortcut;
 pub mod sizing;
 pub mod snapshot;
 pub mod time;
+pub mod updater;
 pub mod verification;
 
 pub use backup::{
@@ -114,6 +115,10 @@ pub use snapshot::{
     SnapshotSource, WindowsSnapshotSource,
 };
 pub use time::{local_utc_offset_seconds, unix_now};
+pub use updater::{
+    RingEd25519Verifier, UpdateTransport, WinHttpUpdateTransport, apply_atomic_update_swap,
+    fetch_manifest_bytes, settle_pending_update,
+};
 pub use verification::{InstallationProbe, WindowsInstallationProbe};
 
 /// Whether this build targets Windows.

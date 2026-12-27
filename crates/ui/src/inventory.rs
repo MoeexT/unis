@@ -257,6 +257,8 @@ pub struct InventoryView {
     pub(crate) about_whats_new_open: bool,
     pub(crate) about_licenses_open: bool,
     pub(crate) diagnostic_preview: Option<unis_app::DiagnosticReport>,
+    pub(crate) checking_updates: bool,
+    pub(crate) update_status: Option<Result<unis_core::UpdateCheckResult, String>>,
     pub(crate) history: HistoryState,
     history_backend: Arc<dyn HistoryBackend>,
     history_generation: u64,
@@ -959,6 +961,8 @@ impl InventoryView {
             about_whats_new_open: false,
             about_licenses_open: false,
             diagnostic_preview: None,
+            checking_updates: false,
+            update_status: None,
             history: HistoryState::default(),
             history_backend,
             history_generation: 0,
@@ -21054,7 +21058,7 @@ mod headless_tests {
                          Tailspin Tools, and Woodgrove Photos. "
                             .repeat(8)
                     }
-                    Locale::ZhCn => {
+                    Locale::ZhCn | Locale::ZhTw => {
                         "unis 检查了 Contoso 归档、Fabrikam 阅读器、Northwind 笔记和 Tailspin 工具中的待确认项目。"
                             .repeat(8)
                     }
@@ -22965,5 +22969,38 @@ mod headless_tests {
         let report = preview.expect("diagnostic report generated");
         assert!(report.markdown.contains("unis Diagnostic Report"));
         assert!(report.github_issue_url.starts_with("https://github.com/"));
+    }
+
+    #[gpui_kit::test]
+    fn m10_update_check_and_traditional_chinese_locale_switching_work(cx: &mut TestAppContext) {
+        let backend = Arc::new(MemorySettingsBackend::default());
+        let (view, cx) = open_view_with_settings(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            Arc::new(FakeActions::new()),
+            Locale::En,
+            backend.clone(),
+        );
+        cx.update(|window, cx| {
+            window.click("nav-settings", cx);
+            window.render_frame(cx);
+            window.click("settings-language-zh-tw", cx);
+            window.render_frame(cx);
+            window.click("settings-cat-updates", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("settings-check-updates").is_some());
+            window.click("settings-check-updates", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("settings-update-result").is_some());
+        });
+        assert_eq!(view.read_with(cx, |v, _| v.locale), Locale::ZhTw);
+        assert_eq!(
+            backend.last_saved().and_then(|s| s.language),
+            Some(AppLanguage::ZhTw)
+        );
     }
 }

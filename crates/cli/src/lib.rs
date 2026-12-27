@@ -188,6 +188,21 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Check signed release channels for updates (Minisign + anti-downgrade verified).
+    Update {
+        /// Check for available updates without installing.
+        #[arg(long, default_value_t = true)]
+        check: bool,
+        /// Override release channel (stable, rc, or nightly).
+        #[arg(long, value_name = "CHANNEL")]
+        channel: Option<String>,
+        /// Optional HTTPS mirror base URL or proxy (`proxy:http://...`).
+        #[arg(long, value_name = "URL")]
+        mirror_or_proxy: Option<String>,
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -241,6 +256,13 @@ trait CliBackend {
 
     fn discover_ecosystems(&self) -> Vec<unis_app::EcosystemApp> {
         unis_app::discover_ecosystem_apps()
+    }
+
+    fn check_for_updates(
+        &self,
+        settings: &unis_core::UpdateSettings,
+    ) -> Result<unis_core::UpdateCheckResult, AppError> {
+        unis_app::check_for_updates(settings)
     }
 
     fn scan(&self, target: &str) -> Result<LeftoverPreviewSession, AppError>;
@@ -952,6 +974,62 @@ fn run_cli(cli: Cli, backend: &dyn CliBackend, io: &mut CliIo<'_>) -> anyhow::Re
                 writeln!(io.output)?;
             } else {
                 write_history(io.output, &history)?;
+            }
+            Ok(0)
+        }
+        Command::Update {
+            check: _,
+            channel,
+            mirror_or_proxy,
+            json,
+        } => {
+            let mut settings = unis_app::load_ui_settings()
+                .map(|s| s.updates)
+                .unwrap_or_default();
+            if let Some(ch) = channel {
+                settings.channel = match ch.to_ascii_lowercase().as_str() {
+                    "stable" => unis_core::UpdateChannel::Stable,
+                    "rc" => unis_core::UpdateChannel::Rc,
+                    "nightly" => unis_core::UpdateChannel::Nightly,
+                    other => {
+                        bail!("unknown update channel '{other}' (expected stable, rc, or nightly)")
+                    }
+                };
+            }
+            if let Some(m) = mirror_or_proxy {
+                settings.mirror_or_proxy = Some(m);
+            }
+            let result = backend.check_for_updates(&settings)?;
+            if json {
+                serde_json::to_writer_pretty(&mut *io.output, &result)?;
+                writeln!(io.output)?;
+            } else {
+                match &result {
+                    unis_core::UpdateCheckResult::UpToDate {
+                        current_version,
+                        channel,
+                    } => {
+                        writeln!(
+                            io.output,
+                            "unis {current_version} is up to date ({} channel).",
+                            unis_core::channel_slug(*channel)
+                        )?;
+                    }
+                    unis_core::UpdateCheckResult::UpdateAvailable {
+                        current_version,
+                        manifest,
+                        ..
+                    } => {
+                        writeln!(
+                            io.output,
+                            "Update available: {} -> {} ({} channel, signature verified)",
+                            current_version,
+                            manifest.version,
+                            unis_core::channel_slug(manifest.channel)
+                        )?;
+                        writeln!(io.output, "{}", manifest.release_notes)?;
+                    }
+                }
             }
             Ok(0)
         }
@@ -4998,5 +5076,76 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&output).expect("appx json");
         assert_eq!(parsed["dry_run"], true);
         assert_eq!(parsed["appx_full_name"], "Contoso.Notes_1.0.0.0_x64__abc");
+    }
+
+    #[test]
+    fn update_command_outputs_verified_json_and_rejects_bad_channel() {
+        struct UpdateFakeBackend<'a> {
+            runner: &'a FakeRunner,
+            elevation: &'a FakeElevation,
+        }
+        impl CliBackend for UpdateFakeBackend<'_> {
+            fn list_installed(&self) -> Result<Vec<InstalledApp>, AppError> {
+                Ok(Vec::new())
+            }
+            fn runner(&self) -> &dyn ProcessRunner {
+                self.runner
+            }
+            fn elevation(&self) -> &dyn ElevationBroker {
+                self.elevation
+            }
+            fn scan(&self, _target: &str) -> Result<LeftoverPreviewSession, AppError> {
+                Err(AppError::Platform(PlatformError::Unsupported))
+            }
+            fn clean(
+                &self,
+                _session: &LeftoverPreviewSession,
+                _mode: CleanupMode,
+            ) -> Result<CleanupOutcome, AppError> {
+                Err(AppError::Platform(PlatformError::Unsupported))
+            }
+            fn prepare_restore(&self, _backup_id: &str) -> Result<RestorePlan, AppError> {
+                Err(AppError::Platform(PlatformError::Unsupported))
+            }
+            fn restore(
+                &self,
+                _backup_id: &str,
+                _overwrite_existing: bool,
+            ) -> Result<RestoreReport, AppError> {
+                Err(AppError::Platform(PlatformError::Unsupported))
+            }
+            fn check_for_updates(
+                &self,
+                settings: &unis_core::UpdateSettings,
+            ) -> Result<unis_core::UpdateCheckResult, AppError> {
+                Ok(unis_core::UpdateCheckResult::UpToDate {
+                    current_version: "0.1.0".to_string(),
+                    channel: settings.channel,
+                })
+            }
+        }
+
+        let runner = FakeRunner::exited(0);
+        let elevation = FakeElevation {
+            result: Ok(ElevatedRunOutcome::Exited { exit_code: 0 }),
+            calls: RefCell::new(Vec::new()),
+        };
+        let backend = UpdateFakeBackend {
+            runner: &runner,
+            elevation: &elevation,
+        };
+        let (code, output, _) = execute(
+            &["update", "--check", "--channel", "rc", "--json"],
+            &backend,
+            "",
+            false,
+        );
+        assert_eq!(code.expect("update exit"), 0);
+        let parsed: serde_json::Value = serde_json::from_str(&output).expect("update json");
+        assert_eq!(parsed["status"], "up-to-date");
+        assert_eq!(parsed["channel"], "rc");
+
+        let (bad, _, _) = execute(&["update", "--channel", "invalid"], &backend, "", false);
+        assert!(bad.is_err());
     }
 }

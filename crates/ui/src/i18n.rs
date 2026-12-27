@@ -8,6 +8,9 @@ use unis_core::AppLanguage;
 static ZH_CN: LazyLock<Strings> = LazyLock::new(|| {
     Strings::parse(include_str!("../../../locales/zh-CN.json")).expect("zh-CN locale is valid")
 });
+static ZH_TW: LazyLock<Strings> = LazyLock::new(|| {
+    Strings::parse(include_str!("../../../locales/zh-TW.json")).expect("zh-TW locale is valid")
+});
 static EN: LazyLock<Strings> = LazyLock::new(|| {
     Strings::parse(include_str!("../../../locales/en.json")).expect("en locale is valid")
 });
@@ -17,26 +20,34 @@ static EN: LazyLock<Strings> = LazyLock::new(|| {
 pub enum Locale {
     #[default]
     ZhCn,
+    ZhTw,
     En,
 }
 
 impl Locale {
     /// Every locale shipped with the application.
-    pub const ALL: [Locale; 2] = [Locale::ZhCn, Locale::En];
+    pub const ALL: [Locale; 3] = [Locale::ZhCn, Locale::ZhTw, Locale::En];
 
     /// BCP 47 tag for the locale, also accepted by `UNIS_LANG`.
     pub fn code(self) -> &'static str {
         match self {
             Locale::ZhCn => "zh-CN",
+            Locale::ZhTw => "zh-TW",
             Locale::En => "en",
         }
     }
 
-    /// Parse a language tag or a loose prefix such as `en-US` or `zh-Hans`.
+    /// Parse a language tag or a loose prefix such as `en-US`, `zh-Hant`, or `zh-Hans`.
     pub fn parse(value: &str) -> Option<Self> {
         let normalized = value.trim().to_ascii_lowercase();
         if normalized.starts_with("en") {
             Some(Locale::En)
+        } else if normalized.starts_with("zh-tw")
+            || normalized.starts_with("zh-hk")
+            || normalized.starts_with("zh-mo")
+            || normalized.starts_with("zh-hant")
+        {
+            Some(Locale::ZhTw)
         } else if normalized.starts_with("zh") {
             Some(Locale::ZhCn)
         } else {
@@ -52,10 +63,10 @@ impl Locale {
             .unwrap_or(Locale::ZhCn)
     }
 
-    /// The other supported locale.
+    /// Toggle between Chinese and English for quick toolbar switching.
     pub fn toggled(self) -> Self {
         match self {
-            Locale::ZhCn => Locale::En,
+            Locale::ZhCn | Locale::ZhTw => Locale::En,
             Locale::En => Locale::ZhCn,
         }
     }
@@ -64,6 +75,7 @@ impl Locale {
     pub fn strings(self) -> &'static Strings {
         match self {
             Locale::ZhCn => &ZH_CN,
+            Locale::ZhTw => &ZH_TW,
             Locale::En => &EN,
         }
     }
@@ -72,7 +84,8 @@ impl Locale {
 impl From<AppLanguage> for Locale {
     fn from(language: AppLanguage) -> Self {
         match language {
-            AppLanguage::ZhCn | AppLanguage::ZhTw => Locale::ZhCn,
+            AppLanguage::ZhCn => Locale::ZhCn,
+            AppLanguage::ZhTw => Locale::ZhTw,
             AppLanguage::En => Locale::En,
         }
     }
@@ -82,6 +95,7 @@ impl From<Locale> for AppLanguage {
     fn from(locale: Locale) -> Self {
         match locale {
             Locale::ZhCn => AppLanguage::ZhCn,
+            Locale::ZhTw => AppLanguage::ZhTw,
             Locale::En => AppLanguage::En,
         }
     }
@@ -867,6 +881,17 @@ pub struct Strings {
     pub settings_diag_save_failed_title: String,
     pub settings_diag_save_failed_body: String,
     pub settings_diag_issue_hint: String,
+    pub language_zh_tw: String,
+    pub settings_update_check_title: String,
+    pub settings_update_check_hint: String,
+    pub settings_update_check_action: String,
+    pub settings_update_checking: String,
+    pub settings_update_uptodate: String,
+    pub settings_update_available: String,
+    pub settings_update_failed: String,
+    pub settings_update_mirror_title: String,
+    pub settings_update_mirror_hint: String,
+    pub settings_update_mirror_none: String,
 }
 
 impl Strings {
@@ -883,36 +908,80 @@ impl Strings {
         }
         text
     }
+
+    /// Count-aware pluralization helper (replaces `item(s)` / `backup(s)` style templates).
+    pub fn plural<'a>(count: usize, singular: &'a str, plural: &'a str) -> &'a str {
+        if count == 1 { singular } else { plural }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use super::*;
 
-    fn keys(json: &str) -> BTreeSet<String> {
+    fn catalog_map(json: &str) -> BTreeMap<String, String> {
         let value: serde_json::Value = serde_json::from_str(json).expect("valid JSON");
         value
             .as_object()
             .expect("catalog is an object")
-            .keys()
-            .cloned()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.as_str().expect("string entry").to_string()))
             .collect()
     }
 
+    fn extract_placeholders(text: &str) -> BTreeSet<String> {
+        let mut placeholders = BTreeSet::new();
+        let bytes = text.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'{'
+                && let Some(end) = text[i + 1..].find('}')
+            {
+                let inner = &text[i + 1..i + 1 + end];
+                if !inner.is_empty()
+                    && inner
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    placeholders.insert(inner.to_string());
+                }
+                i = i + 2 + end;
+                continue;
+            }
+            i += 1;
+        }
+        placeholders
+    }
+
     #[test]
-    fn locales_have_the_same_non_empty_keys() {
-        let zh = include_str!("../../../locales/zh-CN.json");
-        let en = include_str!("../../../locales/en.json");
-        assert_eq!(keys(zh), keys(en));
-        for (locale, raw) in [(Locale::ZhCn, zh), (Locale::En, en)] {
-            let value: serde_json::Value = serde_json::from_str(raw).expect("valid JSON");
-            for (key, entry) in value.as_object().expect("catalog is an object") {
-                let text = entry.as_str().expect("catalog entries are strings");
+    fn locales_have_the_same_non_empty_keys_and_matching_placeholders() {
+        let zh_cn = catalog_map(include_str!("../../../locales/zh-CN.json"));
+        let zh_tw = catalog_map(include_str!("../../../locales/zh-TW.json"));
+        let en = catalog_map(include_str!("../../../locales/en.json"));
+
+        let en_keys: BTreeSet<&String> = en.keys().collect();
+        let zh_cn_keys: BTreeSet<&String> = zh_cn.keys().collect();
+        let zh_tw_keys: BTreeSet<&String> = zh_tw.keys().collect();
+        assert_eq!(en_keys, zh_cn_keys, "en vs zh-CN key mismatch");
+        assert_eq!(en_keys, zh_tw_keys, "en vs zh-TW key mismatch");
+
+        for (locale, map) in [
+            (Locale::ZhCn, &zh_cn),
+            (Locale::ZhTw, &zh_tw),
+            (Locale::En, &en),
+        ] {
+            for (key, text) in map {
                 assert!(
                     !text.trim().is_empty(),
                     "{key} is empty for {}",
+                    locale.code()
+                );
+                assert_eq!(
+                    extract_placeholders(text),
+                    extract_placeholders(&en[key]),
+                    "placeholder mismatch for key '{key}' in {}",
                     locale.code()
                 );
             }
@@ -920,23 +989,31 @@ mod tests {
     }
 
     #[test]
-    fn templates_replace_every_placeholder() {
+    fn templates_and_plural_helper_work() {
         let filled = Strings::fill(
             "{shown} / {total} items",
             &[("shown", "3"), ("total", "12")],
         );
         assert_eq!(filled, "3 / 12 items");
+        assert_eq!(Strings::plural(1, "1 backup", "2 backups"), "1 backup");
+        assert_eq!(Strings::plural(0, "1 backup", "0 backups"), "0 backups");
+        assert_eq!(Strings::plural(3, "1 backup", "3 backups"), "3 backups");
     }
 
     #[test]
     fn parses_language_tags() {
         assert_eq!(Locale::parse("zh-CN"), Some(Locale::ZhCn));
         assert_eq!(Locale::parse("zh-Hans"), Some(Locale::ZhCn));
+        assert_eq!(Locale::parse("zh-TW"), Some(Locale::ZhTw));
+        assert_eq!(Locale::parse("zh-Hant"), Some(Locale::ZhTw));
         assert_eq!(Locale::parse("en-US"), Some(Locale::En));
         assert_eq!(Locale::parse("fr"), None);
         assert_eq!(Locale::ZhCn.toggled(), Locale::En);
+        assert_eq!(Locale::ZhTw.toggled(), Locale::En);
         assert_eq!(Locale::En.toggled(), Locale::ZhCn);
         assert_eq!(Locale::from(AppLanguage::En), Locale::En);
+        assert_eq!(Locale::from(AppLanguage::ZhTw), Locale::ZhTw);
         assert_eq!(AppLanguage::from(Locale::ZhCn), AppLanguage::ZhCn);
+        assert_eq!(AppLanguage::from(Locale::ZhTw), AppLanguage::ZhTw);
     }
 }

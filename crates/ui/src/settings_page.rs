@@ -688,6 +688,14 @@ impl InventoryView {
                         })),
                 )
                 .child(
+                    Radio::new("settings-language-zh-tw")
+                        .label(strings.language_zh_tw.clone())
+                        .checked(self.locale == Locale::ZhTw)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.set_language_preference(AppLanguage::ZhTw, window, cx);
+                        })),
+                )
+                .child(
                     Radio::new("settings-language-en")
                         .label(strings.language_en.clone())
                         .checked(self.locale == Locale::En)
@@ -1863,6 +1871,123 @@ impl InventoryView {
                 chips.into_any_element(),
                 tokens,
             ));
+        }
+        if matches_query(
+            query,
+            &[
+                &strings.settings_update_mirror_title,
+                &strings.settings_update_mirror_hint,
+                "mirror",
+                "proxy",
+                "http",
+            ],
+        ) {
+            let value_label = self
+                .settings
+                .updates
+                .mirror_or_proxy
+                .clone()
+                .unwrap_or_else(|| strings.settings_update_mirror_none.clone());
+            upd_rows.push(l3_row(
+                strings.settings_update_mirror_title.clone(),
+                strings.settings_update_mirror_hint.clone(),
+                div()
+                    .text_size(metrics::FONT_XS)
+                    .font_family("Consolas")
+                    .text_color(tokens.text_muted)
+                    .child(value_label)
+                    .into_any_element(),
+                tokens,
+            ));
+        }
+        if matches_query(
+            query,
+            &[
+                &strings.settings_update_check_title,
+                &strings.settings_update_check_hint,
+                &strings.settings_update_check_action,
+                "check",
+                "update",
+                "minisign",
+                "verify",
+            ],
+        ) {
+            let mut check_block = v_flex().w_full().gap(metrics::SPACE_2).child(l3_row(
+                strings.settings_update_check_title.clone(),
+                strings.settings_update_check_hint.clone(),
+                action_button(
+                    "settings-check-updates",
+                    if self.checking_updates {
+                        strings.settings_update_checking.clone()
+                    } else {
+                        strings.settings_update_check_action.clone()
+                    },
+                    ActionTone::Secondary,
+                )
+                .disabled(self.checking_updates)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.checking_updates = true;
+                    this.update_status = None;
+                    cx.notify();
+                    let actions = this.actions.clone();
+                    let update_settings = this.settings.updates.clone();
+                    let bg = cx
+                        .background_executor()
+                        .spawn(async move { actions.check_for_updates(&update_settings) });
+                    this._flow_task = Some(cx.spawn(async move |this, cx| {
+                        let res = bg.await;
+                        let _ = this.update(cx, |view, cx| {
+                            view.checking_updates = false;
+                            view.update_status = Some(res);
+                            cx.notify();
+                        });
+                    }));
+                }))
+                .into_any_element(),
+                tokens,
+            ));
+
+            if let Some(status) = &self.update_status {
+                let (tone, heading, body) = match status {
+                    Ok(unis_core::UpdateCheckResult::UpToDate {
+                        current_version,
+                        channel,
+                    }) => (
+                        NoticeTone::Success,
+                        strings.settings_update_check_title.clone(),
+                        Strings::fill(
+                            &strings.settings_update_uptodate,
+                            &[
+                                ("version", current_version),
+                                ("channel", unis_core::channel_slug(*channel)),
+                            ],
+                        ),
+                    ),
+                    Ok(unis_core::UpdateCheckResult::UpdateAvailable { manifest, .. }) => (
+                        NoticeTone::Info,
+                        Strings::fill(
+                            &strings.settings_update_available,
+                            &[("version", &manifest.version)],
+                        ),
+                        manifest.release_notes.clone(),
+                    ),
+                    Err(detail) => (
+                        NoticeTone::Warning,
+                        strings.settings_update_check_title.clone(),
+                        Strings::fill(&strings.settings_update_failed, &[("detail", detail)]),
+                    ),
+                };
+                check_block = check_block.child(
+                    div()
+                        .id("settings-update-result")
+                        .test_support()
+                        .w_full()
+                        .px(metrics::SPACE_4)
+                        .pb(metrics::SPACE_3)
+                        .child(notice_panel(tone, heading, body, tokens)),
+                );
+            }
+            upd_rows.push(check_block.into_any_element());
         }
         if let Some(card) = l2_card_group(strings.settings_group_updates.clone(), upd_rows, tokens)
         {

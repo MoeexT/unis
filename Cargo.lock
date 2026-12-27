@@ -7561,6 +7561,7 @@ name = "unis-platform"
 version = "0.1.0"
 dependencies = [
  "parking_lot",
+ "ring",
  "serde",
  "serde_json",
  "tempfile",

@@ -95,6 +95,7 @@ pub fn run() {
                 if let Some(guard) = guard_inner.as_ref() {
                     guard.mark_succeeded();
                 }
+                unis_app::settle_startup_update_state(true);
                 cx.new(|cx| InventoryView::new(window, cx))
             })
             .detach_and_log_err(cx);
