@@ -1,8 +1,8 @@
 {
   "schema": 1,
-  "max_exe_bytes": 47185920,
+  "max_exe_bytes": 104857600,
   "max_shim_bytes": 524288,
-  "max_installer_bytes": 26214400,
+  "max_installer_bytes": 52428800,
   "max_idle_working_set_mb": 220,
   "max_handle_count": 1500
 }

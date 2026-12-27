@@ -78,10 +78,10 @@ opt-level = 2
 debug = false
 
 [profile.release]
-lto = "fat"
+lto = "thin"
 codegen-units = 1
 opt-level = 3
 # Keep line-table symbols in external .pdb files on Windows MSVC for crash triage
-# without bloating the stripped release executable.
+# without timing out CI release builds.
 debug = "line-tables-only"
 strip = "none"
