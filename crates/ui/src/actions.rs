@@ -55,6 +55,16 @@ pub trait AppActions: Send + Sync + 'static {
         progress: &mut dyn FnMut(UninstallProgress),
     ) -> Result<UninstallResult, String>;
 
+    fn execute_uninstall_with_timeout(
+        &self,
+        plan: &UninstallPlan,
+        _timeout_secs: u64,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(UninstallProgress),
+    ) -> Result<UninstallResult, String> {
+        self.execute_uninstall(plan, cancel, progress)
+    }
+
     fn verify_uninstall(&self, app: &InstalledApp, result: &UninstallResult) -> UninstallReceipt;
 
     /// Capture the read-only pre-uninstall baseline, returning `None` when it is unavailable.
@@ -168,6 +178,19 @@ pub trait AppActions: Send + Sync + 'static {
     fn open_appx_management(&self) -> Result<(), String> {
         Err("Windows Settings is unavailable".to_string())
     }
+
+    /// Return whether this running copy was installed via the Inno Setup installer.
+    fn has_installed_uninstaller(&self) -> bool {
+        false
+    }
+
+    /// Execute self-uninstall: launch the sibling Inno uninstaller for installed builds,
+    /// or clean unis-owned per-user data (preserving quarantine backups) for portable builds.
+    /// Returns `Ok(true)` if the external uninstaller was launched, `Ok(false)` if portable
+    /// data was cleaned in place.
+    fn perform_self_uninstall(&self) -> Result<bool, String> {
+        Err("self-uninstall is unavailable".to_string())
+    }
 }
 
 /// Production actions backed by the Windows platform layer.
@@ -188,9 +211,23 @@ impl AppActions for SystemActions {
         cancel: &AtomicBool,
         progress: &mut dyn FnMut(UninstallProgress),
     ) -> Result<UninstallResult, String> {
+        self.execute_uninstall_with_timeout(plan, UNINSTALL_TIMEOUT.as_secs(), cancel, progress)
+    }
+
+    fn execute_uninstall_with_timeout(
+        &self,
+        plan: &UninstallPlan,
+        timeout_secs: u64,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(UninstallProgress),
+    ) -> Result<UninstallResult, String> {
         let mut observer = ProgressObserver { progress, cancel };
-        unis_app::execute_uninstall_system(plan, Some(UNINSTALL_TIMEOUT), &mut observer)
-            .map_err(|error| error.to_string())
+        unis_app::execute_uninstall_system(
+            plan,
+            Some(Duration::from_secs(timeout_secs)),
+            &mut observer,
+        )
+        .map_err(|error| error.to_string())
     }
 
     fn verify_uninstall(&self, app: &InstalledApp, result: &UninstallResult) -> UninstallReceipt {
@@ -335,6 +372,22 @@ impl AppActions for SystemActions {
 
     fn open_appx_management(&self) -> Result<(), String> {
         unis_app::open_appx_management().map_err(|error| error.to_string())
+    }
+
+    fn has_installed_uninstaller(&self) -> bool {
+        unis_app::installed_inno_uninstaller().is_some()
+    }
+
+    fn perform_self_uninstall(&self) -> Result<bool, String> {
+        if let Some(uninstaller) = unis_app::installed_inno_uninstaller() {
+            unis_app::launch_inno_uninstaller(&uninstaller)
+                .map(|()| true)
+                .map_err(|error| error.to_string())
+        } else {
+            unis_app::clean_self_uninstall_data()
+                .map(|_| false)
+                .map_err(|error| error.to_string())
+        }
     }
 }
 

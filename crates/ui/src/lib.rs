@@ -9,6 +9,7 @@ pub mod leftover;
 pub mod locator;
 pub mod row_motion;
 pub mod scroll_motion;
+pub mod settings_page;
 pub mod task;
 pub mod theme;
 

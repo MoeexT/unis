@@ -17,7 +17,6 @@ use gpui_kit::component::{
     color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState},
     h_flex,
     input::{Input, InputEvent, InputState},
-    radio::Radio,
     scroll::ScrollableElement as _,
     status_bar::StatusBar,
     table::{Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState},
@@ -58,6 +57,7 @@ use crate::i18n::{Locale, Strings};
 use crate::leftover::{LeftoverPreviewView, target_label};
 use crate::row_motion::{self, RowFrame};
 use crate::scroll_motion::SmoothScroll;
+use crate::settings_page::SettingsCategory;
 use crate::task::{
     CancelEffect, NoticeTone, ScanRetry, TaskBoard, TaskOutcome, TaskOutcomeAction, TaskStage,
 };
@@ -240,15 +240,19 @@ impl HistoryBackend for NoopHistoryBackend {
 
 /// Main window content: toolbar, virtualized list, details, and status bar.
 pub struct InventoryView {
-    locale: Locale,
+    pub(crate) locale: Locale,
     default_locale: Locale,
-    settings: UiSettings,
+    pub(crate) settings: UiSettings,
     settings_backend: Arc<dyn SettingsBackend>,
     settings_revision: u64,
     settings_loaded: bool,
     persist_window_bounds: bool,
     user_navigated: bool,
-    settings_error: Option<SettingsError>,
+    pub(crate) settings_error: Option<SettingsError>,
+    pub(crate) settings_category: SettingsCategory,
+    pub(crate) settings_search: Entity<InputState>,
+    pub(crate) about_whats_new_open: bool,
+    pub(crate) about_licenses_open: bool,
     history: HistoryState,
     history_backend: Arc<dyn HistoryBackend>,
     history_generation: u64,
@@ -258,13 +262,13 @@ pub struct InventoryView {
     owner_windows_generation: u64,
     ownership_generation: u64,
     system_appearance: SystemAppearance,
-    resolved_appearance: ResolvedAppearance,
+    pub(crate) resolved_appearance: ResolvedAppearance,
     appearance_source: Arc<dyn AppearanceSource>,
     base_picker: Entity<ColorPickerState>,
     accent_picker: Entity<ColorPickerState>,
     source: Arc<dyn InventorySource>,
     icon_source: Arc<dyn IconSource>,
-    actions: Arc<dyn AppActions>,
+    pub(crate) actions: Arc<dyn AppActions>,
     search: Entity<InputState>,
     table: Entity<TableState<AppTable>>,
     column_resize: Option<LiveColumnResize>,
@@ -283,22 +287,22 @@ pub struct InventoryView {
     backup_generation: u64,
     leftover_cache: LeftoverScanCache,
     uninstall_receipt: Option<UninstallReceipt>,
-    tasks: TaskBoard,
+    pub(crate) tasks: TaskBoard,
     detached_review: Option<DetachedReview>,
-    modal: Option<Modal>,
+    pub(crate) modal: Option<Modal>,
     modal_motion: Option<ModalMotion>,
     modal_scroll: ScrollHandle,
-    settings_scroll: ScrollHandle,
+    pub(crate) settings_scroll: ScrollHandle,
     #[cfg(test)]
     capture_viewport: Option<Size<Pixels>>,
     table_exits: Vec<TableRowExit>,
     page_focus: FocusHandle,
-    modal_focus: FocusHandle,
+    pub(crate) modal_focus: FocusHandle,
     task_focus: FocusHandle,
     task_details_generation: u64,
     _load_task: Option<Task<()>>,
     _icon_task: Option<Task<()>>,
-    _flow_task: Option<Task<()>>,
+    pub(crate) _flow_task: Option<Task<()>>,
     _backup_task: Option<Task<()>>,
     _settings_load_task: Option<Task<()>>,
     _settings_save_task: Option<Task<()>>,
@@ -372,16 +376,16 @@ struct PageMotion {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SettingsErrorKind {
+pub(crate) enum SettingsErrorKind {
     Load,
     Save,
     Reset,
 }
 
 #[derive(Debug, Clone)]
-struct SettingsError {
-    kind: SettingsErrorKind,
-    detail: String,
+pub(crate) struct SettingsError {
+    pub(crate) kind: SettingsErrorKind,
+    pub(crate) detail: String,
 }
 
 enum SettingsWrite {
@@ -390,7 +394,7 @@ enum SettingsWrite {
 }
 
 #[derive(Clone)]
-enum CleanupState {
+pub(crate) enum CleanupState {
     Idle,
     Failed(String),
     RescanFailed(String),
@@ -420,7 +424,7 @@ const MAX_CACHED_TARGET_SCANS: usize = 32;
 const STALE_DETACHED_REVIEW_AGE: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReviewFreshness {
+pub(crate) enum ReviewFreshness {
     Fresh,
     CachedOrStale,
 }
@@ -443,7 +447,7 @@ struct HistoryState {
 }
 
 #[derive(Clone)]
-enum LeftoverRescan {
+pub(crate) enum LeftoverRescan {
     AfterUninstall {
         app: Arc<InstalledApp>,
         baseline: Option<Arc<LeftoverSnapshotSession>>,
@@ -454,7 +458,7 @@ enum LeftoverRescan {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum RestoreOrigin {
+pub(crate) enum RestoreOrigin {
     #[default]
     Backups,
     History,
@@ -511,7 +515,7 @@ fn scan_for_rescan(
     }
 }
 
-enum Modal {
+pub(crate) enum Modal {
     ScanInput {
         input: Entity<InputState>,
         error: Option<String>,
@@ -571,6 +575,9 @@ enum Modal {
     DeleteBackupConfirm {
         backup: BackupSummary,
     },
+    SelfUninstallConfirm {
+        installed: bool,
+    },
 }
 
 fn modal_motion_key(modal: &Modal) -> &'static str {
@@ -586,6 +593,7 @@ fn modal_motion_key(modal: &Modal) -> &'static str {
         Modal::Backups { .. } => "backups",
         Modal::RestoreConfirm { .. } => "restore-confirm",
         Modal::DeleteBackupConfirm { .. } => "delete-backup-confirm",
+        Modal::SelfUninstallConfirm { .. } => "self-uninstall-confirm",
     }
 }
 
@@ -786,6 +794,9 @@ impl InventoryView {
         let strings = locale.strings();
         let search = cx
             .new(|cx| InputState::new(window, cx).placeholder(strings.search_placeholder.clone()));
+        let settings_search = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(strings.settings_search_placeholder.clone())
+        });
         let table = cx.new(|cx| {
             let mut delegate = AppTable::new(locale);
             delegate.set_column_widths(settings.column_widths);
@@ -835,6 +846,16 @@ impl InventoryView {
             },
         );
 
+        let settings_search_subscription = cx.subscribe_in(
+            &settings_search,
+            window,
+            |this: &mut Self, _input, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.settings_scroll.set_offset(point(px(0.), px(0.)));
+                    cx.notify();
+                }
+            },
+        );
         let search_subscription = cx.subscribe_in(
             &search,
             window,
@@ -900,6 +921,10 @@ impl InventoryView {
             persist_window_bounds: !cfg!(test),
             user_navigated: false,
             settings_error: None,
+            settings_category: SettingsCategory::default(),
+            settings_search,
+            about_whats_new_open: false,
+            about_licenses_open: false,
             history: HistoryState::default(),
             history_backend,
             history_generation: 0,
@@ -956,6 +981,7 @@ impl InventoryView {
             _appearance_task: None,
             _subscriptions: vec![
                 search_subscription,
+                settings_search_subscription,
                 table_subscription,
                 table_resize_observation,
                 base_picker_subscription,
@@ -1383,6 +1409,9 @@ impl InventoryView {
             .map(Locale::from)
             .unwrap_or(self.default_locale);
         let widths_changed = self.settings.column_widths != settings.column_widths;
+        let details_layout_changed = self.settings.details_pane_visible
+            != settings.details_pane_visible
+            || self.settings.details_pane_width != settings.details_pane_width;
         self.settings = settings;
         self.update_locale(locale, window, cx);
         self.apply_resolved_appearance(window, cx);
@@ -1393,6 +1422,9 @@ impl InventoryView {
                 table.delegate_mut().set_column_widths(widths);
                 table.refresh(cx);
             });
+        }
+        if details_layout_changed {
+            self.update_column_fit(window, cx);
         }
         cx.notify();
     }
@@ -1405,6 +1437,10 @@ impl InventoryView {
         let placeholder = locale.strings().search_placeholder.clone();
         self.search.update(cx, |input, cx| {
             input.set_placeholder(placeholder, window, cx);
+        });
+        let settings_placeholder = locale.strings().settings_search_placeholder.clone();
+        self.settings_search.update(cx, |input, cx| {
+            input.set_placeholder(settings_placeholder, window, cx);
         });
         self.table.update(cx, |table, cx| {
             table.delegate_mut().set_locale(locale);
@@ -1427,7 +1463,7 @@ impl InventoryView {
         cx.notify();
     }
 
-    fn set_language_preference(
+    pub(crate) fn set_language_preference(
         &mut self,
         language: AppLanguage,
         window: &mut Window,
@@ -1631,7 +1667,7 @@ impl InventoryView {
         });
     }
 
-    fn reset_column_widths(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn reset_column_widths(&mut self, cx: &mut Context<Self>) {
         self.column_resize = None;
         let defaults = ColumnWidths::default();
         if self.settings.column_widths == defaults {
@@ -1645,7 +1681,7 @@ impl InventoryView {
         self.note_settings_changed(cx);
     }
 
-    fn update_column_fit(&mut self, window: &Window, cx: &mut Context<Self>) {
+    pub(crate) fn update_column_fit(&mut self, window: &Window, cx: &mut Context<Self>) {
         let viewport = f32::from(window.viewport_size().width);
         let details_w = if self.settings.details_pane_visible {
             f32::from(self.settings.details_pane_width)
@@ -1698,7 +1734,7 @@ impl InventoryView {
         cx.notify();
     }
 
-    fn note_settings_changed(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn note_settings_changed(&mut self, cx: &mut Context<Self>) {
         self.settings_revision = self.settings_revision.wrapping_add(1);
         let snapshot = Box::new(self.settings.clone());
         self.enqueue_settings_write(SettingsWrite::Save(snapshot), cx);
@@ -2764,7 +2800,7 @@ impl InventoryView {
         cx.notify();
     }
 
-    fn dismiss_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn dismiss_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(modal) = self.modal.take() else {
             if self.tasks.outcome().is_some() && self.tasks.dismiss_outcome() {
                 self.search.update(cx, |input, cx| {
@@ -2861,7 +2897,18 @@ impl InventoryView {
                 .cloned()
         };
         if let Some(app) = selected {
-            self.open_uninstall_dialog(app, window, cx);
+            if !self.settings.confirm_delete_shortcut && !is_appx(&app) {
+                let mode = UninstallMode::Interactive;
+                let plan = self.actions.plan_uninstall(&app, mode);
+                self.modal = Some(Modal::UninstallConfirm {
+                    app: Box::new(app),
+                    mode,
+                    plan,
+                });
+                self.confirm_uninstall(window, cx);
+            } else {
+                self.open_uninstall_dialog(app, window, cx);
+            }
         }
     }
 
@@ -2916,6 +2963,7 @@ impl InventoryView {
         let cancel = start.cancel.clone();
         let (sender, receiver) = async_channel::unbounded::<UninstallFlowEvent>();
         let actions = self.actions.clone();
+        let timeout_secs = self.settings.uninstall_timeout_secs;
         let baseline_app = app.clone();
         let background = cx.background_executor().spawn(async move {
             let _ = sender.send_blocking(UninstallFlowEvent::Progress(
@@ -2926,9 +2974,14 @@ impl InventoryView {
             let result = if cancel.load(Ordering::SeqCst) {
                 Ok(UninstallResult::cancelled_before_start(&plan))
             } else {
-                actions.execute_uninstall(&plan, &cancel, &mut |event| {
-                    let _ = sender.send_blocking(UninstallFlowEvent::Progress(event));
-                })
+                actions.execute_uninstall_with_timeout(
+                    &plan,
+                    u64::from(timeout_secs),
+                    &cancel,
+                    &mut |event| {
+                        let _ = sender.send_blocking(UninstallFlowEvent::Progress(event));
+                    },
+                )
             };
             let receipt = result
                 .as_ref()
@@ -3030,6 +3083,17 @@ impl InventoryView {
                     ExitOutcome::Success | ExitOutcome::SuccessRebootRequired
                 ) =>
             {
+                if !self.settings.auto_scan_after_uninstall {
+                    let strings = self.locale.strings();
+                    let (tone, title, body) = uninstall_result_copy(&app.name, &outcome, strings);
+                    let mut task_outcome = TaskOutcome::new(tone, title, body);
+                    if let Some(receipt) = self.uninstall_receipt.clone() {
+                        task_outcome = task_outcome.with_receipt(receipt);
+                    }
+                    self.tasks.show_outcome(task_outcome);
+                    cx.notify();
+                    return;
+                }
                 let reboot_required = outcome.outcome == ExitOutcome::SuccessRebootRequired;
                 let strings = self.locale.strings();
                 let title = Strings::fill(&strings.uninstall_scanning_title, &[("app", &app.name)]);
@@ -3318,13 +3382,14 @@ impl InventoryView {
             return;
         }
         if freshness == ReviewFreshness::Fresh {
+            let mode = self.default_cleanup_mode();
             self.modal = Some(Modal::CleanupConfirm {
                 view,
                 app_name,
                 reboot_required,
                 rescan,
                 freshness,
-                mode: CleanupMode::Backup,
+                mode,
             });
             self.modal_focus.focus(window, cx);
             cx.notify();
@@ -3408,13 +3473,14 @@ impl InventoryView {
                             cleanup: CleanupState::Idle,
                         });
                     } else {
+                        let mode = self.default_cleanup_mode();
                         self.modal = Some(Modal::CleanupConfirm {
                             view: previous,
                             app_name,
                             reboot_required,
                             rescan,
                             freshness: next_freshness,
-                            mode: CleanupMode::Backup,
+                            mode,
                         });
                     }
                 } else {
@@ -4520,8 +4586,18 @@ impl InventoryView {
             .min_h_0()
             .w_full()
             .child(self.render_list_area(strings, window, cx))
-            .child(self.render_details(strings, cx))
+            .when(self.settings.details_pane_visible, |this| {
+                this.child(self.render_details(strings, cx))
+            })
             .into_any_element()
+    }
+
+    fn default_cleanup_mode(&self) -> CleanupMode {
+        if self.settings.default_backup_before_cleanup {
+            CleanupMode::Backup
+        } else {
+            CleanupMode::Permanent
+        }
     }
 
     fn render_list_area(
@@ -4795,7 +4871,7 @@ impl InventoryView {
         v_flex()
             .id("details-pane")
             .test_support()
-            .w(metrics::DETAILS_WIDTH)
+            .w(px(f32::from(self.settings.details_pane_width)))
             .flex_shrink_0()
             .h_full()
             .border_l_1()
@@ -5253,6 +5329,10 @@ impl InventoryView {
             Modal::DeleteBackupConfirm { backup } => (
                 px(500.),
                 self.render_delete_backup_confirm(backup, strings, &tokens, cx),
+            ),
+            Modal::SelfUninstallConfirm { installed } => (
+                px(500.),
+                self.render_self_uninstall_confirm(*installed, strings, &tokens, cx),
             ),
         };
         let viewport = self.layout_viewport(window);
@@ -5730,177 +5810,8 @@ impl InventoryView {
             .into_any_element()
     }
 
-    fn render_settings_page(
-        &self,
-        strings: &'static Strings,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let tokens = theme::tokens(cx);
-        let mut body = v_flex()
-            .w_full()
-            .max_w(metrics::SETTINGS_CONTENT_WIDTH)
-            .gap(metrics::SPACE_6);
-        if let Some(error) = &self.settings_error {
-            let template = match error.kind {
-                SettingsErrorKind::Load => &strings.settings_load_error,
-                SettingsErrorKind::Save => &strings.settings_save_error,
-                SettingsErrorKind::Reset => &strings.settings_reset_error,
-            };
-            body = body.child(
-                h_flex()
-                    .id("settings-error")
-                    .test_support()
-                    .w_full()
-                    .items_start()
-                    .gap(metrics::SPACE_2)
-                    .rounded(metrics::RADIUS_MD)
-                    .border_1()
-                    .border_color(tokens.danger)
-                    .bg(tokens.muted)
-                    .px(metrics::SPACE_3)
-                    .py(metrics::SPACE_2)
-                    .child(
-                        Icon::new(IconName::TriangleAlert)
-                            .with_size(metrics::ICON_SM)
-                            .text_color(tokens.danger),
-                    )
-                    .child(div().flex_1().min_w_0().text_size(metrics::FONT_SM).child(
-                        Strings::fill(template, &[("detail", error.detail.as_str())]),
-                    )),
-            );
-        }
-        body = body
-            .child(self.render_settings_language(strings, &tokens, cx))
-            .child(self.render_settings_appearance(strings, &tokens, cx))
-            .child(self.render_settings_columns(strings, &tokens, cx));
-        let scroll_handle = self.settings_scroll.clone();
-        let smooth = matches!(self.resolved_appearance.motion, EffectiveMotion::Full);
-        let scroll_body = v_flex()
-            .id("settings-scroll-body")
-            .test_support()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .child(SmoothScroll::new(
-                "settings-smooth-scroll",
-                self.settings_scroll.clone(),
-                v_flex()
-                    .id("settings-scroll-area")
-                    .size_full()
-                    .track_scroll(&scroll_handle)
-                    .overflow_y_scroll()
-                    .vertical_scrollbar(&scroll_handle)
-                    .items_center()
-                    .px(metrics::SPACE_5)
-                    .py(metrics::SPACE_5)
-                    .child(body.into_any_element()),
-                smooth,
-            ));
-        let header = h_flex()
-            .flex_shrink_0()
-            .w_full()
-            .justify_center()
-            .border_b_1()
-            .border_color(tokens.border)
-            .bg(tokens.surface)
-            .child(
-                v_flex()
-                    .w_full()
-                    .max_w(metrics::SETTINGS_CONTENT_WIDTH)
-                    .gap(metrics::SPACE_1)
-                    .px(metrics::SPACE_5)
-                    .py(metrics::SPACE_4)
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap(metrics::SPACE_2)
-                            .child(
-                                Icon::new(IconName::Settings)
-                                    .with_size(metrics::ICON_MD)
-                                    .text_color(tokens.accent),
-                            )
-                            .child(
-                                div()
-                                    .text_size(metrics::FONT_XL)
-                                    .font_semibold()
-                                    .text_color(tokens.text)
-                                    .child(strings.settings.clone()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(metrics::FONT_SM)
-                            .text_color(tokens.text_muted)
-                            .child(strings.settings_intro.clone()),
-                    ),
-            );
-        let footer = h_flex()
-            .id("settings-footer")
-            .test_support()
-            .flex_shrink_0()
-            .w_full()
-            .justify_center()
-            .border_t_1()
-            .border_color(tokens.border)
-            .bg(tokens.chrome)
-            .child(
-                h_flex()
-                    .w_full()
-                    .max_w(metrics::SETTINGS_CONTENT_WIDTH)
-                    .justify_end()
-                    .px(metrics::SPACE_5)
-                    .py(metrics::SPACE_3)
-                    .child(self.render_settings_footer(strings, cx)),
-            );
-        v_flex()
-            .id("settings-page")
-            .test_support()
-            .size_full()
-            .min_h_0()
-            .bg(tokens.surface)
-            .child(header)
-            .child(scroll_body)
-            .child(footer)
-            .into_any_element()
-    }
-
     #[inline(never)]
-    fn render_settings_language(
-        &self,
-        strings: &'static Strings,
-        tokens: &theme::Tokens,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let controls = h_flex()
-            .flex_wrap()
-            .gap(metrics::SPACE_4)
-            .child(
-                Radio::new("settings-language-zh")
-                    .label(strings.language_zh_cn.clone())
-                    .checked(self.locale == Locale::ZhCn)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.set_language_preference(AppLanguage::ZhCn, window, cx);
-                    })),
-            )
-            .child(
-                Radio::new("settings-language-en")
-                    .label(strings.language_en.clone())
-                    .checked(self.locale == Locale::En)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.set_language_preference(AppLanguage::En, window, cx);
-                    })),
-            )
-            .into_any_element();
-        settings_section(
-            strings.settings_language.clone(),
-            strings.settings_language_hint.clone(),
-            controls,
-            tokens,
-        )
-    }
-
-    #[inline(never)]
-    fn render_settings_appearance(
+    pub(crate) fn render_settings_appearance(
         &self,
         strings: &'static Strings,
         tokens: &theme::Tokens,
@@ -6539,36 +6450,7 @@ impl InventoryView {
     }
 
     #[inline(never)]
-    fn render_settings_columns(
-        &self,
-        strings: &'static Strings,
-        tokens: &theme::Tokens,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let column_controls = h_flex()
-            .w_full()
-            .justify_end()
-            .child(
-                Button::new("settings-reset-columns")
-                    .secondary()
-                    .xsmall()
-                    .icon(IconName::RefreshCw)
-                    .label(strings.settings_reset_columns.clone())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.reset_column_widths(cx);
-                    })),
-            )
-            .into_any_element();
-        settings_section(
-            strings.settings_columns.clone(),
-            strings.settings_columns_hint.clone(),
-            column_controls,
-            tokens,
-        )
-    }
-
-    #[inline(never)]
-    fn render_settings_footer(
+    pub(crate) fn render_settings_footer(
         &self,
         strings: &'static Strings,
         cx: &mut Context<Self>,
@@ -8420,13 +8302,14 @@ impl InventoryView {
                 cleanup: review.cleanup,
             });
         } else {
+            let mode = self.default_cleanup_mode();
             self.modal = Some(Modal::CleanupConfirm {
                 view: review.view,
                 app_name: review.app_name,
                 reboot_required: review.reboot_required,
                 rescan: review.rescan,
                 freshness: review.freshness,
-                mode: CleanupMode::Backup,
+                mode,
             });
         }
         self.modal_focus.focus(window, cx);
@@ -10996,11 +10879,12 @@ fn settings_group(
                 .flex_wrap()
                 .items_center()
                 .gap(metrics::SPACE_2)
+                .px(metrics::SPACE_1)
                 .child(
                     div()
-                        .text_size(metrics::FONT_MD)
+                        .text_size(metrics::FONT_XS)
                         .font_semibold()
-                        .text_color(tokens.text)
+                        .text_color(tokens.text_muted)
                         .child(title),
                 )
                 .child(
@@ -11014,7 +10898,9 @@ fn settings_group(
             v_flex()
                 .w_full()
                 .rounded(metrics::RADIUS_LG)
-                .bg(tokens.muted)
+                .border_1()
+                .border_color(tokens.border)
+                .bg(tokens.raised)
                 .p(metrics::SPACE_4)
                 .child(content),
         )
@@ -11040,8 +10926,8 @@ fn settings_option_block(
                 .child(
                     div()
                         .flex_shrink_0()
-                        .text_size(metrics::FONT_MD)
-                        .font_semibold()
+                        .text_size(metrics::FONT_SM)
+                        .font_medium()
                         .text_color(tokens.text)
                         .child(title),
                 )
@@ -11060,7 +10946,7 @@ fn settings_option_block(
         )
         .child(
             div()
-                .text_size(metrics::FONT_SM)
+                .text_size(metrics::FONT_XS)
                 .text_color(tokens.text_muted)
                 .child(hint),
         )
@@ -11073,49 +10959,6 @@ fn settings_separator(tokens: &theme::Tokens) -> impl IntoElement {
         .h(metrics::DIVIDER)
         .flex_shrink_0()
         .bg(tokens.border)
-}
-
-fn settings_section(
-    title: String,
-    hint: String,
-    controls: AnyElement,
-    tokens: &theme::Tokens,
-) -> AnyElement {
-    v_flex()
-        .w_full()
-        .gap(metrics::SPACE_2)
-        .child(
-            h_flex()
-                .w_full()
-                .flex_wrap()
-                .items_center()
-                .gap(metrics::SPACE_3)
-                .child(
-                    div()
-                        .text_size(metrics::FONT_LG)
-                        .font_semibold()
-                        .text_color(tokens.text)
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(metrics::FONT_SM)
-                        .text_color(tokens.text_muted)
-                        .child(hint),
-                ),
-        )
-        .child(
-            v_flex()
-                .w_full()
-                .gap(metrics::SPACE_1)
-                .rounded(metrics::RADIUS_LG)
-                .bg(tokens.muted)
-                .p(metrics::SPACE_3)
-                .child(controls),
-        )
-        .into_any_element()
 }
 
 fn detail_field(
@@ -12255,6 +12098,8 @@ mod headless_tests {
         pick_window: Option<Result<Option<OwnershipLookup>, String>>,
         reveal_result: Result<(), String>,
         open_appx_management: Result<(), String>,
+        has_installed_uninstaller: bool,
+        self_uninstall_result: Result<bool, String>,
     }
 
     struct FakeActions {
@@ -12309,6 +12154,8 @@ mod headless_tests {
                     pick_window: None,
                     reveal_result: Ok(()),
                     open_appx_management: Ok(()),
+                    has_installed_uninstaller: false,
+                    self_uninstall_result: Ok(false),
                 }),
             }
         }
@@ -12747,6 +12594,16 @@ mod headless_tests {
             let mut state = self.state.lock();
             state.calls.push("open_appx_management".to_string());
             state.open_appx_management.clone()
+        }
+
+        fn has_installed_uninstaller(&self) -> bool {
+            self.state.lock().has_installed_uninstaller
+        }
+
+        fn perform_self_uninstall(&self) -> Result<bool, String> {
+            let mut state = self.state.lock();
+            state.calls.push("self_uninstall".to_string());
+            state.self_uninstall_result.clone()
         }
     }
 
@@ -13332,6 +13189,8 @@ mod headless_tests {
         cx.update(|window, cx| {
             window.click("nav-settings", cx);
             window.render_frame(cx);
+            window.click("settings-cat-appearance", cx);
+            window.render_frame(cx);
         });
         cx.run_until_parked();
         cx.update(|window, cx| window.render_frame(cx));
@@ -13787,6 +13646,8 @@ mod headless_tests {
         cx.update_window(window.handle, |_, window, cx| {
             window.render_frame(cx);
             window.click("nav-settings", cx);
+            window.render_frame(cx);
+            window.click("settings-cat-appearance", cx);
             window.render_frame(cx);
         })
         .map_err(|error| format!("opening settings: {error}"))?;
@@ -14421,11 +14282,14 @@ mod headless_tests {
         });
         cx.update(|window, _| {
             for id in [
+                "settings-cat-general",
+                "settings-cat-appearance",
+                "settings-cat-uninstall",
+                "settings-cat-safety",
+                "settings-cat-updates",
+                "settings-cat-about",
                 "settings-language-zh",
                 "settings-language-en",
-                "settings-theme-system",
-                "settings-theme-light",
-                "settings-theme-dark",
                 "settings-reset-columns",
                 "settings-reset",
                 "settings-reset-appearance",
@@ -14453,7 +14317,18 @@ mod headless_tests {
         );
 
         cx.update(|window, cx| {
+            window.click("settings-cat-appearance", cx);
+            window.render_frame(cx);
+            for id in [
+                "settings-theme-system",
+                "settings-theme-light",
+                "settings-theme-dark",
+            ] {
+                assert!(window.try_find(id).is_some(), "{id} is missing");
+            }
             window.click("settings-theme-dark", cx);
+            window.render_frame(cx);
+            window.click("settings-cat-general", cx);
             window.render_frame(cx);
         });
         cx.run_until_parked();
@@ -14652,6 +14527,8 @@ mod headless_tests {
 
         backend.set_save_error(None);
         cx.update(|window, cx| {
+            window.click("settings-cat-appearance", cx);
+            window.render_frame(cx);
             window.click("settings-theme-light", cx);
             window.render_frame(cx);
         });
@@ -14744,9 +14621,10 @@ mod headless_tests {
                     assert!(page.origin.x + page.size.width <= px(901.));
                     assert!(page.origin.y + page.size.height <= px(561.));
                     for id in [
+                        "settings-cat-general",
+                        "settings-cat-appearance",
                         "settings-language-en",
                         "settings-language-zh",
-                        "settings-theme-system",
                         "settings-reset",
                         "settings-reset-appearance",
                     ] {
@@ -14761,6 +14639,23 @@ mod headless_tests {
                             "{id} inside height at {scale}"
                         );
                     }
+                    window.click("settings-cat-appearance", cx);
+                    window.render_frame(cx);
+                    let theme_control = window.find("settings-theme-system").bounds();
+                    assert!(
+                        theme_control.size.width > px(0.),
+                        "settings-theme-system visible at {scale}"
+                    );
+                    assert!(
+                        theme_control.origin.x + theme_control.size.width <= px(901.),
+                        "settings-theme-system inside width at {scale}"
+                    );
+                    assert!(
+                        theme_control.origin.y + theme_control.size.height <= px(561.),
+                        "settings-theme-system inside height at {scale}"
+                    );
+                    window.click("settings-cat-general", cx);
+                    window.render_frame(cx);
                 });
             }
         }
@@ -14892,7 +14787,11 @@ mod headless_tests {
         // Unrelated preferences are set first, so the appearance assertions
         // below prove that appearance saves never overwrite them.
         cx.update(|window, cx| {
+            window.click("settings-cat-general", cx);
+            window.render_frame(cx);
             window.click("settings-language-en", cx);
+            window.render_frame(cx);
+            window.click("settings-cat-appearance", cx);
             window.render_frame(cx);
         });
         cx.run_until_parked();
@@ -14982,6 +14881,8 @@ mod headless_tests {
         );
 
         cx.update(|window, cx| {
+            window.click("settings-cat-appearance", cx);
+            window.render_frame(cx);
             window.click("settings-motion-off", cx);
             window.render_frame(cx);
         });
@@ -15230,6 +15131,8 @@ mod headless_tests {
 
         // Motion is still a user choice under high contrast and is saved.
         cx.update(|window, cx| {
+            window.click("settings-cat-appearance", cx);
+            window.render_frame(cx);
             window.click("settings-motion-off", cx);
             window.render_frame(cx);
         });
@@ -15572,6 +15475,8 @@ mod headless_tests {
         });
 
         cx.update(|window, cx| {
+            window.click("settings-cat-appearance", cx);
+            window.render_frame(cx);
             window.click("settings-motion-off", cx);
             window.render_frame(cx);
         });
@@ -15714,6 +15619,8 @@ mod headless_tests {
         view.read_with(cx, |view, _| assert!(view.page_motion.is_none()));
 
         cx.update(|window, cx| {
+            window.click("settings-cat-appearance", cx);
+            window.render_frame(cx);
             window.click("settings-motion-off", cx);
             window.render_frame(cx);
         });
@@ -16237,7 +16144,11 @@ mod headless_tests {
             cx.simulate_window_resize(handle, size(px(900.), px(560.)));
             cx.update(|window, cx| {
                 window.render_frame(cx);
+                window.click("settings-cat-general", cx);
+                window.render_frame(cx);
                 window.click(locale_id, cx);
+                window.render_frame(cx);
+                window.click("settings-cat-appearance", cx);
                 window.render_frame(cx);
             });
             cx.run_until_parked();
@@ -22181,5 +22092,136 @@ mod headless_tests {
             2,
             "selecting another unverified item from a cached review must trigger fast verification"
         );
+    }
+
+    #[gpui_kit::test]
+    fn settings_category_rail_search_and_new_preferences_work(cx: &mut TestAppContext) {
+        let backend = Arc::new(MemorySettingsBackend::default());
+        let (view, cx) = open_view_with_settings(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            Arc::new(FakeActions::new()),
+            Locale::En,
+            backend.clone(),
+        );
+        cx.run_until_parked();
+        tall_settings_window(cx);
+        cx.update(|window, cx| {
+            window.click("nav-settings", cx);
+            window.render_frame(cx);
+        });
+
+        // Toggle details pane off in General and confirm details pane disappears on Software tab.
+        cx.update(|window, cx| {
+            window.click("settings-details-visible", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            backend.last_saved().map(|s| s.details_pane_visible),
+            Some(false)
+        );
+        cx.update(|window, cx| {
+            window.click("nav-software", cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("details-pane").is_none(),
+                "hiding details pane removes it from the workspace"
+            );
+            window.click("nav-settings", cx);
+            window.render_frame(cx);
+        });
+
+        // Navigate across Uninstall, Safety, and Updates categories and toggle settings.
+        cx.update(|window, cx| {
+            window.click("settings-cat-uninstall", cx);
+            window.render_frame(cx);
+            window.click("settings-auto-scan", cx);
+            window.click("settings-default-backup", cx);
+            window.click("settings-timeout-60", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        let saved = backend.last_saved().expect("settings saved");
+        assert!(!saved.auto_scan_after_uninstall);
+        assert!(!saved.default_backup_before_cleanup);
+        assert_eq!(saved.uninstall_timeout_secs, 3600);
+
+        cx.update(|window, cx| {
+            window.click("settings-cat-safety", cx);
+            window.render_frame(cx);
+            window.click("settings-hr-system-components", cx);
+            window.click("settings-hr-appx-removal", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        let saved = backend.last_saved().expect("safety saved");
+        assert!(saved.high_risk.allow_system_components);
+        assert!(saved.high_risk.allow_appx_removal);
+
+        cx.update(|window, cx| {
+            window.click("settings-cat-updates", cx);
+            window.render_frame(cx);
+            window.click("settings-channel-rc", cx);
+            window.click("settings-force-warp", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        let saved = backend.last_saved().expect("updates saved");
+        assert_eq!(saved.updates.channel, unis_core::UpdateChannel::Rc);
+        assert!(saved.diagnostics.force_software_rendering);
+
+        // Live search filters across categories and reports empty state when unmatched.
+        cx.update(|window, cx| {
+            let input = view.read(cx).settings_search.clone();
+            input.update(cx, |state, cx| state.set_value("WARP", window, cx));
+            window.render_frame(cx);
+            assert!(window.try_find("settings-force-warp").is_some());
+            assert!(window.try_find("settings-language-en").is_none());
+
+            input.update(cx, |state, cx| {
+                state.set_value("zzzz-no-such-setting", window, cx)
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("settings-no-matches").is_some());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn about_page_disclosures_and_self_uninstall_flow(cx: &mut TestAppContext) {
+        let actions = Arc::new(FakeActions::new());
+        let (_view, cx) = open_view_with_actions(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            actions.clone(),
+            Locale::En,
+        );
+        cx.run_until_parked();
+        tall_settings_window(cx);
+        cx.update(|window, cx| {
+            window.click("nav-settings", cx);
+            window.render_frame(cx);
+            window.click("settings-cat-about", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("settings-about-hero").is_some());
+            assert!(window.try_find("settings-about-changelog-body").is_none());
+            assert!(window.try_find("settings-about-licenses-body").is_none());
+
+            window.click("settings-about-whats-new", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("settings-about-changelog-body").is_some());
+
+            window.click("settings-about-licenses", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("settings-about-licenses-body").is_some());
+
+            window.click("settings-self-uninstall", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("self-uninstall-confirm").is_some());
+            window.click("self-uninstall-confirm", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        assert!(actions.calls().contains(&"self_uninstall".to_string()));
     }
 }
