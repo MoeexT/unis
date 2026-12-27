@@ -81,7 +81,7 @@ pub use uninstall::{
 pub use unis_platform::{
     RestorePlan, RestorePlanItem, RestoreReport, WindowPickOutcome, WindowPickerCopy,
 };
-pub use unis_platform::{local_utc_offset_seconds, unix_now};
+pub use unis_platform::{attach_parent_console, local_utc_offset_seconds, unix_now};
 
 /// Errors surfaced by application use cases.
 #[derive(Debug, thiserror::Error)]

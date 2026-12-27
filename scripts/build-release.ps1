@@ -41,7 +41,7 @@ if (-not $SkipBuild) {
         }
         $cargo = $cargoFallback
     }
-    & $cargo build --release --locked --manifest-path $manifestPath -p unis --bin unis
+    & $cargo build --release --locked --manifest-path $manifestPath -p unis --bin unis -p unis-shim --bin unis-shim
     if ($LASTEXITCODE -ne 0) {
         throw "cargo build failed with exit code $LASTEXITCODE."
     }
@@ -50,6 +50,10 @@ if (-not $SkipBuild) {
 $sourceExe = Join-Path $repo 'target\release\unis.exe'
 if (-not (Test-Path -LiteralPath $sourceExe -PathType Leaf)) {
     throw "Release executable is missing: $sourceExe"
+}
+$sourceShim = Join-Path $repo 'target\release\unis-shim.exe'
+if (-not (Test-Path -LiteralPath $sourceShim -PathType Leaf)) {
+    throw "Release CLI shim executable is missing: $sourceShim"
 }
 
 if (-not $OutputDir) {
@@ -93,6 +97,7 @@ Copy-Item -LiteralPath $licensePath -Destination $installedLicensePath -Force
     "/DAppVersion=$Version" `
     "/DVersionInfoVersion=$numericVersion" `
     "/DSourceExe=$sourceExe" `
+    "/DSourceShim=$sourceShim" `
     "/DLicenseFile=$licensePath" `
     "/O$outDir" `
     $issPath

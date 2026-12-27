@@ -9,6 +9,7 @@ pub mod backup;
 pub mod discovery;
 pub mod elevation;
 pub mod history;
+pub mod host;
 pub mod icons;
 pub mod locations;
 pub mod msi;
@@ -46,6 +47,7 @@ pub use elevation::{
     write_elevation_response,
 };
 pub use history::{FileHistoryStore, HistoryStore, default_history_path, history_path_with};
+pub use host::attach_parent_console;
 pub use icons::{
     FileIconCache, IconCache, IconExtractor, IconImage, WindowsIconExtractor,
     default_icon_cache_dir, icon_cache_dir_with,

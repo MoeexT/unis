@@ -1,3 +1,10 @@
+// Release builds use the Windows GUI subsystem so double-clicking `unis.exe`
+// never flashes a console window. CLI invocations either arrive through the
+// sibling `unis.com` console shim or attach to the parent console directly.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::io::Write as _;
+
 fn main() {
     let mut args = std::env::args();
     let _program = args.next();
@@ -7,6 +14,8 @@ fn main() {
         unis_ui::run();
         return;
     }
+
+    let _ = unis_app::attach_parent_console();
 
     let exit_code = if rest.first().map(String::as_str) == Some(unis_app::ELEVATED_FLAG) {
         run_elevated_helper(&rest[1..])
@@ -21,6 +30,8 @@ fn main() {
             }
         }
     };
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
     std::process::exit(exit_code as i32);
 }
 

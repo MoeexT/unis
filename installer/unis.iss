@@ -20,6 +20,9 @@
 #ifndef SourceExe
   #error Pass /DSourceExe=<path to unis.exe>.
 #endif
+#ifndef SourceShim
+  #define SourceShim ""
+#endif
 #ifndef LicenseFile
   #error Pass /DLicenseFile=<path to LICENSE>.
 #endif
@@ -45,6 +48,7 @@ ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.17763
 OutputDir=.
 OutputBaseFilename=unis-{#AppVersion}-x64-setup
+SetupIconFile=..\assets\unis.ico
 UninstallDisplayIcon={app}\unis.exe
 UninstallDisplayName=unis
 LicenseFile={#LicenseFile}
@@ -62,6 +66,9 @@ Name: "startmenu"; Description: "Create a Start Menu shortcut"; GroupDescription
 
 [Files]
 Source: "{#SourceExe}"; DestDir: "{app}"; DestName: "unis.exe"; Flags: ignoreversion
+#if SourceShim != ""
+Source: "{#SourceShim}"; DestDir: "{app}"; DestName: "unis.com"; Flags: ignoreversion
+#endif
 Source: "{#LicenseFile}"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
 
 [Icons]

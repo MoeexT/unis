@@ -6,6 +6,7 @@ members = [
     "crates/app",
     "crates/ui",
     "crates/cli",
+    "crates/shim",
     "crates/unis",
 ]
 default-members = ["crates/unis"]
@@ -26,6 +27,7 @@ unis-cli = { path = "crates/cli" }
 anyhow = "1.0.105"
 async-channel = "2.5.0"
 clap = { version = "4.6.10", features = ["derive"] }
+embed-resource = "3.0.12"
 gpui-kit = "=1.1.0"
 image = { version = "0.25.10", default-features = false }
 parking_lot = "0.12.5"
@@ -43,6 +45,7 @@ windows = { version = "0.101.0", features = [
     "Win32_System_ApplicationInstallationAndServicing",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
+    "Win32_System_Console",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
@@ -51,6 +54,7 @@ windows = { version = "0.101.0", features = [
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_Accessibility",
+    "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",

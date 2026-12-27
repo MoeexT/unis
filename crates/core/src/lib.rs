@@ -5,6 +5,7 @@
 pub mod appearance;
 pub mod appx;
 pub mod backup;
+pub mod build_info;
 pub mod hash;
 pub mod history;
 pub mod icon;
