@@ -16,10 +16,12 @@ pub mod intelligence;
 pub mod inventory;
 pub mod leftover;
 pub mod leftover_preview;
+pub mod migrations;
 pub mod model;
 pub mod occupancy;
 pub mod owner;
 pub mod receipt;
+pub mod scrub;
 pub mod semantic;
 pub mod settings;
 pub mod snapshot;
@@ -92,6 +94,9 @@ pub use leftover_preview::{
     InferredAppGroup, LeftoverCounts, LeftoverPreview, LeftoverPreviewItem, LeftoverSelection,
     LeftoverSelectionError, LeftoverSelectionSummary,
 };
+pub use migrations::{
+    MigrationOutcome, migrate_backup_manifest_json, migrate_history_json, migrate_settings_json,
+};
 pub use model::{
     AppSortKey, AppSource, ExitOutcome, InstallScope, InstalledApp, JobState, RegistryHive,
     RegistryView, SortDirection, SortSpec,
@@ -109,6 +114,7 @@ pub use receipt::{
     CleanupReceipt, CleanupRecoveryReceipt, IrreversibleChange, RemovalState, UninstallReceipt,
     UninstallVerification,
 };
+pub use scrub::{ScrubContext, scrub_sensitive_text};
 pub use semantic::{
     DiskFootprintBreakdown, SemanticCategory, classify_semantic_path, classify_semantic_target,
 };

@@ -1912,6 +1912,7 @@ impl InventoryView {
                     tokens,
                     cx.listener(move |this, _, _, cx| {
                         this.settings.diagnostics.log_level = level;
+                        this.actions.update_diagnostic_log_level(level);
                         this.note_settings_changed(cx);
                     }),
                 ));
@@ -1971,6 +1972,152 @@ impl InventoryView {
                     .into_any_element(),
                 tokens,
             ));
+        }
+        if matches_query(
+            query,
+            &[
+                &strings.settings_diag_report_title,
+                &strings.settings_diag_report_hint,
+                &strings.settings_diag_generate,
+                "report",
+                "problem",
+                "bug",
+                "issue",
+                "diagnostics",
+            ],
+        ) {
+            let has_preview = self.diagnostic_preview.is_some();
+            let controls = h_flex()
+                .flex_wrap()
+                .gap(metrics::SPACE_2)
+                .child(
+                    action_button(
+                        "settings-diag-generate",
+                        strings.settings_diag_generate.clone(),
+                        ActionTone::Secondary,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let bounds = window.bounds();
+                        let scale = window.scale_factor();
+                        let summary = format!(
+                            "{}x{} @ {:.0}%",
+                            f32::from(bounds.size.width).round() as u32,
+                            f32::from(bounds.size.height).round() as u32,
+                            scale * 100.0
+                        );
+                        let report = this
+                            .actions
+                            .compose_diagnostic_report(&this.settings, &summary);
+                        this.diagnostic_preview = Some(report);
+                        cx.notify();
+                    })),
+                )
+                .when(has_preview, |this| {
+                    this.child(
+                        action_button(
+                            "settings-diag-copy",
+                            strings.settings_diag_copy.clone(),
+                            ActionTone::Secondary,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(report) = &this.diagnostic_preview {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    report.markdown.clone(),
+                                ));
+                            }
+                        })),
+                    )
+                    .child(
+                        action_button(
+                            "settings-diag-save",
+                            strings.settings_diag_save.clone(),
+                            ActionTone::Secondary,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let Some(report) = this.diagnostic_preview.clone() else {
+                                return;
+                            };
+                            let actions = this.actions.clone();
+                            let background = cx
+                                .background_executor()
+                                .spawn(async move { actions.save_diagnostic_report(&report) });
+                            this._flow_task = Some(cx.spawn(async move |this, cx| {
+                                let result = background.await;
+                                let _ = this.update(cx, |view, cx| {
+                                    let strings = view.locale.strings();
+                                    view.modal = Some(match result {
+                                        Ok(path) => Modal::Notice {
+                                            tone: NoticeTone::Success,
+                                            title: strings.settings_diag_saved_title.clone(),
+                                            body: Strings::fill(
+                                                &strings.settings_diag_saved_body,
+                                                &[("path", &path.display().to_string())],
+                                            ),
+                                            show_backups: false,
+                                        },
+                                        Err(detail) => Modal::Notice {
+                                            tone: NoticeTone::Error,
+                                            title: strings.settings_diag_save_failed_title.clone(),
+                                            body: Strings::fill(
+                                                &strings.settings_diag_save_failed_body,
+                                                &[("detail", &detail)],
+                                            ),
+                                            show_backups: false,
+                                        },
+                                    });
+                                    cx.notify();
+                                });
+                            }));
+                        })),
+                    )
+                })
+                .into_any_element();
+
+            let mut composer = v_flex()
+                .w_full()
+                .gap(metrics::SPACE_2)
+                .child(l3_stacked_row(
+                    strings.settings_diag_report_title.clone(),
+                    strings.settings_diag_report_hint.clone(),
+                    controls,
+                    tokens,
+                ));
+
+            if let Some(report) = &self.diagnostic_preview {
+                composer = composer.child(
+                    v_flex()
+                        .w_full()
+                        .px(metrics::SPACE_4)
+                        .pb(metrics::SPACE_3)
+                        .gap(metrics::SPACE_2)
+                        .child(
+                            div()
+                                .id("settings-diag-preview")
+                                .test_support()
+                                .w_full()
+                                .max_h(px(220.))
+                                .overflow_y_scroll()
+                                .rounded(metrics::RADIUS_MD)
+                                .bg(tokens.muted)
+                                .p(metrics::SPACE_3)
+                                .text_size(metrics::FONT_XS)
+                                .font_family("Consolas")
+                                .text_color(tokens.text)
+                                .child(report.markdown.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(metrics::FONT_XS)
+                                .font_family("Consolas")
+                                .text_color(tokens.accent_text)
+                                .child(Strings::fill(
+                                    &strings.settings_diag_issue_hint,
+                                    &[("url", &report.github_issue_url)],
+                                )),
+                        ),
+                );
+            }
+            diag_rows.push(composer.into_any_element());
         }
         if let Some(card) = l2_card_group(
             strings.settings_group_diagnostics.clone(),

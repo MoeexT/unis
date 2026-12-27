@@ -21,6 +21,8 @@ fn main() {
         run_elevated_helper(&rest[1..])
     } else if rest.first().map(String::as_str) == Some(unis_app::ELEVATED_CLEANUP_FLAG) {
         run_elevated_cleanup_helper(&rest[1..])
+    } else if rest.first().map(String::as_str) == Some(unis_app::ICON_WORKER_FLAG) {
+        run_icon_worker(&rest[1..])
     } else {
         match unis_cli::run(rest) {
             Ok(code) => code,
@@ -58,6 +60,23 @@ fn run_elevated_cleanup_helper(args: &[String]) -> u32 {
         Ok(()) => 0,
         Err(error) => {
             eprintln!("elevated cleanup helper failed: {error}");
+            1
+        }
+    }
+}
+
+fn run_icon_worker(args: &[String]) -> u32 {
+    let [source_path, output_path] = args else {
+        eprintln!("usage: unis --icon-worker <source-file> <output-file>");
+        return 2;
+    };
+    match unis_app::run_icon_worker(
+        std::path::Path::new(source_path),
+        std::path::Path::new(output_path),
+    ) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("icon worker failed: {error}");
             1
         }
     }

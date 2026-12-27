@@ -171,9 +171,11 @@ impl SettingsStore for FileSettingsStore {
 }
 
 fn parse_settings(bytes: &[u8]) -> UiSettings {
-    let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
+    let Ok(raw_value) = serde_json::from_slice::<Value>(bytes) else {
         return UiSettings::default();
     };
+    let migrated = unis_core::migrate_settings_json(raw_value);
+    let value = migrated.value;
     let Some(object) = value.as_object() else {
         return UiSettings::default();
     };
@@ -534,5 +536,19 @@ mod tests {
             store.load().expect("load after reset"),
             UiSettings::default()
         );
+    }
+
+    #[test]
+    fn loads_and_migrates_v1_settings_schema_cleanly() {
+        let dir = tempdir().expect("temp dir");
+        let path = dir.path().join("settings.json");
+        fs::write(&path, br#"{"version":1,"language":"en","theme":"dark"}"#).expect("fixture");
+        let store = FileSettingsStore::new(&path);
+        let loaded = store.load().expect("migrated load");
+        assert_eq!(loaded.schema_version, unis_core::SETTINGS_SCHEMA_VERSION);
+        assert_eq!(loaded.language, Some(AppLanguage::En));
+        assert_eq!(loaded.theme, ThemePreference::Dark);
+        assert!(loaded.default_backup_before_cleanup);
+        assert!(loaded.single_instance);
     }
 }

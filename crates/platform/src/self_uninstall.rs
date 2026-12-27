@@ -100,6 +100,7 @@ pub fn self_uninstall_targets_with(
 pub fn clean_self_data(
     targets: &SelfUninstallTargets,
 ) -> Result<SelfUninstallReport, PlatformError> {
+    crate::logging::close_log_handle();
     validate_targets(targets)?;
     preflight_targets(targets)?;
     let mut report = SelfUninstallReport {

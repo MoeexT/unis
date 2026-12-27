@@ -5,6 +5,7 @@
 
 pub mod appx;
 pub mod backup;
+pub mod diagnostics;
 pub mod elevation;
 pub mod history;
 pub mod icons;
@@ -29,6 +30,11 @@ pub use backup::{
     delete_selected_leftovers_with, list_backups, list_backups_with, prepare_restore,
     prepare_restore_with, restore_backup, restore_backup_selected, restore_backup_selected_with,
     restore_backup_with,
+};
+pub use diagnostics::{
+    DiagnosticReport, ICON_WORKER_FLAG, arm_graphics_startup_guard, compose_diagnostic_report,
+    flush_diagnostic_logs, initialize_runtime_observability, run_icon_worker,
+    save_diagnostic_report, update_diagnostic_log_level,
 };
 pub use elevation::{
     ELEVATED_CLEANUP_FLAG, ELEVATED_FLAG, run_elevated_cleanup_request,

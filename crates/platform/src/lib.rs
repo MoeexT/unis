@@ -6,6 +6,7 @@
 pub mod appearance;
 pub mod appx;
 pub mod backup;
+pub mod crash;
 pub mod discovery;
 pub mod ecosystems;
 pub mod elevation;
@@ -15,6 +16,7 @@ pub mod host;
 pub mod icons;
 pub mod integration;
 pub mod locations;
+pub mod logging;
 pub mod msi;
 pub mod occupancy;
 pub mod owner;
@@ -23,6 +25,7 @@ pub mod picker;
 pub mod process;
 pub mod process_control;
 pub mod registry;
+pub mod resilience;
 pub mod self_uninstall;
 pub mod settings;
 pub mod shortcut;
@@ -37,6 +40,7 @@ pub use backup::{
     DirectDeleteStore, NoopBackupObserver, NoopDirectDeleteObserver, RestorePlan, RestorePlanItem,
     RestoreReport, WindowsBackupStore, backup_root_with, default_backup_root,
 };
+pub use crash::{install_crash_handlers, record_crash_summary};
 pub use discovery::{
     LeftoverDiscoveryObserver, LeftoverLocationDiscovery, NoopLeftoverDiscoveryObserver,
     RegistryDiscoveryProgress, WindowsLeftoverLocationDiscovery,
@@ -70,6 +74,10 @@ pub use integration::{
     path_contains_dir, remove_dir_from_path_value, set_explorer_context_menu, set_user_cli_path,
 };
 pub use locations::current_system_locations;
+pub use logging::{
+    MAX_LOG_FILE_BYTES, close_log_handle, default_log_dir, flush_logs, init_file_logger,
+    log_message, read_recent_logs, set_log_level,
+};
 pub use msi::{MsiProduct, MsiProductSource, WindowsMsiProducts};
 pub use occupancy::{OccupancyChecker, OccupancyLimits, WindowsOccupancyChecker};
 pub use owner::{PathObservation, list_owner_windows, observe_path};
@@ -86,6 +94,10 @@ pub use process_control::{
 pub use registry::{
     RegistryExtraMetadata, UninstallEntry, UninstallRegistry, WindowsRegistry,
     read_uninstall_extra_metadata,
+};
+pub use resilience::{
+    GraphicsStartupGuard, SelfHealReport, apply_software_rendering_env,
+    recover_stale_runtime_artifacts,
 };
 pub use self_uninstall::{
     SelfUninstallReport, SelfUninstallTargets, clean_self_data, default_self_uninstall_targets,

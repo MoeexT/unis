@@ -94,7 +94,11 @@ impl HistoryStore for FileHistoryStore {
         if bytes.len() as u64 > MAX_HISTORY_BYTES {
             return Ok(OperationHistory::default());
         }
-        Ok(serde_json::from_slice::<OperationHistory>(&bytes)
+        let Ok(raw_value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            return Ok(OperationHistory::default());
+        };
+        let migrated = unis_core::migrate_history_json(raw_value);
+        Ok(serde_json::from_value::<OperationHistory>(migrated.value)
             .map(OperationHistory::normalized)
             .unwrap_or_default())
     }
@@ -228,5 +232,16 @@ mod tests {
             store.load().expect("load missing"),
             OperationHistory::default()
         );
+    }
+
+    #[test]
+    fn migrates_legacy_array_history_schema_on_load() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("history.json");
+        fs::write(&path, b"[]").expect("legacy array");
+        let store = FileHistoryStore::new(&path);
+        let loaded = store.load().expect("migrated history");
+        assert_eq!(loaded.version, unis_core::HISTORY_VERSION);
+        assert!(loaded.entries.is_empty());
     }
 }

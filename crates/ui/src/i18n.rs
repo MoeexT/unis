@@ -857,6 +857,16 @@ pub struct Strings {
     pub permission_denied_title: String,
     pub permission_denied_body: String,
     pub permission_denied_open_settings: String,
+    pub settings_diag_report_title: String,
+    pub settings_diag_report_hint: String,
+    pub settings_diag_generate: String,
+    pub settings_diag_copy: String,
+    pub settings_diag_save: String,
+    pub settings_diag_saved_title: String,
+    pub settings_diag_saved_body: String,
+    pub settings_diag_save_failed_title: String,
+    pub settings_diag_save_failed_body: String,
+    pub settings_diag_issue_hint: String,
 }
 
 impl Strings {

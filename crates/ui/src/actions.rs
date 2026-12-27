@@ -5,14 +5,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use unis_app::{
-    AppError, CleanupMode, CleanupObserver, CleanupOutcome, CleanupProgress,
+    AppError, CleanupMode, CleanupObserver, CleanupOutcome, CleanupProgress, DiagnosticReport,
     LeftoverPreviewSession, LeftoverScanObserver, LeftoverScanPhase, LeftoverScanProgress,
     LeftoverSnapshotSession, RestorePlan, RestoreReport, UninstallObserver, WindowPickerCopy,
 };
 use unis_core::{
-    AppEnrichment, BackupSummary, ExportFormat, ForceRemovalPlan, HighRiskSettings, InstalledApp,
-    JobState, LeftoverTarget, OwnerObservation, OwnerWindow, OwnershipLookup, UninstallMode,
-    UninstallPlan, UninstallReceipt, UninstallResult,
+    AppEnrichment, BackupSummary, DiagnosticLogLevel, ExportFormat, ForceRemovalPlan,
+    HighRiskSettings, InstalledApp, JobState, LeftoverTarget, OwnerObservation, OwnerWindow,
+    OwnershipLookup, UiSettings, UninstallMode, UninstallPlan, UninstallReceipt, UninstallResult,
 };
 
 const UNINSTALL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -266,6 +266,23 @@ pub trait AppActions: Send + Sync + 'static {
     /// Schedule a locked file for deletion on next Windows reboot.
     fn schedule_delete_on_reboot(&self, _path: &Path) -> Result<(), String> {
         Err("delete-on-reboot is unavailable".to_string())
+    }
+
+    /// Update the live diagnostic log level.
+    fn update_diagnostic_log_level(&self, _level: DiagnosticLogLevel) {}
+
+    /// Compose a locally scrubbed diagnostic report for inspection/copy/save.
+    fn compose_diagnostic_report(
+        &self,
+        settings: &UiSettings,
+        window_summary: &str,
+    ) -> DiagnosticReport {
+        unis_app::compose_diagnostic_report(settings, window_summary)
+    }
+
+    /// Save a composed diagnostic report to disk.
+    fn save_diagnostic_report(&self, _report: &DiagnosticReport) -> Result<PathBuf, String> {
+        Err("saving diagnostic report is unavailable".to_string())
     }
 }
 
@@ -523,6 +540,14 @@ impl AppActions for SystemActions {
 
     fn schedule_delete_on_reboot(&self, path: &Path) -> Result<(), String> {
         unis_app::schedule_delete_on_reboot_checked(path).map_err(|error| error.to_string())
+    }
+
+    fn update_diagnostic_log_level(&self, level: DiagnosticLogLevel) {
+        unis_app::update_diagnostic_log_level(level);
+    }
+
+    fn save_diagnostic_report(&self, report: &DiagnosticReport) -> Result<PathBuf, String> {
+        unis_app::save_diagnostic_report(report).map_err(|error| error.to_string())
     }
 }
 

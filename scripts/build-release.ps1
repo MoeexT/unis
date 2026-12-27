@@ -93,6 +93,16 @@ $installedLicensePath = Join-Path $outDir 'LICENSE'
 Copy-Item -LiteralPath $sourceExe -Destination $portablePath -Force
 Copy-Item -LiteralPath $licensePath -Destination $installedLicensePath -Force
 
+$symbolsZipPath = $null
+$sourcePdb = Join-Path $repo 'target\release\unis.pdb'
+if (Test-Path -LiteralPath $sourcePdb -PathType Leaf) {
+    $symbolsZipPath = Join-Path $outDir "unis-$Version-x64-symbols.zip"
+    if (Test-Path -LiteralPath $symbolsZipPath) {
+        Remove-Item -LiteralPath $symbolsZipPath -Force
+    }
+    Compress-Archive -LiteralPath $sourcePdb -DestinationPath $symbolsZipPath -CompressionLevel Optimal
+}
+
 & $Iscc `
     "/DAppVersion=$Version" `
     "/DVersionInfoVersion=$numericVersion" `
@@ -111,11 +121,15 @@ if (-not (Test-Path -LiteralPath $setupPath -PathType Leaf)) {
 }
 
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-$checksumLines = foreach ($name in @(
+$checksumTargets = @(
     (Split-Path -Leaf $portablePath),
     (Split-Path -Leaf $setupPath),
     'LICENSE'
-)) {
+)
+if ($symbolsZipPath) {
+    $checksumTargets += (Split-Path -Leaf $symbolsZipPath)
+}
+$checksumLines = foreach ($name in $checksumTargets) {
     $hash = (Get-FileHash -LiteralPath (Join-Path $outDir $name) -Algorithm SHA256).Hash.ToLowerInvariant()
     "$hash  $name"
 }
@@ -124,4 +138,7 @@ $checksumPath = Join-Path $outDir 'SHA256SUMS.txt'
 
 Write-Output "Portable: $portablePath"
 Write-Output "Installer: $setupPath"
+if ($symbolsZipPath) {
+    Write-Output "Symbols: $symbolsZipPath"
+}
 Write-Output "Checksums: $checksumPath"

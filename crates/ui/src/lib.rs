@@ -34,14 +34,23 @@ pub fn run() {
     }
 
     let initial_settings = unis_app::load_ui_settings().unwrap_or_default();
+    let _self_heal = unis_app::initialize_runtime_observability(&initial_settings);
+    let graphics_guard =
+        unis_app::arm_graphics_startup_guard(initial_settings.diagnostics.force_software_rendering);
     let _instance_guard = if initial_settings.single_instance {
         match unis_app::acquire_single_instance() {
             unis_app::SingleInstanceOutcome::Primary(guard) => Some(guard),
-            unis_app::SingleInstanceOutcome::AlreadyRunning { .. } => return,
+            unis_app::SingleInstanceOutcome::AlreadyRunning { .. } => {
+                unis_app::flush_diagnostic_logs();
+                return;
+            }
         }
     } else {
         None
     };
+
+    let graphics_guard_cell = std::sync::Arc::new(graphics_guard);
+    let guard_for_window = graphics_guard_cell.clone();
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
@@ -79,13 +88,19 @@ pub fn run() {
                 window_min_size: Some(minimum),
                 ..TitleBar::window_options()
             };
-            gpui_kit::open_window(options, cx, |window, cx| {
+            let guard_inner = guard_for_window.clone();
+            gpui_kit::open_window(options, cx, move |window, cx| {
                 window.set_window_title("unis");
                 Theme::sync_system_appearance(Some(window), cx);
+                if let Some(guard) = guard_inner.as_ref() {
+                    guard.mark_succeeded();
+                }
                 cx.new(|cx| InventoryView::new(window, cx))
             })
             .detach_and_log_err(cx);
         });
+
+    unis_app::flush_diagnostic_logs();
 }
 
 fn resolve_initial_window_bounds(

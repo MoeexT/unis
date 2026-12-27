@@ -256,6 +256,7 @@ pub struct InventoryView {
     pub(crate) settings_search: Entity<InputState>,
     pub(crate) about_whats_new_open: bool,
     pub(crate) about_licenses_open: bool,
+    pub(crate) diagnostic_preview: Option<unis_app::DiagnosticReport>,
     pub(crate) history: HistoryState,
     history_backend: Arc<dyn HistoryBackend>,
     history_generation: u64,
@@ -957,6 +958,7 @@ impl InventoryView {
             settings_search,
             about_whats_new_open: false,
             about_licenses_open: false,
+            diagnostic_preview: None,
             history: HistoryState::default(),
             history_backend,
             history_generation: 0,
@@ -22931,5 +22933,37 @@ mod headless_tests {
                 .map(|s| s.intelligence.dismissed_reappearances.len()),
             Some(1)
         );
+    }
+
+    #[gpui_kit::test]
+    fn m9_diagnostic_report_composer_generates_scrubbed_preview_and_copies(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = open_view_with_settings(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            Arc::new(FakeActions::new()),
+            Locale::En,
+            Arc::new(MemorySettingsBackend::default()),
+        );
+        cx.update(|window, cx| {
+            window.click("nav-settings", cx);
+            window.render_frame(cx);
+            window.click("settings-cat-updates", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("settings-diag-generate").is_some());
+            assert!(window.try_find("settings-diag-preview").is_none());
+            window.click("settings-diag-generate", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("settings-diag-preview").is_some());
+            assert!(window.try_find("settings-diag-copy").is_some());
+            assert!(window.try_find("settings-diag-save").is_some());
+            window.click("settings-diag-copy", cx);
+            window.render_frame(cx);
+        });
+        let preview = view.read_with(cx, |view, _| view.diagnostic_preview.clone());
+        let report = preview.expect("diagnostic report generated");
+        assert!(report.markdown.contains("unis Diagnostic Report"));
+        assert!(report.github_issue_url.starts_with("https://github.com/"));
     }
 }

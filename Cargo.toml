@@ -51,6 +51,7 @@ windows = { version = "0.101.0", features = [
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_JobObjects",
+    "Win32_System_Kernel",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
     "Win32_System_RestartManager",
@@ -77,4 +78,7 @@ debug = false
 lto = "fat"
 codegen-units = 1
 opt-level = 3
-strip = "debuginfo"
+# Keep line-table symbols in external .pdb files on Windows MSVC for crash triage
+# without bloating the stripped release executable.
+debug = "line-tables-only"
+strip = "none"
