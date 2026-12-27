@@ -79,9 +79,12 @@ pub use uninstall::{
     execute_uninstall_system, plan_uninstall, resolve_target,
 };
 pub use unis_platform::{
+    InstanceGuard, SingleInstanceOutcome, acquire_single_instance, attach_parent_console,
+    has_redirection_guard, local_utc_offset_seconds, relaunch_without_redirection_guard, unix_now,
+};
+pub use unis_platform::{
     RestorePlan, RestorePlanItem, RestoreReport, WindowPickOutcome, WindowPickerCopy,
 };
-pub use unis_platform::{attach_parent_console, local_utc_offset_seconds, unix_now};
 
 /// Errors surfaced by application use cases.
 #[derive(Debug, thiserror::Error)]

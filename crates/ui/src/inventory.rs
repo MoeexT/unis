@@ -245,6 +245,9 @@ pub struct InventoryView {
     settings: UiSettings,
     settings_backend: Arc<dyn SettingsBackend>,
     settings_revision: u64,
+    settings_loaded: bool,
+    persist_window_bounds: bool,
+    user_navigated: bool,
     settings_error: Option<SettingsError>,
     history: HistoryState,
     history_backend: Arc<dyn HistoryBackend>,
@@ -334,6 +337,16 @@ impl InventoryPage {
         }
     }
 
+    fn from_startup(page: unis_core::StartupPage) -> Self {
+        match page {
+            unis_core::StartupPage::Software => Self::Software,
+            unis_core::StartupPage::StoreApps => Self::StoreApps,
+            unis_core::StartupPage::SystemComponents => Self::SystemComponents,
+            unis_core::StartupPage::Updates => Self::Updates,
+            unis_core::StartupPage::History => Self::History,
+        }
+    }
+
     fn index(self) -> usize {
         Self::ALL
             .iter()
@@ -372,7 +385,7 @@ struct SettingsError {
 }
 
 enum SettingsWrite {
-    Save(UiSettings),
+    Save(Box<UiSettings>),
     Reset,
 }
 
@@ -874,6 +887,7 @@ impl InventoryView {
         );
         let bounds_subscription = cx.observe_window_bounds(window, |this, window, cx| {
             this.update_column_fit(window, cx);
+            this.record_window_placement(window, cx);
         });
 
         let mut view = Self {
@@ -882,6 +896,9 @@ impl InventoryView {
             settings,
             settings_backend,
             settings_revision: 0,
+            settings_loaded: false,
+            persist_window_bounds: !cfg!(test),
+            user_navigated: false,
             settings_error: None,
             history: HistoryState::default(),
             history_backend,
@@ -1278,13 +1295,26 @@ impl InventoryView {
         self._settings_load_task = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |view, window, cx| {
+                view.settings_loaded = true;
                 if view.settings_revision != revision {
                     return;
                 }
                 match result {
                     Ok(settings) => {
                         view.settings_error = None;
+                        let startup = settings.startup_page;
                         view.apply_settings(settings, window, cx);
+                        if !view.user_navigated {
+                            let target = InventoryPage::from_startup(startup);
+                            if target != view.page {
+                                view.page = target;
+                                view.rebuild_rows(cx);
+                                if view.page == InventoryPage::History {
+                                    view.refresh_history(cx);
+                                }
+                                cx.notify();
+                            }
+                        }
                     }
                     Err(detail) => {
                         view.settings_error = Some(SettingsError {
@@ -1617,13 +1647,48 @@ impl InventoryView {
 
     fn update_column_fit(&mut self, window: &Window, cx: &mut Context<Self>) {
         let viewport = f32::from(window.viewport_size().width);
-        let available = viewport - f32::from(metrics::DETAILS_WIDTH);
+        let details_w = if self.settings.details_pane_visible {
+            f32::from(self.settings.details_pane_width)
+        } else {
+            0.0
+        };
+        let available = viewport - details_w;
         let available = (available > 0.).then(|| px(available));
         self.table.update(cx, |table, cx| {
             if table.delegate_mut().set_available_width(available) {
                 table.refresh(cx);
             }
         });
+    }
+
+    fn record_window_placement(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !self.persist_window_bounds
+            || !self.settings_loaded
+            || !self.settings.remember_window_placement
+        {
+            return;
+        }
+        let wb = window.window_bounds();
+        let maximized = matches!(wb, WindowBounds::Maximized(_));
+        let bounds = wb.get_bounds();
+        let width = f32::from(bounds.size.width).round().max(0.) as u32;
+        let height = f32::from(bounds.size.height).round().max(0.) as u32;
+        if width < unis_core::WINDOW_MIN_WIDTH || height < unis_core::WINDOW_MIN_HEIGHT {
+            return;
+        }
+        let placement = unis_core::WindowPlacement {
+            x: f32::from(bounds.origin.x).round() as i32,
+            y: f32::from(bounds.origin.y).round() as i32,
+            width,
+            height,
+            maximized,
+        }
+        .clamped();
+        if self.settings.window_placement == Some(placement) {
+            return;
+        }
+        self.settings.window_placement = Some(placement);
+        self.note_settings_changed(cx);
     }
 
     fn reset_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1635,7 +1700,7 @@ impl InventoryView {
 
     fn note_settings_changed(&mut self, cx: &mut Context<Self>) {
         self.settings_revision = self.settings_revision.wrapping_add(1);
-        let snapshot = self.settings.clone();
+        let snapshot = Box::new(self.settings.clone());
         self.enqueue_settings_write(SettingsWrite::Save(snapshot), cx);
         cx.notify();
     }
@@ -1704,6 +1769,7 @@ impl InventoryView {
     }
 
     fn select_page(&mut self, page: InventoryPage, window: &mut Window, cx: &mut Context<Self>) {
+        self.user_navigated = true;
         if self.page == page {
             return;
         }

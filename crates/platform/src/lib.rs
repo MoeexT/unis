@@ -47,7 +47,10 @@ pub use elevation::{
     write_elevation_response,
 };
 pub use history::{FileHistoryStore, HistoryStore, default_history_path, history_path_with};
-pub use host::attach_parent_console;
+pub use host::{
+    InstanceGuard, SingleInstanceOutcome, acquire_single_instance, attach_parent_console,
+    has_redirection_guard, relaunch_without_redirection_guard,
+};
 pub use icons::{
     FileIconCache, IconCache, IconExtractor, IconImage, WindowsIconExtractor,
     default_icon_cache_dir, icon_cache_dir_with,

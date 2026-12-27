@@ -8,8 +8,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
 use unis_core::{
-    AccentPreference, AppLanguage, BasePalettePreference, ColumnWidths, MotionPreference,
-    ThemePreference, UiSettings, WindowMaterialPreference,
+    AccentPreference, AppLanguage, BasePalettePreference, ColumnWidths, DiagnosticsSettings,
+    HighRiskSettings, IntegrationSettings, IntelligenceSettings, LeftoverExclusions,
+    MotionPreference, StartupPage, ThemePreference, UiSettings, UpdateSettings, VisibleColumns,
+    WindowMaterialPreference, WindowPlacement,
 };
 
 use crate::PlatformError;
@@ -228,6 +230,111 @@ fn parse_settings(bytes: &[u8]) -> UiSettings {
             install_date: width_value(widths.get("install_date"), fallback.install_date),
         };
     }
+    if let Some(page) = object
+        .get("startup_page")
+        .and_then(|value| serde_json::from_value::<StartupPage>(value.clone()).ok())
+    {
+        settings.startup_page = page;
+    }
+    if let Some(flag) = object
+        .get("remember_window_placement")
+        .and_then(Value::as_bool)
+    {
+        settings.remember_window_placement = flag;
+    }
+    if let Some(wp) = object
+        .get("window_placement")
+        .and_then(|value| serde_json::from_value::<WindowPlacement>(value.clone()).ok())
+    {
+        settings.window_placement = Some(wp);
+    }
+    if let Some(flag) = object.get("single_instance").and_then(Value::as_bool) {
+        settings.single_instance = flag;
+    }
+    if let Some(width) = object.get("details_pane_width").and_then(Value::as_u64) {
+        settings.details_pane_width = width.min(u64::from(u16::MAX)) as u16;
+    }
+    if let Some(flag) = object.get("details_pane_visible").and_then(Value::as_bool) {
+        settings.details_pane_visible = flag;
+    }
+    if let Some(cols) = object
+        .get("visible_columns")
+        .and_then(|value| serde_json::from_value::<VisibleColumns>(value.clone()).ok())
+    {
+        settings.visible_columns = cols;
+    }
+    if let Some(flag) = object
+        .get("confirm_delete_shortcut")
+        .and_then(Value::as_bool)
+    {
+        settings.confirm_delete_shortcut = flag;
+    }
+    if let Some(secs) = object.get("uninstall_timeout_secs").and_then(Value::as_u64) {
+        settings.uninstall_timeout_secs = secs.min(u64::from(u32::MAX)) as u32;
+    }
+    if let Some(flag) = object
+        .get("auto_scan_after_uninstall")
+        .and_then(Value::as_bool)
+    {
+        settings.auto_scan_after_uninstall = flag;
+    }
+    if let Some(flag) = object
+        .get("default_backup_before_cleanup")
+        .and_then(Value::as_bool)
+    {
+        settings.default_backup_before_cleanup = flag;
+    }
+    if let Some(days) = object.get("backup_retention_days").and_then(Value::as_u64) {
+        settings.backup_retention_days = days.min(u64::from(u16::MAX)) as u16;
+    }
+    if let Some(mb) = object.get("backup_warn_mb").and_then(Value::as_u64) {
+        settings.backup_warn_mb = mb.min(u64::from(u32::MAX)) as u32;
+    }
+    if let Some(exclusions) = object
+        .get("exclusions")
+        .and_then(|value| serde_json::from_value::<LeftoverExclusions>(value.clone()).ok())
+    {
+        settings.exclusions = exclusions;
+    }
+    if let Some(path) = object.get("custom_rules_path").and_then(Value::as_str) {
+        settings.custom_rules_path = Some(path.to_string());
+    }
+    if let Some(high_risk) = object
+        .get("high_risk")
+        .and_then(|value| serde_json::from_value::<HighRiskSettings>(value.clone()).ok())
+    {
+        settings.high_risk = high_risk;
+    }
+    if let Some(integration) = object
+        .get("integration")
+        .and_then(|value| serde_json::from_value::<IntegrationSettings>(value.clone()).ok())
+    {
+        settings.integration = integration;
+    }
+    if let Some(updates) = object
+        .get("updates")
+        .and_then(|value| serde_json::from_value::<UpdateSettings>(value.clone()).ok())
+    {
+        settings.updates = updates;
+    }
+    if let Some(diagnostics) = object
+        .get("diagnostics")
+        .and_then(|value| serde_json::from_value::<DiagnosticsSettings>(value.clone()).ok())
+    {
+        settings.diagnostics = diagnostics;
+    }
+    if let Some(intelligence) = object
+        .get("intelligence")
+        .and_then(|value| serde_json::from_value::<IntelligenceSettings>(value.clone()).ok())
+    {
+        settings.intelligence = intelligence;
+    }
+    if let Some(roots) = object
+        .get("portable_roots")
+        .and_then(|value| serde_json::from_value::<Vec<String>>(value.clone()).ok())
+    {
+        settings.portable_roots = roots;
+    }
     settings.normalized()
 }
 
@@ -370,6 +477,7 @@ mod tests {
             motion: MotionPreference::Reduced,
             include_system_and_updates: true,
             column_widths: ColumnWidths::from_array([321, 200, 120, 100, 130]),
+            ..UiSettings::default()
         };
         store.save(&settings).expect("save appearance");
         assert_eq!(store.load().expect("reload appearance"), settings);

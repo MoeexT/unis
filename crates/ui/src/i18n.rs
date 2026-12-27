@@ -72,7 +72,7 @@ impl Locale {
 impl From<AppLanguage> for Locale {
     fn from(language: AppLanguage) -> Self {
         match language {
-            AppLanguage::ZhCn => Locale::ZhCn,
+            AppLanguage::ZhCn | AppLanguage::ZhTw => Locale::ZhCn,
             AppLanguage::En => Locale::En,
         }
     }
