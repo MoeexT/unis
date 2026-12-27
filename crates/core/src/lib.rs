@@ -91,7 +91,8 @@ pub use uninstall::{
     MsiAction, UninstallCommand, is_product_code, parse as parse_uninstall_string,
 };
 pub use uninstall_plan::{
-    ELEVATION_PROTOCOL_VERSION, ElevationRequest, ElevationResponse, JobTransitionError, PlanError,
+    ELEVATION_PROTOCOL_VERSION, ElevatedCleanupMode, ElevatedCleanupRequest,
+    ElevatedCleanupResponse, ElevationRequest, ElevationResponse, JobTransitionError, PlanError,
     PlannedUninstallCommand, UninstallJob, UninstallMode, UninstallPlan, UninstallResult,
     classify_exit_code,
 };

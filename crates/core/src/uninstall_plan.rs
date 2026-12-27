@@ -232,6 +232,49 @@ impl ElevationResponse {
     }
 }
 
+/// Whether an elevated cleanup helper backs up targets into quarantine or
+/// permanently removes them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ElevatedCleanupMode {
+    Backup,
+    Permanent,
+}
+
+/// Allow-listed request sent to the one-shot elevated cleanup helper.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ElevatedCleanupRequest {
+    pub version: u32,
+    pub mode: ElevatedCleanupMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_name: Option<String>,
+    pub backup_root: std::path::PathBuf,
+    pub targets: Vec<crate::LeftoverTarget>,
+}
+
+/// Structured result written back by the one-shot elevated cleanup helper.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ElevatedCleanupResponse {
+    BackupCompleted {
+        manifest: crate::BackupManifest,
+        skipped_targets: usize,
+    },
+    PermanentDeleted {
+        deleted_targets: usize,
+        skipped_targets: usize,
+    },
+    NothingToDo,
+    Failed {
+        deleted_targets: usize,
+        skipped_targets: usize,
+        message: String,
+    },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JobTransitionError {
     from: JobState,

@@ -2,11 +2,17 @@
 
 use std::path::Path;
 
-use unis_core::{ElevationRequest, ElevationResponse, UninstallPlan};
+use unis_core::{
+    ELEVATION_PROTOCOL_VERSION, ElevatedCleanupMode, ElevatedCleanupRequest,
+    ElevatedCleanupResponse, ElevationRequest, ElevationResponse, UninstallPlan,
+    normalize_backup_targets,
+};
 use unis_platform::{
+    BackupRequest, BackupRunOutcome, BackupStore, DirectDeleteOutcome, DirectDeleteStore,
     MsiProductSource, NoopProcessObserver, PlatformError, ProcessRunOutcome, ProcessRunner,
-    UninstallRegistry, WindowsMsiProducts, WindowsProcessRunner, WindowsRegistry,
-    read_elevation_request_in, remove_ipc_file, write_elevation_response,
+    UninstallRegistry, WindowsBackupStore, WindowsMsiProducts, WindowsProcessRunner,
+    WindowsRegistry, read_cleanup_elevation_request_in, read_elevation_request_in, remove_ipc_file,
+    write_cleanup_elevation_response, write_elevation_response,
 };
 
 use crate::AppError;
@@ -14,6 +20,108 @@ use crate::inventory::list_installed_from;
 use crate::uninstall::process_spec;
 
 pub const ELEVATED_FLAG: &str = "--elevated";
+pub const ELEVATED_CLEANUP_FLAG: &str = "--elevated-cleanup";
+
+pub fn run_elevated_cleanup_request(request_path: &Path) -> Result<(), AppError> {
+    let root = unis_platform::ipc_directory()?;
+    run_elevated_cleanup_request_with(&root, request_path, |backup_root| {
+        WindowsBackupStore::new(backup_root.to_path_buf())
+    })
+}
+
+pub fn run_elevated_cleanup_request_with<S>(
+    ipc_root: &Path,
+    request_path: &Path,
+    make_store: impl FnOnce(&Path) -> S,
+) -> Result<(), AppError>
+where
+    S: BackupStore + DirectDeleteStore,
+{
+    let opened = read_cleanup_elevation_request_in(ipc_root, request_path)?;
+    remove_ipc_file(&opened.request_path);
+
+    let request = opened.request;
+    validate_cleanup_request(&request)?;
+    let targets = normalize_backup_targets(&request.targets);
+    if targets.is_empty() {
+        return Err(AppError::ElevationRejected);
+    }
+
+    let store = make_store(&request.backup_root);
+    let response = match request.mode {
+        ElevatedCleanupMode::Backup => {
+            let backup_request = BackupRequest {
+                app_id: request.app_id,
+                app_name: request.app_name,
+                targets,
+            };
+            match store.backup(&backup_request) {
+                Ok(BackupRunOutcome::Completed {
+                    manifest,
+                    skipped_targets,
+                }) => ElevatedCleanupResponse::BackupCompleted {
+                    manifest,
+                    skipped_targets,
+                },
+                Ok(BackupRunOutcome::NothingToDo) => ElevatedCleanupResponse::NothingToDo,
+                Ok(BackupRunOutcome::Cancelled(_)) => ElevatedCleanupResponse::Failed {
+                    deleted_targets: 0,
+                    skipped_targets: 0,
+                    message: "backup was cancelled".to_string(),
+                },
+                Err(error) => ElevatedCleanupResponse::Failed {
+                    deleted_targets: 0,
+                    skipped_targets: 0,
+                    message: error.to_string(),
+                },
+            }
+        }
+        ElevatedCleanupMode::Permanent => match store.delete_targets(&targets) {
+            Ok(DirectDeleteOutcome::Completed {
+                deleted_targets,
+                skipped_targets,
+            }) => ElevatedCleanupResponse::PermanentDeleted {
+                deleted_targets,
+                skipped_targets,
+            },
+            Ok(DirectDeleteOutcome::NothingToDo) => ElevatedCleanupResponse::NothingToDo,
+            Ok(DirectDeleteOutcome::Cancelled {
+                completed_targets, ..
+            }) => ElevatedCleanupResponse::Failed {
+                deleted_targets: completed_targets,
+                skipped_targets: 0,
+                message: "permanent cleanup was cancelled".to_string(),
+            },
+            Ok(DirectDeleteOutcome::Failed {
+                deleted_targets,
+                skipped_targets,
+                error,
+            }) => ElevatedCleanupResponse::Failed {
+                deleted_targets,
+                skipped_targets,
+                message: error.to_string(),
+            },
+            Err(error) => ElevatedCleanupResponse::Failed {
+                deleted_targets: 0,
+                skipped_targets: 0,
+                message: error.to_string(),
+            },
+        },
+    };
+    write_cleanup_elevation_response(&opened.result_path, &response)?;
+    Ok(())
+}
+
+fn validate_cleanup_request(request: &ElevatedCleanupRequest) -> Result<(), AppError> {
+    if request.version != ELEVATION_PROTOCOL_VERSION
+        || request.targets.is_empty()
+        || request.targets.len() > 4_096
+        || !request.backup_root.is_absolute()
+    {
+        return Err(AppError::ElevationRejected);
+    }
+    Ok(())
+}
 
 pub fn run_elevated_request(request_path: &Path) -> Result<(), AppError> {
     let root = unis_platform::ipc_directory()?;

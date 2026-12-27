@@ -1,10 +1,18 @@
 //! Application use cases for quarantine backups and restores.
 
-use unis_core::{BackupManifest, BackupSummary, LeftoverTarget, normalize_backup_targets};
+use std::path::PathBuf;
+
+use unis_core::{
+    BackupManifest, BackupSummary, ELEVATION_PROTOCOL_VERSION, ElevatedCleanupMode,
+    ElevatedCleanupRequest, ElevatedCleanupResponse, LeftoverTarget, NormalizedPath, RegistryHive,
+    SystemLocations, normalize_backup_targets,
+};
 use unis_platform::{
     BackupObserver, BackupPhase, BackupProgress, BackupRequest, BackupRunOutcome, BackupStore,
-    DirectDeleteObserver, DirectDeleteOutcome, DirectDeleteProgress, DirectDeleteStore,
-    OccupancyChecker, RestorePlan, RestoreReport, WindowsBackupStore, WindowsOccupancyChecker,
+    CleanupElevationBroker, DirectDeleteObserver, DirectDeleteOutcome, DirectDeleteProgress,
+    DirectDeleteStore, OccupancyChecker, PlatformError, RestorePlan, RestoreReport,
+    WindowsBackupStore, WindowsCleanupElevationBroker, WindowsOccupancyChecker,
+    current_system_locations, is_current_process_elevated,
 };
 
 use crate::AppError;
@@ -79,8 +87,7 @@ impl CleanupObserver for NoopCleanupObserver {}
 pub fn backup_selected_leftovers(
     session: &LeftoverPreviewSession,
 ) -> Result<CleanupOutcome, AppError> {
-    let store = WindowsBackupStore::default_location()?;
-    backup_selected_leftovers_with(session, &WindowsOccupancyChecker::new(), &store)
+    backup_selected_leftovers_observed(session, &mut NoopCleanupObserver)
 }
 
 /// Back up the selected leftovers after checking occupancy with injected ports.
@@ -99,12 +106,183 @@ pub fn backup_selected_leftovers_observed(
     observer: &mut dyn CleanupObserver,
 ) -> Result<CleanupOutcome, AppError> {
     let store = WindowsBackupStore::default_location()?;
-    backup_selected_leftovers_observed_with(
+    let backup_root = store.root().to_path_buf();
+    let locations = current_system_locations();
+    backup_selected_leftovers_observed_with_elevation(
         session,
         &WindowsOccupancyChecker::new(),
         &store,
+        &WindowsCleanupElevationBroker,
+        is_current_process_elevated(),
+        backup_root,
+        &locations,
         observer,
     )
+}
+
+/// Whether any target lives under a machine-scope path or HKLM registry key
+/// that typically requires administrator privileges to modify.
+pub fn targets_require_elevation(targets: &[LeftoverTarget], locations: &SystemLocations) -> bool {
+    targets
+        .iter()
+        .any(|target| target_requires_elevation(target, locations))
+}
+
+fn target_requires_elevation(target: &LeftoverTarget, locations: &SystemLocations) -> bool {
+    match target {
+        LeftoverTarget::RegistryKey(key) | LeftoverTarget::RegistryValue { key, .. } => {
+            key.hive == RegistryHive::LocalMachine
+        }
+        LeftoverTarget::FileSystem(path) => {
+            let Ok(normalized) = NormalizedPath::parse(path) else {
+                return false;
+            };
+            [
+                locations.program_files.as_deref(),
+                locations.program_files_x86.as_deref(),
+                locations.program_data.as_deref(),
+                locations.windows_dir.as_deref(),
+                locations.common_start_menu.as_deref(),
+                locations.public_desktop.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .filter_map(|root| NormalizedPath::parse(root).ok())
+            .any(|root| root.is_same_or_ancestor_of(&normalized))
+        }
+    }
+}
+
+fn is_access_denied_error(error: &PlatformError) -> bool {
+    matches!(
+        error,
+        PlatformError::AccessDenied | PlatformError::BackupRegistry { code: 5 }
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn backup_selected_leftovers_observed_with_elevation(
+    session: &LeftoverPreviewSession,
+    checker: &(impl OccupancyChecker + ?Sized),
+    store: &(impl BackupStore + ?Sized),
+    elevation: &(impl CleanupElevationBroker + ?Sized),
+    already_elevated: bool,
+    backup_root: PathBuf,
+    locations: &SystemLocations,
+    observer: &mut dyn CleanupObserver,
+) -> Result<CleanupOutcome, AppError> {
+    let targets = normalize_backup_targets(&session.selected_targets());
+    if targets.is_empty() {
+        return Err(AppError::NoTargetsSelected);
+    }
+    let total_targets = targets.len();
+    let cancelled_before_capture = || CleanupCancellation {
+        phase: CleanupPhase::CheckingOccupancy,
+        completed_targets: 0,
+        total_targets,
+        rolled_back: true,
+        mode: CleanupMode::Backup,
+    };
+    if observer.should_cancel() {
+        return Ok(CleanupOutcome::Cancelled(cancelled_before_capture()));
+    }
+    observer.progress(CleanupProgress {
+        phase: CleanupPhase::CheckingOccupancy,
+        completed_targets: 0,
+        total_targets,
+    });
+    let occupancy = check_occupancy_with(&targets, checker);
+    if observer.should_cancel() {
+        return Ok(CleanupOutcome::Cancelled(cancelled_before_capture()));
+    }
+    if occupancy.has_blockers() {
+        return Err(AppError::OccupancyBlocked);
+    }
+
+    let preview = session.preview();
+    let run_elevated = |targets: Vec<LeftoverTarget>,
+                        observer: &mut dyn CleanupObserver|
+     -> Result<CleanupOutcome, AppError> {
+        observer.progress(CleanupProgress {
+            phase: CleanupPhase::Capturing,
+            completed_targets: 0,
+            total_targets,
+        });
+        let request = ElevatedCleanupRequest {
+            version: ELEVATION_PROTOCOL_VERSION,
+            mode: ElevatedCleanupMode::Backup,
+            app_id: Some(preview.app_id.clone()),
+            app_name: Some(preview.app_name.clone()),
+            backup_root: backup_root.clone(),
+            targets,
+        };
+        match elevation.run_cleanup(&request) {
+            Ok(ElevatedCleanupResponse::BackupCompleted {
+                manifest,
+                skipped_targets,
+            }) => Ok(CleanupOutcome::Completed {
+                manifest,
+                skipped_targets,
+            }),
+            Ok(ElevatedCleanupResponse::NothingToDo) => Ok(CleanupOutcome::NothingToDo),
+            Ok(ElevatedCleanupResponse::Failed {
+                deleted_targets,
+                skipped_targets,
+                message,
+            }) => Err(AppError::ElevatedCleanupFailed {
+                deleted_targets,
+                skipped_targets,
+                message,
+            }),
+            Ok(ElevatedCleanupResponse::PermanentDeleted { .. }) => {
+                Err(AppError::UnexpectedElevatedOutcome)
+            }
+            Err(PlatformError::ElevationCancelled) => {
+                Ok(CleanupOutcome::Cancelled(CleanupCancellation {
+                    phase: CleanupPhase::Capturing,
+                    completed_targets: 0,
+                    total_targets,
+                    rolled_back: true,
+                    mode: CleanupMode::Backup,
+                }))
+            }
+            Err(error) => Err(error.into()),
+        }
+    };
+
+    if !already_elevated && targets_require_elevation(&targets, locations) {
+        return run_elevated(targets, observer);
+    }
+
+    let request = BackupRequest {
+        app_id: Some(preview.app_id.clone()),
+        app_name: Some(preview.app_name.clone()),
+        targets: targets.clone(),
+    };
+    let mut platform_observer = PlatformCleanupObserver { observer };
+    match store.backup_with_observer(&request, &mut platform_observer) {
+        Ok(BackupRunOutcome::Completed {
+            manifest,
+            skipped_targets,
+        }) => Ok(CleanupOutcome::Completed {
+            manifest,
+            skipped_targets,
+        }),
+        Ok(BackupRunOutcome::NothingToDo) => Ok(CleanupOutcome::NothingToDo),
+        Ok(BackupRunOutcome::Cancelled(cancellation)) => {
+            Ok(CleanupOutcome::Cancelled(CleanupCancellation {
+                phase: cleanup_phase(cancellation.phase),
+                completed_targets: cancellation.completed_targets,
+                total_targets: cancellation.total_targets,
+                rolled_back: cancellation.rolled_back,
+                mode: CleanupMode::Backup,
+            }))
+        }
+        Err(error) if !already_elevated && is_access_denied_error(&error) => {
+            run_elevated(targets, observer)
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Back up the selected leftovers with injected ports, reporting progress and
@@ -203,8 +381,7 @@ impl BackupObserver for PlatformCleanupObserver<'_> {
 pub fn delete_selected_leftovers(
     session: &LeftoverPreviewSession,
 ) -> Result<CleanupOutcome, AppError> {
-    let store = WindowsBackupStore::default_location()?;
-    delete_selected_leftovers_with(session, &WindowsOccupancyChecker::new(), &store)
+    delete_selected_leftovers_observed(session, &mut NoopCleanupObserver)
 }
 
 /// Permanently delete selected leftovers after checking occupancy with injected ports.
@@ -223,12 +400,153 @@ pub fn delete_selected_leftovers_observed(
     observer: &mut dyn CleanupObserver,
 ) -> Result<CleanupOutcome, AppError> {
     let store = WindowsBackupStore::default_location()?;
-    delete_selected_leftovers_observed_with(
+    let backup_root = store.root().to_path_buf();
+    let locations = current_system_locations();
+    delete_selected_leftovers_observed_with_elevation(
         session,
         &WindowsOccupancyChecker::new(),
         &store,
+        &WindowsCleanupElevationBroker,
+        is_current_process_elevated(),
+        backup_root,
+        &locations,
         observer,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn delete_selected_leftovers_observed_with_elevation(
+    session: &LeftoverPreviewSession,
+    checker: &(impl OccupancyChecker + ?Sized),
+    store: &(impl DirectDeleteStore + ?Sized),
+    elevation: &(impl CleanupElevationBroker + ?Sized),
+    already_elevated: bool,
+    backup_root: PathBuf,
+    locations: &SystemLocations,
+    observer: &mut dyn CleanupObserver,
+) -> Result<CleanupOutcome, AppError> {
+    let targets = normalize_backup_targets(&session.selected_targets());
+    if targets.is_empty() {
+        return Err(AppError::NoTargetsSelected);
+    }
+    let total_targets = targets.len();
+    let cancelled = |phase: CleanupPhase, completed_targets: usize| CleanupCancellation {
+        phase,
+        completed_targets,
+        total_targets,
+        rolled_back: completed_targets == 0,
+        mode: CleanupMode::Permanent,
+    };
+    if observer.should_cancel() {
+        return Ok(CleanupOutcome::Cancelled(cancelled(
+            CleanupPhase::CheckingOccupancy,
+            0,
+        )));
+    }
+    observer.progress(CleanupProgress {
+        phase: CleanupPhase::CheckingOccupancy,
+        completed_targets: 0,
+        total_targets,
+    });
+    let occupancy = check_occupancy_with(&targets, checker);
+    if observer.should_cancel() {
+        return Ok(CleanupOutcome::Cancelled(cancelled(
+            CleanupPhase::CheckingOccupancy,
+            0,
+        )));
+    }
+    if occupancy.has_blockers() {
+        return Err(AppError::OccupancyBlocked);
+    }
+
+    let preview = session.preview();
+    let run_elevated = |targets: Vec<LeftoverTarget>,
+                        observer: &mut dyn CleanupObserver|
+     -> Result<CleanupOutcome, AppError> {
+        observer.progress(CleanupProgress {
+            phase: CleanupPhase::Deleting,
+            completed_targets: 0,
+            total_targets,
+        });
+        let request = ElevatedCleanupRequest {
+            version: ELEVATION_PROTOCOL_VERSION,
+            mode: ElevatedCleanupMode::Permanent,
+            app_id: Some(preview.app_id.clone()),
+            app_name: Some(preview.app_name.clone()),
+            backup_root: backup_root.clone(),
+            targets,
+        };
+        match elevation.run_cleanup(&request) {
+            Ok(ElevatedCleanupResponse::PermanentDeleted {
+                deleted_targets,
+                skipped_targets,
+            }) => Ok(CleanupOutcome::Deleted {
+                deleted_targets,
+                skipped_targets,
+            }),
+            Ok(ElevatedCleanupResponse::NothingToDo) => Ok(CleanupOutcome::NothingToDo),
+            Ok(ElevatedCleanupResponse::Failed {
+                deleted_targets,
+                skipped_targets,
+                message,
+            }) => Err(AppError::ElevatedCleanupFailed {
+                deleted_targets,
+                skipped_targets,
+                message,
+            }),
+            Ok(ElevatedCleanupResponse::BackupCompleted { .. }) => {
+                Err(AppError::UnexpectedElevatedOutcome)
+            }
+            Err(PlatformError::ElevationCancelled) => Ok(CleanupOutcome::Cancelled(cancelled(
+                CleanupPhase::Deleting,
+                0,
+            ))),
+            Err(error) => Err(error.into()),
+        }
+    };
+
+    if !already_elevated && targets_require_elevation(&targets, locations) {
+        return run_elevated(targets, observer);
+    }
+
+    let mut platform_observer = DirectDeletePlatformObserver { observer };
+    match store.delete_targets_with_observer(&targets, &mut platform_observer) {
+        Ok(DirectDeleteOutcome::Completed {
+            deleted_targets,
+            skipped_targets,
+        }) => Ok(CleanupOutcome::Deleted {
+            deleted_targets,
+            skipped_targets,
+        }),
+        Ok(DirectDeleteOutcome::NothingToDo) => Ok(CleanupOutcome::NothingToDo),
+        Ok(DirectDeleteOutcome::Cancelled {
+            completed_targets, ..
+        }) => Ok(CleanupOutcome::Cancelled(cancelled(
+            CleanupPhase::Deleting,
+            completed_targets,
+        ))),
+        Ok(DirectDeleteOutcome::Failed {
+            deleted_targets,
+            skipped_targets,
+            error,
+        }) if deleted_targets == 0 && !already_elevated && is_access_denied_error(&error) => {
+            let _ = skipped_targets;
+            run_elevated(targets, observer)
+        }
+        Ok(DirectDeleteOutcome::Failed {
+            deleted_targets,
+            skipped_targets,
+            error,
+        }) => Err(AppError::PermanentDeleteFailed {
+            deleted_targets,
+            skipped_targets,
+            source: *error,
+        }),
+        Err(error) if !already_elevated && is_access_denied_error(&error) => {
+            run_elevated(targets, observer)
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Permanently delete selected leftovers with injected ports.
@@ -1413,6 +1731,148 @@ mod tests {
                 completed_targets: 1,
                 total_targets: 2,
                 rolled_back: false,
+                mode: CleanupMode::Permanent,
+            })
+        );
+    }
+
+    struct FakeCleanupElevation {
+        result: Result<ElevatedCleanupResponse, PlatformError>,
+        requests: parking_lot::Mutex<Vec<ElevatedCleanupRequest>>,
+    }
+
+    impl FakeCleanupElevation {
+        fn returning(result: Result<ElevatedCleanupResponse, PlatformError>) -> Self {
+            Self {
+                result,
+                requests: parking_lot::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl CleanupElevationBroker for FakeCleanupElevation {
+        fn run_cleanup(
+            &self,
+            request: &ElevatedCleanupRequest,
+        ) -> Result<ElevatedCleanupResponse, PlatformError> {
+            self.requests.lock().push(request.clone());
+            self.result.clone()
+        }
+    }
+
+    #[test]
+    fn targets_require_elevation_identifies_machine_paths_and_hklm() {
+        let locations = SystemLocations {
+            program_files: Some(PathBuf::from(r"C:\Program Files")),
+            program_files_x86: Some(PathBuf::from(r"C:\Program Files (x86)")),
+            program_data: Some(PathBuf::from(r"C:\ProgramData")),
+            local_app_data: Some(PathBuf::from(r"C:\Users\Contoso\AppData\Local")),
+            ..SystemLocations::default()
+        };
+
+        assert!(targets_require_elevation(
+            &[LeftoverTarget::FileSystem(PathBuf::from(
+                r"C:\ProgramData\Contoso\Suite"
+            ))],
+            &locations
+        ));
+        assert!(targets_require_elevation(
+            &[LeftoverTarget::RegistryKey(unis_core::RegistryKeyRef::new(
+                RegistryHive::LocalMachine,
+                unis_core::RegistryView::Registry32,
+                r"Software\Contoso",
+            ))],
+            &locations
+        ));
+        assert!(!targets_require_elevation(
+            &[LeftoverTarget::FileSystem(PathBuf::from(
+                r"C:\Users\Contoso\AppData\Local\Contoso"
+            ))],
+            &locations
+        ));
+    }
+
+    #[test]
+    fn permanent_cleanup_elevates_machine_targets_and_handles_uac_cancel() {
+        let locations = SystemLocations {
+            program_data: Some(PathBuf::from(r"C:\ProgramData")),
+            ..SystemLocations::default()
+        };
+        let report = unis_core::LeftoverReport {
+            app_id: "scan:contoso".to_string(),
+            app_name: "Contoso".to_string(),
+            items: vec![unis_core::ClassifiedLeftover {
+                candidate: unis_core::LeftoverCandidate::filesystem(
+                    r"C:\ProgramData\Contoso\Suite",
+                    unis_core::LeftoverSource::ApplicationData,
+                    unis_core::OwnershipEvidence::UserConfirmed,
+                    unis_core::PathFacts::default(),
+                ),
+                classification: unis_core::LeftoverClass::SafeToClean,
+                reason: unis_core::LeftoverReason::UserConfirmed,
+                observed_size_bytes: Some(128),
+            }],
+            diff: None,
+        };
+        let session = LeftoverPreviewSession::from_report(&report);
+        let checker = FakeChecker::new(vec![PathInspection::inspected(
+            r"C:\ProgramData\Contoso\Suite",
+            Vec::new(),
+            false,
+            None,
+        )]);
+        let store = FakeDirectStore::new(DirectDeleteOutcome::NothingToDo);
+        let broker =
+            FakeCleanupElevation::returning(Ok(ElevatedCleanupResponse::PermanentDeleted {
+                deleted_targets: 1,
+                skipped_targets: 0,
+            }));
+        let mut observer = RecordingObserver::default();
+
+        let outcome = delete_selected_leftovers_observed_with_elevation(
+            &session,
+            &checker,
+            &store,
+            &broker,
+            false,
+            PathBuf::from(r"C:\Users\Contoso\AppData\Local\unis\backups"),
+            &locations,
+            &mut observer,
+        )
+        .expect("elevated permanent delete");
+        assert_eq!(
+            outcome,
+            CleanupOutcome::Deleted {
+                deleted_targets: 1,
+                skipped_targets: 0,
+            }
+        );
+        assert_eq!(broker.requests.lock().len(), 1);
+        assert_eq!(
+            broker.requests.lock()[0].mode,
+            ElevatedCleanupMode::Permanent
+        );
+
+        let cancelled_broker =
+            FakeCleanupElevation::returning(Err(PlatformError::ElevationCancelled));
+        let cancelled = delete_selected_leftovers_observed_with_elevation(
+            &session,
+            &checker,
+            &store,
+            &cancelled_broker,
+            false,
+            PathBuf::from(r"C:\Users\Contoso\AppData\Local\unis\backups"),
+            &locations,
+            &mut observer,
+        )
+        .expect("UAC cancel returns CleanupOutcome::Cancelled");
+        assert_eq!(
+            cancelled,
+            CleanupOutcome::Cancelled(CleanupCancellation {
+                phase: CleanupPhase::Deleting,
+                completed_targets: 0,
+                total_targets: 1,
+                rolled_back: true,
                 mode: CleanupMode::Permanent,
             })
         );

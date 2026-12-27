@@ -3,12 +3,16 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use unis_core::{ElevationRequest, ElevationResponse};
+use unis_core::{
+    ElevatedCleanupRequest, ElevatedCleanupResponse, ElevationRequest, ElevationResponse,
+};
 
 use crate::PlatformError;
 use crate::process::ProcessObserver;
 
 const MAX_IPC_FILE_BYTES: u64 = 64 * 1024;
+const MAX_CLEANUP_IPC_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_ELEVATED_CLEANUP_TARGETS: usize = 4_096;
 const TOKEN_HEX_LEN: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,6 +26,60 @@ pub struct OpenedElevationRequest {
     pub request_path: PathBuf,
     pub result_path: PathBuf,
     pub request: ElevationRequest,
+}
+
+#[derive(Debug)]
+pub struct OpenedCleanupElevationRequest {
+    pub request_path: PathBuf,
+    pub result_path: PathBuf,
+    pub request: ElevatedCleanupRequest,
+}
+
+pub trait CleanupElevationBroker {
+    fn run_cleanup(
+        &self,
+        request: &ElevatedCleanupRequest,
+    ) -> Result<ElevatedCleanupResponse, PlatformError>;
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WindowsCleanupElevationBroker;
+
+impl CleanupElevationBroker for WindowsCleanupElevationBroker {
+    fn run_cleanup(
+        &self,
+        request: &ElevatedCleanupRequest,
+    ) -> Result<ElevatedCleanupResponse, PlatformError> {
+        platform_elevate_cleanup(request)
+    }
+}
+
+pub fn is_current_process_elevated() -> bool {
+    platform_is_elevated()
+}
+
+#[cfg(not(windows))]
+fn platform_is_elevated() -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn platform_is_elevated() -> bool {
+    windows_elevation::is_current_process_elevated()
+}
+
+#[cfg(not(windows))]
+fn platform_elevate_cleanup(
+    _request: &ElevatedCleanupRequest,
+) -> Result<ElevatedCleanupResponse, PlatformError> {
+    Err(PlatformError::Unsupported)
+}
+
+#[cfg(windows)]
+fn platform_elevate_cleanup(
+    request: &ElevatedCleanupRequest,
+) -> Result<ElevatedCleanupResponse, PlatformError> {
+    windows_elevation::run_cleanup(request)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,6 +235,90 @@ pub fn read_elevation_response(result_path: &Path) -> Result<ElevationResponse, 
     read_response(result_path)
 }
 
+pub fn create_cleanup_elevation_request(
+    request: &ElevatedCleanupRequest,
+) -> Result<PendingElevationFiles, PlatformError> {
+    let root = ipc_directory()?;
+    create_cleanup_elevation_request_in(&root, request)
+}
+
+pub fn create_cleanup_elevation_request_in(
+    root: &Path,
+    request: &ElevatedCleanupRequest,
+) -> Result<PendingElevationFiles, PlatformError> {
+    platform_create_cleanup_request(root, request)
+}
+
+#[cfg(windows)]
+fn platform_create_cleanup_request(
+    root: &Path,
+    request: &ElevatedCleanupRequest,
+) -> Result<PendingElevationFiles, PlatformError> {
+    windows_elevation::create_cleanup_request(root, request)
+}
+
+#[cfg(not(windows))]
+fn platform_create_cleanup_request(
+    _root: &Path,
+    _request: &ElevatedCleanupRequest,
+) -> Result<PendingElevationFiles, PlatformError> {
+    Err(PlatformError::Unsupported)
+}
+
+#[cfg(windows)]
+pub fn read_cleanup_elevation_request_in(
+    root: &Path,
+    request_path: &Path,
+) -> Result<OpenedCleanupElevationRequest, PlatformError> {
+    windows_elevation::read_cleanup_request(root, request_path)
+}
+
+#[cfg(not(windows))]
+pub fn read_cleanup_elevation_request_in(
+    _root: &Path,
+    _request_path: &Path,
+) -> Result<OpenedCleanupElevationRequest, PlatformError> {
+    Err(PlatformError::Unsupported)
+}
+
+pub fn write_cleanup_elevation_response(
+    result_path: &Path,
+    response: &ElevatedCleanupResponse,
+) -> Result<(), PlatformError> {
+    let bytes = serde_json::to_vec(response).map_err(|_| PlatformError::Ipc {
+        reason: "cannot encode response",
+    })?;
+    if bytes.len() as u64 > MAX_CLEANUP_IPC_FILE_BYTES {
+        return Err(PlatformError::Ipc {
+            reason: "response is too large",
+        });
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(result_path)
+        .map_err(|_| PlatformError::Ipc {
+            reason: "cannot create response",
+        })?;
+    std::io::Write::write_all(&mut file, &bytes).map_err(|_| PlatformError::Ipc {
+        reason: "cannot write response",
+    })
+}
+
+pub fn read_cleanup_elevation_response(
+    result_path: &Path,
+) -> Result<ElevatedCleanupResponse, PlatformError> {
+    let bytes = read_limited_ipc_file(
+        result_path,
+        MAX_CLEANUP_IPC_FILE_BYTES,
+        "cannot read response",
+        "response is too large",
+    )?;
+    serde_json::from_slice(&bytes).map_err(|_| PlatformError::Ipc {
+        reason: "invalid response",
+    })
+}
+
 fn read_response(result_path: &Path) -> Result<ElevationResponse, PlatformError> {
     let bytes = read_small_file(result_path, "cannot read response", "response is too large")?;
     let response: ElevationResponse =
@@ -216,16 +358,22 @@ mod windows_elevation {
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
-    use unis_core::{ELEVATION_PROTOCOL_VERSION, ElevationRequest, ElevationResponse};
-    use windows::Win32::Foundation::ERROR_CANCELLED;
+    use unis_core::{
+        ELEVATION_PROTOCOL_VERSION, ElevatedCleanupRequest, ElevatedCleanupResponse,
+        ElevationRequest, ElevationResponse,
+    };
+    use windows::Win32::Foundation::{ERROR_CANCELLED, HANDLE};
     use windows::Win32::Security::Cryptography::{
         BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
+    };
+    use windows::Win32::Security::{
+        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
     };
     use windows::Win32::System::Com::{
         COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
     };
     use windows::Win32::System::JobObjects::AssignProcessToJobObject;
-    use windows::Win32::System::Threading::GetProcessId;
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessId, OpenProcessToken};
     use windows::Win32::UI::Shell::{
         FOLDERID_LocalAppData, KNOWN_FOLDER_FLAG, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC,
         SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, SHGetKnownFolderPath, ShellExecuteExW,
@@ -233,13 +381,40 @@ mod windows_elevation {
     use windows::core::{PCWSTR, PWSTR};
 
     use super::{
-        MAX_IPC_FILE_BYTES, OpenedElevationRequest, PendingElevationFiles, TOKEN_HEX_LEN,
-        parse_request_name, read_response,
+        MAX_CLEANUP_IPC_FILE_BYTES, MAX_ELEVATED_CLEANUP_TARGETS, MAX_IPC_FILE_BYTES,
+        OpenedCleanupElevationRequest, OpenedElevationRequest, PendingElevationFiles,
+        TOKEN_HEX_LEN, parse_request_name, read_cleanup_elevation_response, read_limited_ipc_file,
+        read_response,
     };
     use crate::elevation::ElevatedRunOutcome;
     use crate::process::ProcessObserver;
     use crate::process::windows_process::{self, OwnedHandle, WaitOutcome, quote_argument};
     use crate::{PlatformError, windows_error_code};
+
+    pub(super) fn is_current_process_elevated() -> bool {
+        let mut token = HANDLE::default();
+        // SAFETY: `GetCurrentProcess` returns a valid pseudo-handle and `token`
+        // is a valid writable out-pointer.
+        let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) };
+        if opened.is_err() || token.is_invalid() {
+            return false;
+        }
+        let token = OwnedHandle(token);
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut returned = 0u32;
+        // SAFETY: `token` is a valid queryable token handle and `elevation`
+        // matches the `TokenElevation` buffer size.
+        let queried = unsafe {
+            GetTokenInformation(
+                token.0,
+                TokenElevation,
+                Some((&raw mut elevation).cast()),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &raw mut returned,
+            )
+        };
+        queried.is_ok() && elevation.TokenIsElevated != 0
+    }
 
     struct CoTaskMemory(PWSTR);
 
@@ -533,6 +708,164 @@ mod windows_elevation {
         }
     }
 
+    pub(super) fn create_cleanup_request(
+        root: &Path,
+        request: &ElevatedCleanupRequest,
+    ) -> Result<PendingElevationFiles, PlatformError> {
+        validate_cleanup_request(request)?;
+        std::fs::create_dir_all(root).map_err(|_| PlatformError::Ipc {
+            reason: "cannot create IPC directory",
+        })?;
+        let root = std::fs::canonicalize(root).map_err(|_| PlatformError::Ipc {
+            reason: "cannot resolve IPC directory",
+        })?;
+        let token = random_token()?;
+        let request_path = root.join(format!("unis-{token}.request.json"));
+        let result_path = root.join(format!("unis-{token}.result.json"));
+        let bytes = serde_json::to_vec(request).map_err(|_| PlatformError::Ipc {
+            reason: "cannot encode request",
+        })?;
+        if bytes.len() as u64 > MAX_CLEANUP_IPC_FILE_BYTES {
+            return Err(PlatformError::Ipc {
+                reason: "request is too large",
+            });
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&request_path)
+            .map_err(|_| PlatformError::Ipc {
+                reason: "cannot create request",
+            })?;
+        std::io::Write::write_all(&mut file, &bytes).map_err(|_| {
+            let _ = std::fs::remove_file(&request_path);
+            PlatformError::Ipc {
+                reason: "cannot write request",
+            }
+        })?;
+        Ok(PendingElevationFiles {
+            request_path,
+            result_path,
+        })
+    }
+
+    pub(super) fn read_cleanup_request(
+        root: &Path,
+        request_path: &Path,
+    ) -> Result<OpenedCleanupElevationRequest, PlatformError> {
+        let root = std::fs::canonicalize(root).map_err(|_| PlatformError::Ipc {
+            reason: "cannot resolve IPC directory",
+        })?;
+        let canonical = std::fs::canonicalize(request_path).map_err(|_| PlatformError::Ipc {
+            reason: "cannot open request",
+        })?;
+        let original_name = request_path.file_name();
+        if canonical.parent() != Some(root.as_path())
+            || original_name.is_none()
+            || canonical.file_name() != original_name
+        {
+            return Err(PlatformError::Ipc {
+                reason: "request is outside the IPC directory",
+            });
+        }
+        let file_name =
+            canonical
+                .file_name()
+                .and_then(OsStr::to_str)
+                .ok_or(PlatformError::Ipc {
+                    reason: "invalid request name",
+                })?;
+        let token = parse_request_name(file_name)?.to_string();
+        let bytes = read_limited_ipc_file(
+            &canonical,
+            MAX_CLEANUP_IPC_FILE_BYTES,
+            "cannot read request",
+            "request is too large",
+        )?;
+        let request: ElevatedCleanupRequest =
+            serde_json::from_slice(&bytes).map_err(|_| PlatformError::Ipc {
+                reason: "invalid request",
+            })?;
+        validate_cleanup_request(&request)?;
+        Ok(OpenedCleanupElevationRequest {
+            request_path: canonical,
+            result_path: root.join(format!("unis-{token}.result.json")),
+            request,
+        })
+    }
+
+    fn validate_cleanup_request(request: &ElevatedCleanupRequest) -> Result<(), PlatformError> {
+        if request.version != ELEVATION_PROTOCOL_VERSION
+            || request.targets.is_empty()
+            || request.targets.len() > MAX_ELEVATED_CLEANUP_TARGETS
+            || !request.backup_root.is_absolute()
+        {
+            return Err(PlatformError::Ipc {
+                reason: "invalid request",
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn run_cleanup(
+        request: &ElevatedCleanupRequest,
+    ) -> Result<ElevatedCleanupResponse, PlatformError> {
+        let executable = std::env::current_exe().map_err(|_| PlatformError::Ipc {
+            reason: "cannot locate unis executable",
+        })?;
+        let pending = super::create_cleanup_elevation_request(request)?;
+        let executable = wide(executable.as_os_str());
+        let verb = wide(OsStr::new("runas"));
+        let parameters_text = format!(
+            "{} {}",
+            quote_argument("--elevated-cleanup"),
+            quote_argument(&pending.request_path.to_string_lossy())
+        );
+        let parameters = wide(OsStr::new(&parameters_text));
+
+        let _com = ComApartment::new();
+        let mut execute = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+            lpVerb: PCWSTR(verb.as_ptr()),
+            lpFile: PCWSTR(executable.as_ptr()),
+            lpParameters: PCWSTR(parameters.as_ptr()),
+            nShow: 0,
+            ..SHELLEXECUTEINFOW::default()
+        };
+        // SAFETY: the structure contains pointers to live NUL-terminated strings
+        // and is valid for the duration of the ShellExecuteExW call.
+        if let Err(error) = unsafe { ShellExecuteExW(&mut execute) } {
+            super::remove_ipc_file(&pending.request_path);
+            let code = windows_error_code(&error);
+            return if code == ERROR_CANCELLED.0 {
+                Err(PlatformError::ElevationCancelled)
+            } else {
+                Err(PlatformError::ProcessLaunch { code })
+            };
+        }
+        if execute.hProcess.is_invalid() {
+            super::remove_ipc_file(&pending.request_path);
+            return Err(PlatformError::Ipc {
+                reason: "elevation helper did not return a process handle",
+            });
+        }
+        let process = OwnedHandle(execute.hProcess);
+        // SAFETY: the process handle came from ShellExecuteExW.
+        let pid = unsafe { GetProcessId(process.0) };
+        let mut observer = crate::process::NoopProcessObserver;
+        let wait = windows_process::wait_for_process(process.0, None, None, pid, &mut observer);
+        let response = match wait {
+            Ok(WaitOutcome::Exited(0)) => read_cleanup_elevation_response(&pending.result_path),
+            Ok(WaitOutcome::Exited(code)) => Err(PlatformError::ElevationHelperFailed { code }),
+            Ok(_) => Err(PlatformError::ElevationHelperFailed { code: 1 }),
+            Err(error) => Err(error),
+        };
+        super::remove_ipc_file(&pending.request_path);
+        super::remove_ipc_file(&pending.result_path);
+        response
+    }
+
     fn wide(value: &OsStr) -> Vec<u16> {
         value.encode_wide().chain(std::iter::once(0)).collect()
     }
@@ -562,6 +895,15 @@ fn read_small_file(
     open_reason: &'static str,
     size_reason: &'static str,
 ) -> Result<Vec<u8>, PlatformError> {
+    read_limited_ipc_file(path, MAX_IPC_FILE_BYTES, open_reason, size_reason)
+}
+
+fn read_limited_ipc_file(
+    path: &Path,
+    max_bytes: u64,
+    open_reason: &'static str,
+    size_reason: &'static str,
+) -> Result<Vec<u8>, PlatformError> {
     use std::io::Read as _;
 
     let file = std::fs::File::open(path).map_err(|_| PlatformError::Ipc {
@@ -570,18 +912,18 @@ fn read_small_file(
     let metadata = file.metadata().map_err(|_| PlatformError::Ipc {
         reason: open_reason,
     })?;
-    if !metadata.is_file() || metadata.len() > MAX_IPC_FILE_BYTES {
+    if !metadata.is_file() || metadata.len() > max_bytes {
         return Err(PlatformError::Ipc {
             reason: size_reason,
         });
     }
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.take(MAX_IPC_FILE_BYTES + 1)
+    file.take(max_bytes + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| PlatformError::Ipc {
             reason: open_reason,
         })?;
-    if bytes.len() as u64 > MAX_IPC_FILE_BYTES {
+    if bytes.len() as u64 > max_bytes {
         return Err(PlatformError::Ipc {
             reason: size_reason,
         });

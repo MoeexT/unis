@@ -33,9 +33,13 @@ pub use discovery::{
     RegistryDiscoveryProgress, WindowsLeftoverLocationDiscovery,
 };
 pub use elevation::{
-    ElevatedRunOutcome, ElevationBroker, PendingElevationFiles, WindowsElevationBroker,
-    create_elevation_request, create_elevation_request_in, ipc_directory, read_elevation_request,
-    read_elevation_request_in, read_elevation_response, remove_ipc_file, result_path_for,
+    CleanupElevationBroker, ElevatedRunOutcome, ElevationBroker, OpenedCleanupElevationRequest,
+    PendingElevationFiles, WindowsCleanupElevationBroker, WindowsElevationBroker,
+    create_cleanup_elevation_request, create_cleanup_elevation_request_in,
+    create_elevation_request, create_elevation_request_in, ipc_directory,
+    is_current_process_elevated, read_cleanup_elevation_request_in,
+    read_cleanup_elevation_response, read_elevation_request, read_elevation_request_in,
+    read_elevation_response, remove_ipc_file, result_path_for, write_cleanup_elevation_response,
     write_elevation_response,
 };
 pub use history::{FileHistoryStore, HistoryStore, default_history_path, history_path_with};
@@ -137,6 +141,10 @@ pub enum PlatformError {
     BackupTooLarge,
     #[error("reading or writing a backup failed")]
     BackupIo,
+    #[error("administrator privileges are required to modify one or more selected targets")]
+    AccessDenied,
+    #[error("removing one or more selected targets failed")]
+    CleanupIo,
     #[error("the backup was cancelled")]
     BackupCancelled,
     #[error("a backup could not be rolled back completely; its staging directory was preserved")]

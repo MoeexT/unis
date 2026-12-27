@@ -10,6 +10,8 @@ fn main() {
 
     let exit_code = if rest.first().map(String::as_str) == Some(unis_app::ELEVATED_FLAG) {
         run_elevated_helper(&rest[1..])
+    } else if rest.first().map(String::as_str) == Some(unis_app::ELEVATED_CLEANUP_FLAG) {
+        run_elevated_cleanup_helper(&rest[1..])
     } else {
         match unis_cli::run(rest) {
             Ok(code) => code,
@@ -31,6 +33,20 @@ fn run_elevated_helper(args: &[String]) -> u32 {
         Ok(()) => 0,
         Err(error) => {
             eprintln!("elevated helper failed: {error}");
+            1
+        }
+    }
+}
+
+fn run_elevated_cleanup_helper(args: &[String]) -> u32 {
+    let [request_path] = args else {
+        eprintln!("usage: unis --elevated-cleanup <request-file>");
+        return 2;
+    };
+    match unis_app::run_elevated_cleanup_request(std::path::Path::new(request_path)) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("elevated cleanup helper failed: {error}");
             1
         }
     }

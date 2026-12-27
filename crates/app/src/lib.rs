@@ -28,7 +28,10 @@ pub use backup::{
     prepare_restore_with, restore_backup, restore_backup_selected, restore_backup_selected_with,
     restore_backup_with,
 };
-pub use elevation::{ELEVATED_FLAG, run_elevated_request, run_elevated_request_with};
+pub use elevation::{
+    ELEVATED_CLEANUP_FLAG, ELEVATED_FLAG, run_elevated_cleanup_request,
+    run_elevated_cleanup_request_with, run_elevated_request, run_elevated_request_with,
+};
 pub use history::{
     HistoryRefresh, load_history, load_history_and_recheck, load_history_and_recheck_with,
     load_history_with, recheck_pending, record_history, record_history_and_refresh,
@@ -96,6 +99,12 @@ pub enum AppError {
     PerUserElevationRequired,
     #[error("the elevated helper produced an unexpected process outcome")]
     UnexpectedElevatedOutcome,
+    #[error("elevated cleanup failed: {message}")]
+    ElevatedCleanupFailed {
+        deleted_targets: usize,
+        skipped_targets: usize,
+        message: String,
+    },
     #[error("no leftovers are selected")]
     NoTargetsSelected,
     #[error("selected leftovers are in use or their occupancy could not be verified")]

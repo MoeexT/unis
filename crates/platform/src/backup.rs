@@ -753,7 +753,11 @@ mod system {
                 let cancel = DirectDeleteBackupObserver {
                     observer: &mut *observer,
                 };
-                match ensure_tree_removable(path, Some(&cancel)) {
+                match ensure_tree_removable_with_fallback(
+                    path,
+                    Some(&cancel),
+                    &PlatformError::CleanupIo,
+                ) {
                     Ok(()) => {}
                     Err(PlatformError::BackupCancelled) => {
                         return Ok(DirectDeleteOutcome::Cancelled {
@@ -785,6 +789,9 @@ mod system {
             match delete_direct_target(target) {
                 Ok(true) => deleted_targets += 1,
                 Ok(false) => skipped_targets += 1,
+                Err(PlatformError::AccessDenied) if deleted_targets == 0 => {
+                    return Err(PlatformError::AccessDenied);
+                }
                 Err(error) => {
                     return Ok(DirectDeleteOutcome::Failed {
                         deleted_targets,
@@ -824,12 +831,14 @@ mod system {
                 match fs::symlink_metadata(path) {
                     Ok(_) => {}
                     Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-                    Err(_) => return Err(PlatformError::BackupIo),
+                    Err(error) => {
+                        return Err(io_error_to_platform(&error, &PlatformError::CleanupIo));
+                    }
                 }
-                remove_path(path)?;
+                remove_path_with_fallback(path, &PlatformError::CleanupIo)?;
                 match fs::symlink_metadata(path) {
                     Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
-                    _ => Err(PlatformError::BackupIo),
+                    _ => Err(PlatformError::CleanupIo),
                 }
             }
             LeftoverTarget::RegistryKey(key) => {
@@ -838,7 +847,7 @@ mod system {
                 }
                 delete_registry_key(key)?;
                 if registry_key_exists(key)? {
-                    Err(PlatformError::BackupRegistry { code: 5 })
+                    Err(PlatformError::AccessDenied)
                 } else {
                     Ok(true)
                 }
@@ -849,7 +858,7 @@ mod system {
                 }
                 delete_registry_value(key, name)?;
                 if registry_value_exists(key, name)? {
-                    Err(PlatformError::BackupRegistry { code: 5 })
+                    Err(PlatformError::AccessDenied)
                 } else {
                     Ok(true)
                 }
@@ -1078,7 +1087,7 @@ mod system {
                     }));
                 }
                 Err(error) if error.raw_os_error() == Some(ERROR_NOT_SAME_DEVICE) => {}
-                Err(_) => return Err(PlatformError::BackupIo),
+                Err(error) => return Err(io_error_to_platform(&error, &PlatformError::BackupIo)),
             }
         }
 
@@ -2808,8 +2817,17 @@ mod system {
         path: &Path,
         cancel: Option<&dyn BackupObserver>,
     ) -> Result<(), PlatformError> {
+        ensure_tree_removable_with_fallback(path, cancel, &PlatformError::BackupIo)
+    }
+
+    fn ensure_tree_removable_with_fallback(
+        path: &Path,
+        cancel: Option<&dyn BackupObserver>,
+        fallback: &PlatformError,
+    ) -> Result<(), PlatformError> {
         check_cancelled(cancel)?;
-        let metadata = fs::symlink_metadata(path).map_err(|_| PlatformError::BackupIo)?;
+        let metadata =
+            fs::symlink_metadata(path).map_err(|error| io_error_to_platform(&error, fallback))?;
         if is_reparse_point(&metadata) {
             return Err(PlatformError::BackupUnsafeTarget);
         }
@@ -2817,16 +2835,16 @@ mod system {
             if metadata.permissions().readonly() {
                 return Ok(());
             }
-            return probe_delete_access(path);
+            return probe_delete_access(path, fallback);
         }
         if !metadata.is_dir() {
             return Err(PlatformError::BackupUnsafeTarget);
         }
-        probe_delete_access(path)?;
-        for entry in fs::read_dir(path).map_err(|_| PlatformError::BackupIo)? {
+        probe_delete_access(path, fallback)?;
+        for entry in fs::read_dir(path).map_err(|error| io_error_to_platform(&error, fallback))? {
             check_cancelled(cancel)?;
-            let entry = entry.map_err(|_| PlatformError::BackupIo)?;
-            ensure_tree_removable(&entry.path(), cancel)?;
+            let entry = entry.map_err(|error| io_error_to_platform(&error, fallback))?;
+            ensure_tree_removable_with_fallback(&entry.path(), cancel, fallback)?;
         }
         Ok(())
     }
@@ -2878,7 +2896,15 @@ mod system {
         Ok(())
     }
 
-    fn probe_delete_access(path: &Path) -> Result<(), PlatformError> {
+    fn io_error_to_platform(error: &io::Error, fallback: &PlatformError) -> PlatformError {
+        if error.kind() == io::ErrorKind::PermissionDenied || error.raw_os_error() == Some(5) {
+            PlatformError::AccessDenied
+        } else {
+            fallback.clone()
+        }
+    }
+
+    fn probe_delete_access(path: &Path, fallback: &PlatformError) -> Result<(), PlatformError> {
         let wide = wide_path(path);
         // SAFETY: `wide` is NUL-terminated and lives for the call; no optional
         // pointers or template handle are supplied.
@@ -2902,58 +2928,80 @@ mod system {
                 }
                 Ok(())
             }
-            Err(_) => Err(PlatformError::BackupIo),
+            Err(error) => {
+                if crate::windows_error_code(&error) == 5 {
+                    Err(PlatformError::AccessDenied)
+                } else {
+                    Err(fallback.clone())
+                }
+            }
         }
     }
 
-    #[allow(clippy::permissions_set_readonly_false)]
     fn remove_path(path: &Path) -> Result<(), PlatformError> {
+        remove_path_with_fallback(path, &PlatformError::BackupIo)
+    }
+
+    #[allow(clippy::permissions_set_readonly_false)]
+    fn remove_path_with_fallback(
+        path: &Path,
+        fallback: &PlatformError,
+    ) -> Result<(), PlatformError> {
         let metadata = match fs::symlink_metadata(path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(_) => return Err(PlatformError::BackupIo),
+            Err(error) => return Err(io_error_to_platform(&error, fallback)),
         };
         if is_reparse_point(&metadata) {
             return Err(PlatformError::BackupUnsafeTarget);
         }
         if metadata.is_dir() {
             let mut children = fs::read_dir(path)
-                .map_err(|_| PlatformError::BackupIo)?
+                .map_err(|error| io_error_to_platform(&error, fallback))?
                 .map(|entry| {
                     entry
                         .map(|entry| entry.path())
-                        .map_err(|_| PlatformError::BackupIo)
+                        .map_err(|error| io_error_to_platform(&error, fallback))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             children.sort();
             for child in children {
-                remove_path(&child)?;
+                remove_path_with_fallback(&child, fallback)?;
             }
             let mut permissions = metadata.permissions();
             if permissions.readonly() {
                 permissions.set_readonly(false);
                 let _ = fs::set_permissions(path, permissions);
             }
-            fs::remove_dir(path).map_err(|_| PlatformError::BackupIo)
+            fs::remove_dir(path).map_err(|error| io_error_to_platform(&error, fallback))
         } else if metadata.is_file() {
-            remove_file_force(path)
+            remove_file_force_with_fallback(path, fallback)
         } else {
             Err(PlatformError::BackupUnsafeTarget)
         }
     }
 
-    #[allow(clippy::permissions_set_readonly_false)]
     fn remove_file_force(path: &Path) -> Result<(), PlatformError> {
-        let metadata = fs::symlink_metadata(path).map_err(|_| PlatformError::BackupIo)?;
+        remove_file_force_with_fallback(path, &PlatformError::BackupIo)
+    }
+
+    #[allow(clippy::permissions_set_readonly_false)]
+    fn remove_file_force_with_fallback(
+        path: &Path,
+        fallback: &PlatformError,
+    ) -> Result<(), PlatformError> {
+        let metadata =
+            fs::symlink_metadata(path).map_err(|error| io_error_to_platform(&error, fallback))?;
         if !metadata.is_file() || is_reparse_point(&metadata) {
             return Err(PlatformError::BackupUnsafeTarget);
         }
         let mut permissions = metadata.permissions();
         if permissions.readonly() {
             permissions.set_readonly(false);
-            fs::set_permissions(path, permissions).map_err(|_| PlatformError::BackupIo)?;
+            fs::set_permissions(path, permissions)
+                .map_err(|error| io_error_to_platform(&error, fallback))?;
         }
-        fs::remove_file(path).map_err(|_| PlatformError::BackupIo)
+        fs::remove_file(path).map_err(|error| io_error_to_platform(&error, fallback))
     }
 
     fn rollback_entries(staging: &Path, entries: &[BackupEntry], _limits: &BackupLimits) -> bool {
