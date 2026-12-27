@@ -12,7 +12,7 @@ use unis_app::{
     backup_selected_leftovers, delete_selected_leftovers, execute_uninstall, plan_uninstall,
     prepare_restore, resolve_target, restore_backup, restore_backup_selected,
     scan_global_leftovers, scan_leftovers, scan_leftovers_after_uninstall,
-    scan_leftovers_by_target, try_capture_leftover_session,
+    scan_leftovers_by_target, scan_leftovers_for_path, try_capture_leftover_session,
 };
 use unis_core::{
     BackupManifest, ExitOutcome, HistoryKind, InstalledApp, JobState, LeftoverClass,
@@ -95,8 +95,11 @@ pub enum Command {
         /// Application id or exact name.
         target: Option<String>,
         /// Scan this PC's allowed install and app data folders for leftovers of uninstalled apps.
-        #[arg(long, conflicts_with = "target")]
+        #[arg(long, conflicts_with_all = ["target", "path"])]
         global: bool,
+        /// Resolve a `.lnk` shortcut, executable, or folder path and scan all associated items.
+        #[arg(long, value_name = "PATH", conflicts_with_all = ["target", "global"])]
+        path: Option<String>,
         /// Also select leftover items that need review.
         #[arg(long)]
         include_review: bool,
@@ -180,6 +183,10 @@ trait CliBackend {
     fn scan(&self, target: &str) -> Result<LeftoverPreviewSession, AppError>;
 
     fn scan_global(&self) -> Result<LeftoverPreviewSession, AppError> {
+        Err(AppError::Platform(PlatformError::Unsupported))
+    }
+
+    fn scan_path(&self, _path: &str) -> Result<LeftoverPreviewSession, AppError> {
         Err(AppError::Platform(PlatformError::Unsupported))
     }
 
@@ -290,6 +297,10 @@ impl CliBackend for RealBackend {
 
     fn scan_global(&self) -> Result<LeftoverPreviewSession, AppError> {
         scan_global_leftovers()
+    }
+
+    fn scan_path(&self, path: &str) -> Result<LeftoverPreviewSession, AppError> {
+        scan_leftovers_for_path(path)
     }
 
     fn clean(
@@ -520,22 +531,27 @@ fn run_cli(cli: Cli, backend: &dyn CliBackend, io: &mut CliIo<'_>) -> anyhow::Re
         Command::Scan {
             target,
             global,
+            path,
             include_review,
             yes,
             no_backup,
             dry_run,
             json,
         } => {
-            if global && target.is_some() {
-                bail!("--global cannot be combined with a target");
+            let modes =
+                usize::from(global) + usize::from(target.is_some()) + usize::from(path.is_some());
+            if modes > 1 {
+                bail!("pass only one of a target name, --global, or --path");
             }
-            if !global && target.is_none() {
+            if modes == 0 {
                 bail!(
-                    "a target is required; pass an application name or registry identifier, or use `unis scan --global` to scan this PC"
+                    "a target is required; pass an application name or registry identifier, `--path <PATH>`, or `--global` to scan this PC"
                 );
             }
             let scope = if global {
                 "this PC".to_string()
+            } else if let Some(path) = &path {
+                path.clone()
             } else {
                 target.clone().unwrap_or_default()
             };
@@ -546,6 +562,8 @@ fn run_cli(cli: Cli, backend: &dyn CliBackend, io: &mut CliIo<'_>) -> anyhow::Re
             };
             let mut session = if global {
                 backend.scan_global()?
+            } else if let Some(path) = &path {
+                backend.scan_path(path)?
             } else {
                 backend.scan(&scope)?
             };
@@ -792,11 +810,15 @@ fn run_cli(cli: Cli, backend: &dyn CliBackend, io: &mut CliIo<'_>) -> anyhow::Re
                             .as_ref()
                             .map(|path| path.to_string_lossy().to_string())
                             .unwrap_or_else(|| "-".to_string());
-                        writeln!(
-                            io.output,
-                            "{}\t{}\t{}",
-                            window.process_id, window.title, process
-                        )?;
+                        let title = if window.title.is_empty() {
+                            match window.class_name.as_deref() {
+                                Some(class) => format!("(untitled) [{class}]"),
+                                None => "(untitled)".to_string(),
+                            }
+                        } else {
+                            window.title.clone()
+                        };
+                        writeln!(io.output, "{}\t{}\t{}", window.process_id, title, process)?;
                     }
                 }
                 return Ok(0);
@@ -1733,26 +1755,88 @@ fn describe_history_kind(kind: &HistoryKind, offset: i64) -> String {
 
 fn write_owner_lookup(output: &mut dyn Write, lookup: &OwnershipLookup) -> anyhow::Result<()> {
     match &lookup.observation {
-        OwnerObservation::Path { path, directory } => {
+        OwnerObservation::Path {
+            path,
+            directory,
+            pe_info,
+        } => {
             writeln!(
                 output,
                 "Path: {} ({})",
                 path.display(),
                 if *directory { "folder" } else { "file" }
             )?;
+            write_pe_info(output, pe_info.as_ref())?;
+        }
+        OwnerObservation::Shortcut { shortcut, pe_info } => {
+            writeln!(output, "Shortcut: {}", shortcut.shortcut_path.display())?;
+            match &shortcut.target_path {
+                Some(target) if shortcut.target_exists => {
+                    writeln!(output, "Target: {}", target.display())?;
+                }
+                Some(target) => {
+                    writeln!(output, "Target: {} (missing)", target.display())?;
+                }
+                None => {
+                    writeln!(output, "Target: (unresolved)")?;
+                }
+            }
+            if let Some(args) = &shortcut.arguments {
+                writeln!(output, "Arguments: {args}")?;
+            }
+            if let Some(dir) = &shortcut.working_dir {
+                writeln!(output, "Working directory: {}", dir.display())?;
+            }
+            write_pe_info(output, pe_info.as_ref())?;
         }
         OwnerObservation::Window {
             title,
             process_id,
             executable,
+            class_name,
+            pe_info,
+            parent_process,
+            access_limited,
         } => {
             let process = executable
                 .as_ref()
                 .and_then(|path| path.file_name())
                 .map(|name| name.to_string_lossy().to_string())
                 .unwrap_or_else(|| format!("PID {process_id}"));
-            writeln!(output, "Window: {title} ({process})")?;
+            let title_label = if title.is_empty() {
+                "(untitled)"
+            } else {
+                title.as_str()
+            };
+            writeln!(output, "Window: {title_label} ({process})")?;
+            if let Some(class) = class_name {
+                writeln!(output, "Class: {class}")?;
+            }
+            if let Some(exe) = executable {
+                writeln!(output, "Executable: {}", exe.display())?;
+            } else if *access_limited {
+                writeln!(output, "Executable: (access limited, PID {process_id})")?;
+            }
+            if let Some(parent) = parent_process {
+                let parent_label = parent
+                    .executable
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| format!("PID {}", parent.process_id));
+                writeln!(
+                    output,
+                    "Parent process: {parent_label} (PID {})",
+                    parent.process_id
+                )?;
+            }
+            write_pe_info(output, pe_info.as_ref())?;
         }
+    }
+    if lookup.system_host {
+        writeln!(
+            output,
+            "Note: This item belongs to a Windows system host or protected system directory and will not be scanned for cleanup."
+        )?;
     }
     if lookup.matches.is_empty() {
         writeln!(output, "No installed app matches this item.")?;
@@ -1786,6 +1870,26 @@ fn write_owner_lookup(output: &mut dyn Write, lookup: &OwnershipLookup) -> anyho
     {
         writeln!(output, "Orphan candidate: {orphan}")?;
         writeln!(output, "  Review leftovers with: unis scan \"{orphan}\"")?;
+    }
+    Ok(())
+}
+
+fn write_pe_info(
+    output: &mut dyn Write,
+    pe: Option<&unis_core::PeVersionInfo>,
+) -> anyhow::Result<()> {
+    let Some(pe) = pe else {
+        return Ok(());
+    };
+    let mut parts = Vec::new();
+    if let Some(product) = &pe.product_name {
+        parts.push(product.as_str());
+    }
+    if let Some(company) = &pe.company_name {
+        parts.push(company.as_str());
+    }
+    if !parts.is_empty() {
+        writeln!(output, "Product: {}", parts.join(" · "))?;
     }
     Ok(())
 }
@@ -2050,6 +2154,26 @@ mod tests {
 
         fn scan(&self, _target: &str) -> Result<LeftoverPreviewSession, AppError> {
             Err(AppError::Platform(PlatformError::Unsupported))
+        }
+
+        fn scan_path(&self, path: &str) -> Result<LeftoverPreviewSession, AppError> {
+            let report = unis_core::LeftoverReport {
+                app_id: format!("assoc:{}", path.to_lowercase()),
+                app_name: "Contoso Editor".to_string(),
+                items: vec![unis_core::ClassifiedLeftover {
+                    candidate: unis_core::LeftoverCandidate::filesystem(
+                        r"C:\Program Files\Contoso",
+                        unis_core::LeftoverSource::InstallLocation,
+                        unis_core::OwnershipEvidence::NameMatch,
+                        unis_core::PathFacts::default(),
+                    ),
+                    classification: LeftoverClass::NeedsReview,
+                    reason: unis_core::LeftoverReason::NameMatchRequiresReview,
+                    observed_size_bytes: Some(2048),
+                }],
+                diff: None,
+            };
+            Ok(LeftoverPreviewSession::from_report(&report))
         }
 
         fn clean(
@@ -2679,6 +2803,7 @@ mod tests {
             Command::Scan {
                 target,
                 global,
+                path,
                 include_review,
                 yes,
                 no_backup,
@@ -2687,6 +2812,7 @@ mod tests {
             } => {
                 assert_eq!(target.as_deref(), Some("Contoso App"));
                 assert!(!global);
+                assert!(path.is_none());
                 assert!(include_review);
                 assert!(yes);
                 assert!(no_backup);
@@ -3558,6 +3684,26 @@ mod tests {
             Err(AppError::Platform(PlatformError::Unsupported))
         }
 
+        fn scan_path(&self, path: &str) -> Result<LeftoverPreviewSession, AppError> {
+            let report = unis_core::LeftoverReport {
+                app_id: format!("assoc:{}", path.to_lowercase()),
+                app_name: "Contoso Editor".to_string(),
+                items: vec![unis_core::ClassifiedLeftover {
+                    candidate: unis_core::LeftoverCandidate::filesystem(
+                        r"C:\Program Files\Contoso",
+                        unis_core::LeftoverSource::InstallLocation,
+                        unis_core::OwnershipEvidence::NameMatch,
+                        unis_core::PathFacts::default(),
+                    ),
+                    classification: LeftoverClass::NeedsReview,
+                    reason: unis_core::LeftoverReason::NameMatchRequiresReview,
+                    observed_size_bytes: Some(2048),
+                }],
+                diff: None,
+            };
+            Ok(LeftoverPreviewSession::from_report(&report))
+        }
+
         fn clean(
             &self,
             _session: &LeftoverPreviewSession,
@@ -3871,6 +4017,26 @@ mod tests {
             Err(AppError::Platform(PlatformError::Unsupported))
         }
 
+        fn scan_path(&self, path: &str) -> Result<LeftoverPreviewSession, AppError> {
+            let report = unis_core::LeftoverReport {
+                app_id: format!("assoc:{}", path.to_lowercase()),
+                app_name: "Contoso Editor".to_string(),
+                items: vec![unis_core::ClassifiedLeftover {
+                    candidate: unis_core::LeftoverCandidate::filesystem(
+                        r"C:\Program Files\Contoso",
+                        unis_core::LeftoverSource::InstallLocation,
+                        unis_core::OwnershipEvidence::NameMatch,
+                        unis_core::PathFacts::default(),
+                    ),
+                    classification: LeftoverClass::NeedsReview,
+                    reason: unis_core::LeftoverReason::NameMatchRequiresReview,
+                    observed_size_bytes: Some(2048),
+                }],
+                diff: None,
+            };
+            Ok(LeftoverPreviewSession::from_report(&report))
+        }
+
         fn clean(
             &self,
             _session: &LeftoverPreviewSession,
@@ -4129,6 +4295,26 @@ mod tests {
             Err(AppError::Platform(PlatformError::Unsupported))
         }
 
+        fn scan_path(&self, path: &str) -> Result<LeftoverPreviewSession, AppError> {
+            let report = unis_core::LeftoverReport {
+                app_id: format!("assoc:{}", path.to_lowercase()),
+                app_name: "Contoso Editor".to_string(),
+                items: vec![unis_core::ClassifiedLeftover {
+                    candidate: unis_core::LeftoverCandidate::filesystem(
+                        r"C:\Program Files\Contoso",
+                        unis_core::LeftoverSource::InstallLocation,
+                        unis_core::OwnershipEvidence::NameMatch,
+                        unis_core::PathFacts::default(),
+                    ),
+                    classification: LeftoverClass::NeedsReview,
+                    reason: unis_core::LeftoverReason::NameMatchRequiresReview,
+                    observed_size_bytes: Some(2048),
+                }],
+                diff: None,
+            };
+            Ok(LeftoverPreviewSession::from_report(&report))
+        }
+
         fn clean(
             &self,
             _session: &LeftoverPreviewSession,
@@ -4253,11 +4439,11 @@ mod tests {
 
     #[test]
     fn owner_window_lookup_uses_listed_windows() {
-        let window = OwnerWindow {
-            title: "Contoso Editor - Untitled".to_string(),
-            process_id: 4242,
-            executable: Some(PathBuf::from(r"C:\Program Files\Contoso\contoso.exe")),
-        };
+        let window = OwnerWindow::new(
+            "Contoso Editor - Untitled",
+            4242,
+            Some(PathBuf::from(r"C:\Program Files\Contoso\contoso.exe")),
+        );
         let backend = {
             let mut backend = owner_backend();
             backend.windows = Ok(vec![window]);
@@ -4413,5 +4599,36 @@ mod tests {
         );
         assert!(runner.calls.borrow().is_empty());
         assert!(elevation.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn scan_path_supports_dry_run_json_and_conflicts_with_target_and_global() {
+        let backend = owner_backend();
+        let (result, output, _) = execute(
+            &[
+                "scan",
+                "--path",
+                r"C:\Users\Contoso\Desktop\Contoso.lnk",
+                "--dry-run",
+                "--json",
+            ],
+            &backend,
+            "",
+            false,
+        );
+        assert_eq!(result.expect("exit code"), 0);
+        let value: serde_json::Value = serde_json::from_str(&output).expect("json");
+        assert_eq!(value["dry_run"], true);
+        assert_eq!(value["preview"]["app_name"], "Contoso Editor");
+        assert_eq!(value["preview"]["items"].as_array().unwrap().len(), 1);
+
+        let conflict = Cli::try_parse_from([
+            "unis",
+            "scan",
+            "Contoso",
+            "--path",
+            r"C:\Users\Contoso\Desktop\Contoso.lnk",
+        ]);
+        assert!(conflict.is_err());
     }
 }
