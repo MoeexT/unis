@@ -1,16 +1,17 @@
 //! Application actions triggered by the interface.
 
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use unis_app::{
     AppError, CleanupMode, CleanupObserver, CleanupOutcome, CleanupProgress,
     LeftoverPreviewSession, LeftoverScanObserver, LeftoverScanPhase, LeftoverScanProgress,
-    LeftoverSnapshotSession, RestorePlan, RestoreReport, UninstallObserver,
+    LeftoverSnapshotSession, RestorePlan, RestoreReport, UninstallObserver, WindowPickerCopy,
 };
 use unis_core::{
-    BackupSummary, InstalledApp, JobState, LeftoverTarget, OwnerWindow, OwnershipLookup,
-    UninstallMode, UninstallPlan, UninstallReceipt, UninstallResult,
+    BackupSummary, InstalledApp, JobState, LeftoverTarget, OwnerObservation, OwnerWindow,
+    OwnershipLookup, UninstallMode, UninstallPlan, UninstallReceipt, UninstallResult,
 };
 
 const UNINSTALL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -80,6 +81,18 @@ pub trait AppActions: Send + Sync + 'static {
         progress: &mut dyn FnMut(LeftoverScanProgress),
     ) -> Result<LeftoverPreviewSession, ScanActionError>;
 
+    /// Quickly verify only the currently selected items in a cached or stale
+    /// review without running a full disk or registry rescan.
+    fn verify_selected_leftovers(
+        &self,
+        session: &LeftoverPreviewSession,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(LeftoverScanProgress),
+    ) -> Result<LeftoverPreviewSession, ScanActionError> {
+        let _ = (cancel, progress);
+        Ok(session.clone())
+    }
+
     fn clean_leftovers(
         &self,
         session: &LeftoverPreviewSession,
@@ -123,6 +136,32 @@ pub trait AppActions: Send + Sync + 'static {
     /// Find the installed app that owns a window's process.
     fn lookup_owner_window(&self, _window: &OwnerWindow) -> Result<OwnershipLookup, String> {
         Err("ownership lookup is unavailable".to_string())
+    }
+
+    /// Launch the interactive screen window picker; returns `Ok(None)` when cancelled.
+    fn pick_owner_window(
+        &self,
+        _cancel: &AtomicBool,
+        _copy: WindowPickerCopy,
+    ) -> Result<Option<OwnershipLookup>, String> {
+        Err("interactive window picker is unavailable".to_string())
+    }
+
+    /// Scan all associated items anchored on an observed path, shortcut, or window.
+    fn scan_associated_leftovers(
+        &self,
+        _observation: &OwnerObservation,
+        _cancel: &AtomicBool,
+        _progress: &mut dyn FnMut(LeftoverScanProgress),
+    ) -> Result<LeftoverPreviewSession, ScanActionError> {
+        Err(ScanActionError::Failed(
+            "association scan is unavailable".to_string(),
+        ))
+    }
+
+    /// Highlight a file or folder in Windows Explorer without launching it.
+    fn reveal_in_explorer(&self, _path: &Path) -> Result<(), String> {
+        Err("File Explorer is unavailable".to_string())
     }
 
     /// Open Windows Settings at Apps & features to manage Store/MSIX packages.
@@ -194,6 +233,17 @@ impl AppActions for SystemActions {
         unis_app::scan_global_leftovers_observed(&mut observer).map_err(ScanActionError::from)
     }
 
+    fn verify_selected_leftovers(
+        &self,
+        session: &LeftoverPreviewSession,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(LeftoverScanProgress),
+    ) -> Result<LeftoverPreviewSession, ScanActionError> {
+        let mut observer = ScanProgressObserver { progress, cancel };
+        unis_app::verify_selected_leftovers_observed(session, &mut observer)
+            .map_err(ScanActionError::from)
+    }
+
     fn clean_leftovers(
         &self,
         session: &LeftoverPreviewSession,
@@ -253,6 +303,34 @@ impl AppActions for SystemActions {
 
     fn lookup_owner_window(&self, window: &OwnerWindow) -> Result<OwnershipLookup, String> {
         unis_app::lookup_owner_window(window).map_err(|error| error.to_string())
+    }
+
+    fn pick_owner_window(
+        &self,
+        cancel: &AtomicBool,
+        copy: WindowPickerCopy,
+    ) -> Result<Option<OwnershipLookup>, String> {
+        // Give Windows a brief moment to finish minimizing unis before opening
+        // the capture overlay so windows behind unis are cleanly exposed.
+        if !cancel.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        unis_app::pick_owner_window(cancel, copy).map_err(|error| error.to_string())
+    }
+
+    fn scan_associated_leftovers(
+        &self,
+        observation: &OwnerObservation,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(LeftoverScanProgress),
+    ) -> Result<LeftoverPreviewSession, ScanActionError> {
+        let mut observer = ScanProgressObserver { progress, cancel };
+        unis_app::scan_leftovers_for_observation_observed(observation, &mut observer)
+            .map_err(ScanActionError::from)
+    }
+
+    fn reveal_in_explorer(&self, path: &Path) -> Result<(), String> {
+        unis_app::reveal_in_explorer(path).map_err(|error| error.to_string())
     }
 
     fn open_appx_management(&self) -> Result<(), String> {

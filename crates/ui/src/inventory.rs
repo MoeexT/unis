@@ -28,7 +28,8 @@ use gpui_kit::*;
 use unis_app::{
     AppIcon, CleanupCancellation, CleanupMode, CleanupOutcome, CleanupPhase, CleanupProgress,
     HistoryRefresh, LeftoverPreviewSession, LeftoverScanPhase, LeftoverScanProgress,
-    LeftoverSnapshotSession, RestorePlan, RestoreReport, describe_uninstall_command,
+    LeftoverSnapshotSession, RestorePlan, RestoreReport, WindowPickerCopy,
+    describe_uninstall_command,
 };
 use unis_core::{
     AccentPreference, AccentPreset, AppCategory, AppFilter, AppLanguage, AppSortKey, AppSource,
@@ -66,6 +67,7 @@ actions!(
     unis_inventory,
     [
         FocusSearch,
+        OpenLocator,
         CloseModal,
         UninstallSelected,
         NextPage,
@@ -402,6 +404,13 @@ struct LiveColumnResize {
 }
 
 const MAX_CACHED_TARGET_SCANS: usize = 32;
+const STALE_DETACHED_REVIEW_AGE: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReviewFreshness {
+    Fresh,
+    CachedOrStale,
+}
 
 #[derive(Default)]
 struct BackupListState {
@@ -427,6 +436,7 @@ enum LeftoverRescan {
         baseline: Option<Arc<LeftoverSnapshotSession>>,
     },
     Target(String),
+    Observation(Box<OwnerObservation>),
     Global,
 }
 
@@ -447,6 +457,8 @@ struct DetachedReview {
     app_name: String,
     reboot_required: bool,
     rescan: LeftoverRescan,
+    freshness: ReviewFreshness,
+    detached_at: Instant,
     cleanup: CleanupState,
 }
 
@@ -457,6 +469,7 @@ impl LeftoverRescan {
             (Self::Target(left), Self::Target(right)) => {
                 leftover_target_key(left) == leftover_target_key(right)
             }
+            (Self::Observation(left), Self::Observation(right)) => left == right,
             (Self::AfterUninstall { app: left, .. }, Self::AfterUninstall { app: right, .. }) => {
                 left.id == right.id
             }
@@ -478,6 +491,9 @@ fn scan_for_rescan(
         LeftoverRescan::Target(target) => {
             actions.scan_uninstalled_leftovers(target, cancel, progress)
         }
+        LeftoverRescan::Observation(observation) => {
+            actions.scan_associated_leftovers(observation, cancel, progress)
+        }
         LeftoverRescan::Global => actions.scan_global_leftovers(cancel, progress),
     }
 }
@@ -490,11 +506,14 @@ enum Modal {
     },
     OwnershipLookup {
         input: Entity<InputState>,
+        window_filter: Entity<InputState>,
         error: Option<String>,
         busy: bool,
     },
     OwnershipResult {
         lookup: Box<OwnershipLookup>,
+        notice: Option<String>,
+        reveal_error: Option<String>,
     },
     UninstallConfirm {
         app: Box<InstalledApp>,
@@ -516,6 +535,7 @@ enum Modal {
         app_name: String,
         reboot_required: bool,
         rescan: LeftoverRescan,
+        freshness: ReviewFreshness,
         cleanup: CleanupState,
     },
     CleanupConfirm {
@@ -523,6 +543,7 @@ enum Modal {
         app_name: String,
         reboot_required: bool,
         rescan: LeftoverRescan,
+        freshness: ReviewFreshness,
         mode: CleanupMode,
     },
     Backups {
@@ -1722,29 +1743,22 @@ impl InventoryView {
         self.select_page(next, window, cx);
     }
 
-    fn cached_leftover_session(&self, rescan: &LeftoverRescan) -> Option<LeftoverPreviewSession> {
-        match rescan {
-            LeftoverRescan::Global => self.leftover_cache.global.clone(),
-            LeftoverRescan::Target(target) => self
-                .leftover_cache
-                .targets
-                .get(&leftover_target_key(target))
-                .cloned(),
-            LeftoverRescan::AfterUninstall { .. } => None,
-        }
-    }
-
     fn store_leftover_session(
         &mut self,
         rescan: &LeftoverRescan,
         session: &LeftoverPreviewSession,
     ) {
+        let empty = session.preview().is_empty();
         match rescan {
             LeftoverRescan::Global => {
-                self.leftover_cache.global = Some(session.clone());
+                self.leftover_cache.global = (!empty).then(|| session.clone());
             }
             LeftoverRescan::Target(target) => {
                 let key = leftover_target_key(target);
+                if empty {
+                    self.leftover_cache.targets.remove(&key);
+                    return;
+                }
                 if self.leftover_cache.targets.len() >= MAX_CACHED_TARGET_SCANS
                     && !self.leftover_cache.targets.contains_key(&key)
                     && let Some(oldest) = self.leftover_cache.targets.keys().next().cloned()
@@ -1753,7 +1767,7 @@ impl InventoryView {
                 }
                 self.leftover_cache.targets.insert(key, session.clone());
             }
-            LeftoverRescan::AfterUninstall { .. } => {}
+            LeftoverRescan::AfterUninstall { .. } | LeftoverRescan::Observation { .. } => {}
         }
     }
 
@@ -1795,7 +1809,10 @@ impl InventoryView {
         }
         let strings = self.locale.strings();
         let placeholder = strings.owner_path_placeholder.clone();
+        let filter_placeholder = strings.owner_window_filter_placeholder.clone();
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        let window_filter =
+            cx.new(|cx| InputState::new(window, cx).placeholder(filter_placeholder));
         let subscription = cx.subscribe_in(
             &input,
             window,
@@ -1806,8 +1823,15 @@ impl InventoryView {
             },
         );
         self._subscriptions.push(subscription);
+        let filter_sub = cx.subscribe(&window_filter, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        self._subscriptions.push(filter_sub);
         self.modal = Some(Modal::OwnershipLookup {
             input: input.clone(),
+            window_filter,
             error: None,
             busy: false,
         });
@@ -1817,7 +1841,7 @@ impl InventoryView {
         cx.notify();
     }
 
-    fn refresh_owner_windows(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn refresh_owner_windows(&mut self, cx: &mut Context<Self>) {
         self.owner_windows_generation = self.owner_windows_generation.wrapping_add(1);
         let generation = self.owner_windows_generation;
         self.owner_windows = None;
@@ -1838,12 +1862,15 @@ impl InventoryView {
         .detach();
     }
 
-    fn submit_ownership_path(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn submit_ownership_path(&mut self, cx: &mut Context<Self>) {
         if !matches!(self.modal, Some(Modal::OwnershipLookup { .. })) {
             return;
         }
         let path = {
-            let Some(Modal::OwnershipLookup { input, error, busy }) = &mut self.modal else {
+            let Some(Modal::OwnershipLookup {
+                input, error, busy, ..
+            }) = &mut self.modal
+            else {
                 return;
             };
             if *busy {
@@ -1857,20 +1884,180 @@ impl InventoryView {
             }
             value
         };
-        self.start_owner_lookup(OwnerQuery::Path(path), cx);
+        self.start_owner_lookup(OwnerQuery::Path(path), None, cx);
     }
 
-    fn lookup_owner_window(&mut self, window_info: OwnerWindow, cx: &mut Context<Self>) {
+    pub(crate) fn lookup_owner_window(&mut self, window_info: OwnerWindow, cx: &mut Context<Self>) {
         let Some(Modal::OwnershipLookup { busy, .. }) = &self.modal else {
             return;
         };
         if *busy {
             return;
         }
-        self.start_owner_lookup(OwnerQuery::Window(window_info), cx);
+        self.start_owner_lookup(OwnerQuery::Window(window_info), None, cx);
     }
 
-    fn start_owner_lookup(&mut self, query: OwnerQuery, cx: &mut Context<Self>) {
+    pub(crate) fn start_window_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tasks.active().is_some() {
+            return;
+        }
+        if matches!(self.modal, Some(Modal::Leftovers { .. }))
+            && let Some(Modal::Leftovers {
+                view,
+                app_name,
+                reboot_required,
+                rescan,
+                freshness,
+                cleanup,
+            }) = self.modal.take()
+            && Self::should_retain_review(&view, &cleanup, cx)
+        {
+            self.detach_review(
+                view,
+                app_name,
+                reboot_required,
+                rescan,
+                freshness,
+                cleanup,
+                cx,
+            );
+        }
+        if !matches!(self.modal, Some(Modal::OwnershipLookup { .. })) {
+            self.open_ownership_dialog(window, cx);
+        }
+        if let Some(Modal::OwnershipLookup { busy, error, .. }) = &mut self.modal {
+            if *busy {
+                return;
+            }
+            *busy = true;
+            *error = None;
+        }
+        self.ownership_generation = self.ownership_generation.wrapping_add(1);
+        let generation = self.ownership_generation;
+        let strings = self.locale.strings();
+        let copy = WindowPickerCopy {
+            hint: strings.owner_picker_hud_hint.clone(),
+            untitled: strings.owner_picker_hud_untitled.clone(),
+            move_cursor: strings.owner_picker_hud_move.clone(),
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let actions = self.actions.clone();
+        let handle = window.window_handle();
+        // Minimize unis so popups sitting behind the main window are unobstructed.
+        // GPUI's headless TestWindow leaves `minimize` unimplemented.
+        #[cfg(not(test))]
+        window.minimize_window();
+        let task = cx
+            .background_executor()
+            .spawn(async move { actions.pick_owner_window(&cancel, copy) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = handle.update(cx, |_, window, cx| {
+                #[cfg(not(test))]
+                window.activate_window();
+                let _ = this.update(cx, |view, cx| {
+                    if view.ownership_generation != generation {
+                        return;
+                    }
+                    match result {
+                        Ok(Some(lookup)) => {
+                            view.modal = Some(Modal::OwnershipResult {
+                                lookup: Box::new(lookup),
+                                notice: None,
+                                reveal_error: None,
+                            });
+                            view.modal_focus.focus(window, cx);
+                        }
+                        Ok(None) => {
+                            if let Some(Modal::OwnershipLookup { busy, .. }) = &mut view.modal {
+                                *busy = false;
+                            }
+                            view.modal_focus.focus(window, cx);
+                        }
+                        Err(message) => {
+                            if let Some(Modal::OwnershipLookup { busy, error, .. }) =
+                                &mut view.modal
+                            {
+                                *busy = false;
+                                *error = Some(message);
+                            }
+                            view.modal_focus.focus(window, cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn handle_external_drop(
+        &mut self,
+        paths: &[std::path::PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(first) = paths.first() else {
+            return;
+        };
+        if self.tasks.active().is_some() {
+            let strings = self.locale.strings();
+            self.tasks.show_outcome(TaskOutcome::new(
+                NoticeTone::Info,
+                strings.owner_dialog_title.clone(),
+                strings.owner_drop_busy_notice.clone(),
+            ));
+            cx.notify();
+            return;
+        }
+        let path_text = first.to_string_lossy().into_owned();
+        let notice = if paths.len() > 1 {
+            Some(Strings::fill(
+                &self.locale.strings().owner_drop_multi_notice,
+                &[("count", &paths.len().to_string())],
+            ))
+        } else {
+            None
+        };
+        if matches!(self.modal, Some(Modal::Leftovers { .. }))
+            && let Some(Modal::Leftovers {
+                view,
+                app_name,
+                reboot_required,
+                rescan,
+                freshness,
+                cleanup,
+            }) = self.modal.take()
+            && Self::should_retain_review(&view, &cleanup, cx)
+        {
+            self.detach_review(
+                view,
+                app_name,
+                reboot_required,
+                rescan,
+                freshness,
+                cleanup,
+                cx,
+            );
+        }
+        if !matches!(self.modal, Some(Modal::OwnershipLookup { .. })) {
+            self.open_ownership_dialog(window, cx);
+        }
+        if let Some(Modal::OwnershipLookup { input, .. }) = &self.modal {
+            input.update(cx, |input, cx| {
+                input.set_value(path_text.clone(), window, cx);
+            });
+        }
+        self.start_owner_lookup(OwnerQuery::Path(path_text), notice, cx);
+    }
+
+    fn start_owner_lookup(
+        &mut self,
+        query: OwnerQuery,
+        notice: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(Modal::OwnershipLookup { busy, error, .. }) = &mut self.modal else {
             return;
         };
@@ -1896,6 +2083,8 @@ impl InventoryView {
                         if matches!(view.modal, Some(Modal::OwnershipLookup { .. })) {
                             view.modal = Some(Modal::OwnershipResult {
                                 lookup: Box::new(lookup),
+                                notice,
+                                reveal_error: None,
                             });
                         }
                     }
@@ -1913,7 +2102,106 @@ impl InventoryView {
         cx.notify();
     }
 
-    fn open_owner_uninstall(&mut self, app_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn reveal_owner_path(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
+        if let Some(Modal::OwnershipResult { reveal_error, .. }) = &mut self.modal {
+            *reveal_error = None;
+        }
+        let actions = self.actions.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { actions.reveal_in_explorer(&path) });
+        cx.spawn(async move |this, cx| {
+            if let Err(detail) = task.await {
+                let _ = this.update(cx, |view, cx| {
+                    if let Some(Modal::OwnershipResult { reveal_error, .. }) = &mut view.modal {
+                        *reveal_error = Some(detail);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn start_observation_scan(
+        &mut self,
+        observation: OwnerObservation,
+        label: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tasks.active().is_some() {
+            return;
+        }
+        self.modal = None;
+        let title = self
+            .locale
+            .strings()
+            .owner_scan_associations_running
+            .clone();
+        let actions = self.actions.clone();
+        let scan_obs = observation.clone();
+        self.spawn_scan_flow(
+            title,
+            false,
+            cx,
+            move |cancel, progress| actions.scan_associated_leftovers(&scan_obs, cancel, progress),
+            move |view, result, cx| {
+                view.finish_observation_scan(observation, label, result, cx);
+            },
+        );
+        self.task_focus.focus(window, cx);
+    }
+
+    fn finish_observation_scan(
+        &mut self,
+        observation: OwnerObservation,
+        label: String,
+        result: Result<LeftoverPreviewSession, ScanActionError>,
+        cx: &mut Context<Self>,
+    ) {
+        let strings = self.locale.strings();
+        match result {
+            Ok(session) => {
+                let rescan = LeftoverRescan::Observation(Box::new(observation));
+                self.surface_or_store_scan_result(label, session, false, rescan, cx);
+            }
+            Err(ScanActionError::Cancelled(phase)) => {
+                let phase = scan_phase_label(strings, phase);
+                let body =
+                    Strings::fill(&strings.scan_cancelled_dialog_notice, &[("phase", &phase)]);
+                self.tasks.show_outcome(
+                    TaskOutcome::new(
+                        NoticeTone::Info,
+                        strings.task_scan_cancelled_title.clone(),
+                        body,
+                    )
+                    .with_retry(ScanRetry::Observation {
+                        observation: Box::new(observation),
+                        label,
+                    }),
+                );
+            }
+            Err(ScanActionError::Failed(error)) => {
+                let body = Strings::fill(&strings.scan_failed_body, &[("detail", &error)]);
+                self.tasks.show_outcome(
+                    TaskOutcome::new(NoticeTone::Warning, strings.scan_failed_title.clone(), body)
+                        .with_retry(ScanRetry::Observation {
+                            observation: Box::new(observation),
+                            label,
+                        }),
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn open_owner_uninstall(
+        &mut self,
+        app_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let app = self
             .snapshot
             .as_ref()
@@ -1923,7 +2211,7 @@ impl InventoryView {
         }
     }
 
-    fn review_orphan_candidate(
+    pub(crate) fn review_orphan_candidate(
         &mut self,
         name: String,
         window: &mut Window,
@@ -1955,13 +2243,6 @@ impl InventoryView {
     }
 
     fn start_target_scan(&mut self, target: String, window: &mut Window, cx: &mut Context<Self>) {
-        let rescan = LeftoverRescan::Target(target.clone());
-        if let Some(session) = self.cached_leftover_session(&rescan) {
-            self.show_leftover_preview(target, session, false, rescan, cx);
-            self.modal_focus.focus(window, cx);
-            cx.notify();
-            return;
-        }
         if self.tasks.active().is_some() {
             return;
         }
@@ -2026,7 +2307,14 @@ impl InventoryView {
         }
         if let Some(session) = self.leftover_cache.global.clone() {
             let scope = self.locale.strings().scan_global_scope.clone();
-            self.show_leftover_preview(scope, session, false, LeftoverRescan::Global, cx);
+            self.show_leftover_preview(
+                scope,
+                session,
+                false,
+                LeftoverRescan::Global,
+                ReviewFreshness::CachedOrStale,
+                cx,
+            );
             self.modal_focus.focus(window, cx);
             cx.notify();
             return;
@@ -2057,7 +2345,7 @@ impl InventoryView {
         let strings = self.locale.strings();
         match result {
             Ok(session) => {
-                self.leftover_cache.global = Some(session.clone());
+                self.store_leftover_session(&LeftoverRescan::Global, &session);
                 let scope = strings.scan_global_scope.clone();
                 self.surface_or_store_scan_result(
                     scope,
@@ -2178,6 +2466,7 @@ impl InventoryView {
         session: LeftoverPreviewSession,
         reboot_required: bool,
         rescan: LeftoverRescan,
+        freshness: ReviewFreshness,
         cx: &mut Context<Self>,
     ) {
         self.tasks.dismiss_outcome();
@@ -2187,6 +2476,7 @@ impl InventoryView {
             app_name,
             reboot_required,
             rescan,
+            freshness,
             cleanup: CleanupState::Idle,
         });
     }
@@ -2228,13 +2518,17 @@ impl InventoryView {
         app_name: String,
         reboot_required: bool,
         rescan: LeftoverRescan,
+        freshness: ReviewFreshness,
         cleanup: CleanupState,
+        cx: &Context<Self>,
     ) {
         self.detached_review = Some(DetachedReview {
             view,
             app_name,
             reboot_required,
             rescan,
+            freshness,
+            detached_at: cx.background_executor().now(),
             cleanup,
         });
     }
@@ -2253,6 +2547,14 @@ impl InventoryView {
         open.is_some_and(|open| open.entity_id() == view.entity_id())
     }
 
+    fn should_retain_review(
+        view: &Entity<LeftoverPreviewView>,
+        cleanup: &CleanupState,
+        cx: &Context<Self>,
+    ) -> bool {
+        !view.read(cx).session().preview().is_empty() || !matches!(cleanup, CleanupState::Idle)
+    }
+
     fn surface_or_store_scan_result(
         &mut self,
         app_name: String,
@@ -2262,13 +2564,44 @@ impl InventoryView {
         cx: &mut Context<Self>,
     ) {
         if self.can_surface_review() {
-            self.show_leftover_preview(app_name, session, reboot_required, rescan, cx);
+            self.show_leftover_preview(
+                app_name,
+                session,
+                reboot_required,
+                rescan,
+                ReviewFreshness::Fresh,
+                cx,
+            );
             return;
         }
         let strings = self.locale.strings();
+        if session.preview().is_empty() {
+            self.detached_review
+                .take_if(|review| review.rescan.same_target(&rescan));
+            let mut outcome = TaskOutcome::new(
+                NoticeTone::Info,
+                strings.leftover_empty_title.clone(),
+                strings.leftover_empty_body.clone(),
+            );
+            if matches!(rescan, LeftoverRescan::AfterUninstall { .. })
+                && let Some(receipt) = self.uninstall_receipt.clone()
+            {
+                outcome = outcome.with_receipt(receipt);
+            }
+            self.tasks.show_outcome(outcome);
+            return;
+        }
         let count = session.preview().counts().total().to_string();
         let view = self.review_entity(session, &rescan, cx);
-        self.detach_review(view, app_name, reboot_required, rescan, CleanupState::Idle);
+        self.detach_review(
+            view,
+            app_name,
+            reboot_required,
+            rescan,
+            ReviewFreshness::Fresh,
+            CleanupState::Idle,
+            cx,
+        );
         self.tasks.show_outcome(
             TaskOutcome::new(
                 NoticeTone::Success,
@@ -2340,10 +2673,24 @@ impl InventoryView {
             app_name,
             reboot_required,
             rescan,
+            freshness,
             cleanup,
         }) = self.modal.take()
         {
-            self.detach_review(view, app_name, reboot_required, rescan, cleanup);
+            if Self::should_retain_review(&view, &cleanup, cx) {
+                self.detach_review(
+                    view,
+                    app_name,
+                    reboot_required,
+                    rescan,
+                    freshness,
+                    cleanup,
+                    cx,
+                );
+            } else {
+                self.detached_review
+                    .take_if(|review| review.rescan.same_target(&rescan));
+            }
         }
         self.search.update(cx, |input, cx| {
             input.focus(window, cx);
@@ -2378,9 +2725,23 @@ impl InventoryView {
                 app_name,
                 reboot_required,
                 rescan,
+                freshness,
                 cleanup,
             } => {
-                self.detach_review(view, app_name, reboot_required, rescan, cleanup);
+                if Self::should_retain_review(&view, &cleanup, cx) {
+                    self.detach_review(
+                        view,
+                        app_name,
+                        reboot_required,
+                        rescan,
+                        freshness,
+                        cleanup,
+                        cx,
+                    );
+                } else {
+                    self.detached_review
+                        .take_if(|review| review.rescan.same_target(&rescan));
+                }
                 None
             }
             Modal::CleanupConfirm {
@@ -2388,12 +2749,14 @@ impl InventoryView {
                 app_name,
                 reboot_required,
                 rescan,
+                freshness,
                 ..
             } => Some(Modal::Leftovers {
                 view,
                 app_name,
                 reboot_required,
                 rescan,
+                freshness,
                 cleanup: CleanupState::Idle,
             }),
             Modal::RestoreConfirm {
@@ -2692,6 +3055,7 @@ impl InventoryView {
             app_name,
             reboot_required,
             rescan,
+            freshness,
             ..
         }) = self.modal.take()
         else {
@@ -2703,7 +3067,9 @@ impl InventoryView {
             app_name.clone(),
             reboot_required,
             rescan.clone(),
+            freshness,
             CleanupState::Idle,
+            cx,
         );
         let strings = self.locale.strings();
         let title = strings.leftover_refreshing_title.clone();
@@ -2721,6 +3087,7 @@ impl InventoryView {
                     app_name,
                     reboot_required,
                     rescan,
+                    freshness,
                     cx,
                 );
             },
@@ -2728,6 +3095,7 @@ impl InventoryView {
         self.task_focus.focus(window, cx);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_leftover_rescan(
         &mut self,
         result: Result<LeftoverPreviewSession, ScanActionError>,
@@ -2735,6 +3103,7 @@ impl InventoryView {
         app_name: String,
         reboot_required: bool,
         rescan: LeftoverRescan,
+        previous_freshness: ReviewFreshness,
         cx: &mut Context<Self>,
     ) {
         let strings = self.locale.strings();
@@ -2744,6 +3113,7 @@ impl InventoryView {
                 self.store_leftover_session(&rescan, &fresh);
                 let previous_session = previous.read(cx).session().clone();
                 fresh.preserve_selection_from(&previous_session);
+                let nothing_left = fresh.preview().is_empty();
                 previous.update(cx, |view, cx| view.replace_session(fresh, cx));
                 if surface {
                     self.modal = Some(Modal::Leftovers {
@@ -2751,15 +3121,26 @@ impl InventoryView {
                         app_name,
                         reboot_required,
                         rescan,
+                        freshness: ReviewFreshness::Fresh,
                         cleanup: CleanupState::Idle,
                     });
+                } else if nothing_left {
+                    self.detached_review
+                        .take_if(|review| review.rescan.same_target(&rescan));
+                    self.tasks.show_outcome(TaskOutcome::new(
+                        NoticeTone::Info,
+                        strings.leftover_empty_title.clone(),
+                        strings.leftover_empty_body.clone(),
+                    ));
                 } else {
                     self.detach_review(
                         previous,
                         app_name,
                         reboot_required,
                         rescan,
+                        ReviewFreshness::Fresh,
                         CleanupState::Idle,
+                        cx,
                     );
                     self.tasks.show_outcome(
                         TaskOutcome::new(
@@ -2782,10 +3163,19 @@ impl InventoryView {
                         app_name,
                         reboot_required,
                         rescan,
+                        freshness: previous_freshness,
                         cleanup,
                     });
                 } else {
-                    self.detach_review(previous, app_name, reboot_required, rescan, cleanup);
+                    self.detach_review(
+                        previous,
+                        app_name,
+                        reboot_required,
+                        rescan,
+                        previous_freshness,
+                        cleanup,
+                        cx,
+                    );
                     self.tasks.show_outcome(
                         TaskOutcome::new(
                             NoticeTone::Info,
@@ -2808,10 +3198,19 @@ impl InventoryView {
                         app_name,
                         reboot_required,
                         rescan,
+                        freshness: previous_freshness,
                         cleanup,
                     });
                 } else {
-                    self.detach_review(previous, app_name, reboot_required, rescan, cleanup);
+                    self.detach_review(
+                        previous,
+                        app_name,
+                        reboot_required,
+                        rescan,
+                        previous_freshness,
+                        cleanup,
+                        cx,
+                    );
                     self.tasks.show_outcome(
                         TaskOutcome::new(
                             NoticeTone::Warning,
@@ -2835,6 +3234,7 @@ impl InventoryView {
             app_name,
             reboot_required,
             rescan,
+            freshness,
             ..
         }) = self.modal.take()
         else {
@@ -2846,27 +3246,43 @@ impl InventoryView {
                 app_name,
                 reboot_required,
                 rescan,
+                freshness,
                 cleanup: CleanupState::Idle,
             });
             return;
         }
+        if freshness == ReviewFreshness::Fresh {
+            self.modal = Some(Modal::CleanupConfirm {
+                view,
+                app_name,
+                reboot_required,
+                rescan,
+                freshness,
+                mode: CleanupMode::Backup,
+            });
+            self.modal_focus.focus(window, cx);
+            cx.notify();
+            return;
+        }
+        let session = view.read(cx).session().clone();
         let view = view.clone();
         self.detach_review(
             view.clone(),
             app_name.clone(),
             reboot_required,
             rescan.clone(),
+            ReviewFreshness::CachedOrStale,
             CleanupState::Idle,
+            cx,
         );
         let strings = self.locale.strings();
         let title = strings.leftover_rescan_title.clone();
         let actions = self.actions.clone();
-        let scan_rescan = rescan.clone();
         self.spawn_scan_flow(
             title,
             false,
             cx,
-            move |cancel, progress| scan_for_rescan(actions, &scan_rescan, cancel, progress),
+            move |cancel, progress| actions.verify_selected_leftovers(&session, cancel, progress),
             move |view_state, result, cx| {
                 view_state.finish_cleanup_rescan(
                     result,
@@ -2900,6 +3316,13 @@ impl InventoryView {
                 let counts = fresh.preview().counts();
                 let nothing_left = counts.total() == 0;
                 let selected_count = fresh.summary().selected_count;
+                // Keep CachedOrStale if unverified unselected items remain so
+                // backing out and picking another cached item still verifies it.
+                let next_freshness = if selected_count >= counts.total() {
+                    ReviewFreshness::Fresh
+                } else {
+                    ReviewFreshness::CachedOrStale
+                };
                 previous.update(cx, |view, cx| view.replace_session(fresh, cx));
                 if nothing_left {
                     self.detached_review = None;
@@ -2915,6 +3338,7 @@ impl InventoryView {
                             app_name,
                             reboot_required,
                             rescan,
+                            freshness: next_freshness,
                             cleanup: CleanupState::Idle,
                         });
                     } else {
@@ -2923,6 +3347,7 @@ impl InventoryView {
                             app_name,
                             reboot_required,
                             rescan,
+                            freshness: next_freshness,
                             mode: CleanupMode::Backup,
                         });
                     }
@@ -2932,7 +3357,9 @@ impl InventoryView {
                         app_name,
                         reboot_required,
                         rescan,
+                        next_freshness,
                         CleanupState::Idle,
+                        cx,
                     );
                     if selected_count == 0 {
                         self.tasks.show_outcome(
@@ -2966,10 +3393,19 @@ impl InventoryView {
                         app_name,
                         reboot_required,
                         rescan,
+                        freshness: ReviewFreshness::CachedOrStale,
                         cleanup,
                     });
                 } else {
-                    self.detach_review(previous, app_name, reboot_required, rescan, cleanup);
+                    self.detach_review(
+                        previous,
+                        app_name,
+                        reboot_required,
+                        rescan,
+                        ReviewFreshness::CachedOrStale,
+                        cleanup,
+                        cx,
+                    );
                     self.tasks.show_outcome(
                         TaskOutcome::new(
                             NoticeTone::Info,
@@ -2990,10 +3426,19 @@ impl InventoryView {
                         app_name,
                         reboot_required,
                         rescan,
+                        freshness: ReviewFreshness::CachedOrStale,
                         cleanup,
                     });
                 } else {
-                    self.detach_review(previous, app_name, reboot_required, rescan, cleanup);
+                    self.detach_review(
+                        previous,
+                        app_name,
+                        reboot_required,
+                        rescan,
+                        ReviewFreshness::CachedOrStale,
+                        cleanup,
+                        cx,
+                    );
                     self.tasks.show_outcome(
                         TaskOutcome::new(
                             NoticeTone::Warning,
@@ -3014,6 +3459,7 @@ impl InventoryView {
             app_name,
             reboot_required,
             rescan,
+            freshness,
             ..
         }) = self.modal.take()
         else {
@@ -3024,6 +3470,7 @@ impl InventoryView {
             app_name,
             reboot_required,
             rescan,
+            freshness,
             cleanup: CleanupState::Idle,
         });
         cx.notify();
@@ -3047,6 +3494,7 @@ impl InventoryView {
             reboot_required,
             mode,
             rescan,
+            freshness,
         }) = self.modal.take()
         else {
             return;
@@ -3058,6 +3506,7 @@ impl InventoryView {
                 app_name,
                 reboot_required,
                 rescan,
+                freshness,
                 cleanup: CleanupState::Idle,
             });
             cx.notify();
@@ -3248,7 +3697,15 @@ impl InventoryView {
             }
             Ok(CleanupOutcome::Cancelled(cancellation)) => {
                 let cleanup = CleanupState::Cancelled(cancellation);
-                self.detach_review(leftovers, app_name, reboot_required, rescan, cleanup);
+                self.detach_review(
+                    leftovers,
+                    app_name,
+                    reboot_required,
+                    rescan,
+                    ReviewFreshness::CachedOrStale,
+                    cleanup,
+                    cx,
+                );
                 let tone =
                     if cancellation.mode == CleanupMode::Permanent || !cancellation.rolled_back {
                         NoticeTone::Warning
@@ -3279,7 +3736,9 @@ impl InventoryView {
                     app_name,
                     reboot_required,
                     rescan,
+                    ReviewFreshness::CachedOrStale,
                     CleanupState::Failed(error),
+                    cx,
                 );
                 let mut outcome = TaskOutcome::new(
                     NoticeTone::Error,
@@ -3686,7 +4145,7 @@ impl InventoryView {
                 Button::new("find-owner")
                     .secondary()
                     .small()
-                    .icon(IconName::Search)
+                    .icon(IconName::Inspector)
                     .label(strings.owner_action.clone())
                     .tooltip(strings.owner_action_tooltip.clone())
                     .accessibility_label(strings.owner_action_tooltip.clone())
@@ -3846,14 +4305,30 @@ impl InventoryView {
         } else {
             None
         };
+        let drop_overlay = cx.has_active_drag().then(|| {
+            crate::locator::render_external_drop_overlay(
+                self.tasks.active().is_some(),
+                strings,
+                &tokens,
+                cx,
+            )
+        });
         v_flex()
             .id("unis-inventory")
             .track_focus(&self.page_focus)
             .key_context("UnisInventory")
             .test_support()
             .relative()
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.handle_external_drop(paths.paths(), window, cx);
+            }))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
                 this.focus_search(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenLocator, window, cx| {
+                if this.modal.is_none() {
+                    this.open_ownership_dialog(window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &CloseModal, window, cx| {
                 this.dismiss_modal(window, cx);
@@ -3919,6 +4394,7 @@ impl InventoryView {
             .when_some(task_bar, |this, bar| this.child(bar))
             .child(self.render_status_bar(strings, cx))
             .when_some(modal, |this, modal| this.child(modal))
+            .when_some(drop_overlay, |this, overlay| this.child(overlay))
     }
 
     fn render_active_page(
@@ -4607,10 +5083,16 @@ impl InventoryView {
                     cx,
                 ),
             ),
-            Modal::OwnershipLookup { input, error, busy } => (
-                px(560.),
+            Modal::OwnershipLookup {
+                input,
+                window_filter,
+                error,
+                busy,
+            } => (
+                px(600.),
                 self.render_ownership_lookup_modal(
                     input,
+                    window_filter,
                     error.as_deref(),
                     *busy,
                     strings,
@@ -4618,9 +5100,20 @@ impl InventoryView {
                     cx,
                 ),
             ),
-            Modal::OwnershipResult { lookup } => (
-                px(580.),
-                self.render_ownership_result_modal(lookup, strings, &tokens, cx),
+            Modal::OwnershipResult {
+                lookup,
+                notice,
+                reveal_error,
+            } => (
+                px(620.),
+                self.render_ownership_result_modal(
+                    lookup,
+                    notice.as_deref(),
+                    reveal_error.as_deref(),
+                    strings,
+                    &tokens,
+                    cx,
+                ),
             ),
             Modal::UninstallConfirm { app, mode, plan } => (
                 px(520.),
@@ -4644,6 +5137,7 @@ impl InventoryView {
                 reboot_required,
                 rescan,
                 cleanup,
+                ..
             } => (
                 px(780.),
                 self.render_leftovers_modal(
@@ -6227,164 +6721,27 @@ impl InventoryView {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_ownership_lookup_modal(
         &self,
         input: &Entity<InputState>,
+        window_filter: &Entity<InputState>,
         error: Option<&str>,
         busy: bool,
         strings: &'static Strings,
         tokens: &theme::Tokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mut body = v_flex().w_full().gap(metrics::SPACE_4).child(
-            div()
-                .text_size(metrics::FONT_SM)
-                .text_color(tokens.text_muted)
-                .child(strings.owner_dialog_body.clone()),
+        let body = crate::locator::render_locator_lookup_body(
+            input,
+            window_filter,
+            self.owner_windows.as_ref(),
+            error,
+            busy,
+            strings,
+            tokens,
+            cx,
         );
-        body = body.child(
-            v_flex()
-                .w_full()
-                .gap(metrics::SPACE_2)
-                .child(
-                    div()
-                        .text_size(metrics::FONT_XS)
-                        .text_color(tokens.text_muted)
-                        .child(strings.owner_path_label.clone()),
-                )
-                .child(
-                    h_flex()
-                        .w_full()
-                        .gap(metrics::SPACE_2)
-                        .child(
-                            div()
-                                .id("owner-path-input")
-                                .test_support()
-                                .flex_1()
-                                .min_w_0()
-                                .child(
-                                    Input::new(input).aria_label(strings.owner_path_label.clone()),
-                                ),
-                        )
-                        .child(
-                            Button::new("owner-path-submit")
-                                .primary()
-                                .small()
-                                .icon(IconName::Search)
-                                .label(strings.owner_path_action.clone())
-                                .disabled(busy)
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.submit_ownership_path(cx)),
-                                ),
-                        ),
-                ),
-        );
-        if busy {
-            body = body.child(
-                h_flex()
-                    .id("owner-busy")
-                    .test_support()
-                    .items_center()
-                    .gap(metrics::SPACE_2)
-                    .child(loading_spinner(metrics::ICON_SM, tokens.accent))
-                    .child(
-                        div()
-                            .text_size(metrics::FONT_SM)
-                            .text_color(tokens.text_muted)
-                            .child(strings.owner_busy.clone()),
-                    ),
-            );
-        }
-        if let Some(error) = error {
-            body = body.child(
-                h_flex()
-                    .id("owner-lookup-error")
-                    .test_support()
-                    .items_start()
-                    .gap(metrics::SPACE_2)
-                    .rounded(metrics::RADIUS_MD)
-                    .border_1()
-                    .border_color(tokens.danger)
-                    .px(metrics::SPACE_3)
-                    .py(metrics::SPACE_2)
-                    .child(
-                        Icon::new(IconName::CircleAlert)
-                            .with_size(metrics::ICON_SM)
-                            .text_color(tokens.danger),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(metrics::FONT_SM)
-                            .text_color(tokens.danger)
-                            .child(error.to_string()),
-                    ),
-            );
-        }
-        body = body.child(
-            v_flex()
-                .w_full()
-                .gap(metrics::SPACE_2)
-                .pt(metrics::SPACE_3)
-                .border_t_1()
-                .border_color(tokens.border)
-                .child(
-                    div()
-                        .text_size(metrics::FONT_SM)
-                        .font_semibold()
-                        .child(strings.owner_windows_title.clone()),
-                )
-                .child(
-                    div()
-                        .text_size(metrics::FONT_XS)
-                        .text_color(tokens.text_muted)
-                        .child(strings.owner_windows_hint.clone()),
-                ),
-        );
-        let windows = match &self.owner_windows {
-            None => div()
-                .id("owner-windows-loading")
-                .test_support()
-                .text_size(metrics::FONT_SM)
-                .text_color(tokens.text_muted)
-                .child(strings.owner_windows_loading.clone())
-                .into_any_element(),
-            Some(Err(detail)) => div()
-                .id("owner-windows-error")
-                .test_support()
-                .text_size(metrics::FONT_SM)
-                .text_color(tokens.danger)
-                .child(Strings::fill(
-                    &strings.owner_windows_error,
-                    &[("detail", detail)],
-                ))
-                .into_any_element(),
-            Some(Ok(windows)) if windows.is_empty() => div()
-                .id("owner-windows-empty")
-                .test_support()
-                .text_size(metrics::FONT_SM)
-                .text_color(tokens.text_muted)
-                .child(strings.owner_windows_empty.clone())
-                .into_any_element(),
-            Some(Ok(windows)) => v_flex()
-                .id("owner-windows-list")
-                .test_support()
-                .w_full()
-                .gap(metrics::SPACE_1)
-                .children(windows.iter().take(12).enumerate().map(|(index, window)| {
-                    let window_info = window.clone();
-                    Button::new(format!("owner-window-{index}"))
-                        .secondary()
-                        .small()
-                        .label(owner_window_label(window, strings))
-                        .disabled(busy)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.lookup_owner_window(window_info.clone(), cx);
-                        }))
-                }))
-                .into_any_element(),
-        };
-        body = body.child(windows);
         let footer = h_flex()
             .gap(metrics::SPACE_2)
             .child(
@@ -6397,12 +6754,12 @@ impl InventoryView {
             .into_any_element();
         modal_frame(
             strings.owner_dialog_title.clone(),
-            IconName::Search,
+            IconName::Inspector,
             tokens.accent,
             tokens,
             true,
             strings.close.clone(),
-            self.scroll_body(body.into_any_element(), tokens),
+            self.scroll_body(body, tokens),
             footer,
             cx,
         )
@@ -6411,238 +6768,65 @@ impl InventoryView {
     fn render_ownership_result_modal(
         &self,
         lookup: &OwnershipLookup,
+        notice: Option<&str>,
+        reveal_error: Option<&str>,
         strings: &'static Strings,
         tokens: &theme::Tokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mut body = v_flex().w_full().gap(metrics::SPACE_3);
-        match &lookup.observation {
-            OwnerObservation::Path { path, .. } => {
-                let detail = path.to_string_lossy().to_string();
-                body = body.child(
-                    div()
-                        .id("owner-result-observation")
-                        .test_support()
-                        .text_size(metrics::FONT_SM)
-                        .text_color(tokens.text_muted)
-                        .child(Strings::fill(
-                            &strings.owner_result_path,
-                            &[("detail", &detail)],
-                        )),
-                );
-            }
-            OwnerObservation::Window {
-                title,
-                process_id,
-                executable,
-            } => {
-                body = body.child(
-                    div()
-                        .id("owner-result-observation")
-                        .test_support()
-                        .text_size(metrics::FONT_SM)
-                        .text_color(tokens.text_muted)
-                        .child(Strings::fill(
-                            &strings.owner_result_window,
-                            &[("detail", title)],
-                        )),
-                );
-                let process = executable
-                    .as_ref()
-                    .and_then(|path| path.file_name())
-                    .map(|name| name.to_string_lossy().to_string())
-                    .unwrap_or_else(|| format!("PID {process_id}"));
-                body = body.child(
-                    div()
-                        .text_size(metrics::FONT_XS)
-                        .text_color(tokens.text_muted)
-                        .child(Strings::fill(
-                            &strings.owner_result_process,
-                            &[("detail", &process)],
-                        )),
-                );
-            }
-        }
-        if lookup.matches.is_empty() {
-            body = body.child(
-                v_flex()
-                    .id("owner-no-matches")
-                    .test_support()
-                    .gap(metrics::SPACE_1)
-                    .rounded(metrics::RADIUS_MD)
-                    .bg(tokens.muted)
-                    .px(metrics::SPACE_3)
-                    .py(metrics::SPACE_3)
-                    .child(
-                        div()
-                            .text_size(metrics::FONT_MD)
-                            .font_semibold()
-                            .child(strings.owner_no_matches.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_size(metrics::FONT_SM)
-                            .text_color(tokens.text_muted)
-                            .child(strings.owner_no_matches_body.clone()),
-                    ),
-            );
-        } else {
-            body = body.child(
-                div()
-                    .text_size(metrics::FONT_SM)
-                    .font_semibold()
-                    .text_color(tokens.text_muted)
-                    .child(strings.owner_matches_heading.clone()),
-            );
-            for (index, found) in lookup.matches.iter().take(5).enumerate() {
-                let evidence = crate::leftover::evidence_label(found.evidence, strings);
-                let evidence = Strings::fill(
-                    &strings.owner_match_evidence,
-                    &[("evidence", evidence), ("detail", &found.detail)],
-                );
-                let mut meta = Vec::new();
-                if let Some(version) = found.version.as_deref().filter(|value| !value.is_empty()) {
-                    meta.push(version.to_string());
-                }
-                if let Some(publisher) =
-                    found.publisher.as_deref().filter(|value| !value.is_empty())
-                {
-                    meta.push(publisher.to_string());
-                }
-                let meta = meta.join(" · ");
-                let app_id = found.app_id.clone();
-                let mut card = v_flex().gap(metrics::SPACE_1).flex_1().min_w_0().child(
-                    div()
-                        .text_size(metrics::FONT_MD)
-                        .font_semibold()
-                        .child(found.app_name.clone()),
-                );
-                if !meta.is_empty() {
-                    card = card.child(
-                        div()
-                            .text_size(metrics::FONT_XS)
-                            .text_color(tokens.text_muted)
-                            .child(meta),
-                    );
-                }
-                card = card.child(
-                    div()
-                        .text_size(metrics::FONT_XS)
-                        .text_color(tokens.text_muted)
-                        .child(evidence),
-                );
-                body = body.child(
-                    h_flex()
-                        .id(format!("owner-match-{index}"))
-                        .test_support()
-                        .w_full()
-                        .items_center()
-                        .gap(metrics::SPACE_3)
-                        .rounded(metrics::RADIUS_MD)
-                        .border_1()
-                        .border_color(tokens.border)
-                        .bg(tokens.muted)
-                        .px(metrics::SPACE_3)
-                        .py(metrics::SPACE_3)
-                        .child(card)
-                        .child(
-                            Button::new(format!("owner-match-uninstall-{index}"))
-                                .primary()
-                                .small()
-                                .label(strings.owner_uninstall_action.clone())
-                                .tooltip(Strings::fill(
-                                    &strings.owner_uninstall_tooltip,
-                                    &[("app", &found.app_name)],
-                                ))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_owner_uninstall(&app_id, window, cx);
-                                })),
-                        ),
-                );
-            }
-        }
-        if lookup.confident().is_none()
-            && let Some(orphan) = &lookup.orphan_name
-        {
-            let orphan_name = orphan.clone();
-            body = body.child(
-                v_flex()
-                    .id("owner-orphan")
-                    .test_support()
-                    .w_full()
-                    .gap(metrics::SPACE_2)
-                    .rounded(metrics::RADIUS_MD)
-                    .border_1()
-                    .border_color(tokens.border)
-                    .px(metrics::SPACE_3)
-                    .py(metrics::SPACE_3)
-                    .child(
-                        div()
-                            .text_size(metrics::FONT_MD)
-                            .font_semibold()
-                            .child(strings.owner_orphan_heading.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_size(metrics::FONT_SM)
-                            .text_color(tokens.text_muted)
-                            .child(Strings::fill(
-                                if lookup.matches.is_empty() {
-                                    &strings.owner_orphan_body
-                                } else {
-                                    &strings.owner_orphan_body_uncertain
-                                },
-                                &[("name", orphan)],
-                            )),
-                    )
-                    .child(
-                        h_flex().child(
-                            Button::new("owner-orphan-scan")
-                                .secondary()
-                                .small()
-                                .icon(IconName::Sparkles)
-                                .label(Strings::fill(
-                                    &strings.owner_orphan_action,
-                                    &[("name", orphan)],
-                                ))
-                                .tooltip(Strings::fill(
-                                    &strings.owner_orphan_tooltip,
-                                    &[("name", orphan)],
-                                ))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.review_orphan_candidate(orphan_name.clone(), window, cx);
-                                })),
-                        ),
-                    ),
-            );
-        }
+        let body = crate::locator::render_locator_result_body(
+            lookup,
+            notice,
+            reveal_error,
+            strings,
+            tokens,
+            cx,
+        );
         let footer = h_flex()
+            .w_full()
+            .justify_between()
             .gap(metrics::SPACE_2)
             .child(
-                Button::new("owner-back")
+                Button::new("owner-pick-again")
                     .secondary()
                     .small()
-                    .label(strings.owner_back.clone())
+                    .icon(IconName::Inspector)
+                    .label(strings.owner_pick_again.clone())
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_ownership_dialog(window, cx);
+                        this.start_window_picker(window, cx);
                     })),
             )
             .child(
-                Button::new("owner-result-close")
-                    .primary()
-                    .small()
-                    .label(strings.close.clone())
-                    .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx))),
+                h_flex()
+                    .gap(metrics::SPACE_2)
+                    .child(
+                        Button::new("owner-back")
+                            .secondary()
+                            .small()
+                            .label(strings.owner_back.clone())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_ownership_dialog(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("owner-result-close")
+                            .primary()
+                            .small()
+                            .label(strings.close.clone())
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.close_modal(window, cx)),
+                            ),
+                    ),
             )
             .into_any_element();
         modal_frame(
             strings.owner_result_title.clone(),
-            IconName::Search,
+            IconName::Inspector,
             tokens.accent,
             tokens,
             true,
             strings.close.clone(),
-            self.scroll_body(body.into_any_element(), tokens),
+            self.scroll_body(body, tokens),
             footer,
             cx,
         )
@@ -8132,11 +8316,21 @@ impl InventoryView {
         let Some(review) = self.detached_review.take() else {
             return;
         };
+        let age = cx
+            .background_executor()
+            .now()
+            .saturating_duration_since(review.detached_at);
+        let freshness = if age >= STALE_DETACHED_REVIEW_AGE {
+            ReviewFreshness::CachedOrStale
+        } else {
+            review.freshness
+        };
         self.modal = Some(Modal::Leftovers {
             view: review.view,
             app_name: review.app_name,
             reboot_required: review.reboot_required,
             rescan: review.rescan,
+            freshness,
             cleanup: review.cleanup,
         });
         self.modal_focus.focus(window, cx);
@@ -8156,6 +8350,7 @@ impl InventoryView {
                 app_name: review.app_name,
                 reboot_required: review.reboot_required,
                 rescan: review.rescan,
+                freshness: review.freshness,
                 cleanup: review.cleanup,
             });
         } else {
@@ -8164,6 +8359,7 @@ impl InventoryView {
                 app_name: review.app_name,
                 reboot_required: review.reboot_required,
                 rescan: review.rescan,
+                freshness: review.freshness,
                 mode: CleanupMode::Backup,
             });
         }
@@ -8201,6 +8397,26 @@ impl InventoryView {
                     },
                     move |view, result, cx| {
                         view.finish_manual_leftover_scan(target, result, cx);
+                    },
+                );
+            }
+            ScanRetry::Observation { observation, label } => {
+                let title = self
+                    .locale
+                    .strings()
+                    .owner_scan_associations_running
+                    .clone();
+                let actions = self.actions.clone();
+                let scan_obs = (*observation).clone();
+                self.spawn_scan_flow(
+                    title,
+                    false,
+                    cx,
+                    move |cancel, progress| {
+                        actions.scan_associated_leftovers(&scan_obs, cancel, progress)
+                    },
+                    move |view, result, cx| {
+                        view.finish_observation_scan(*observation, label, result, cx);
                     },
                 );
             }
@@ -9262,16 +9478,14 @@ fn render_scan_progress_body(
             tokens.accent,
             phase_label,
         ))
-        .child(
-            div()
-                .text_size(metrics::FONT_SM)
-                .text_color(tokens.text_muted)
-                .child(if cancelling {
-                    strings.scan_progress_cancelling_body.clone()
-                } else {
-                    strings.scan_progress_body.clone()
-                }),
-        )
+        .when(cancelling, |this| {
+            this.child(
+                div()
+                    .text_size(metrics::FONT_SM)
+                    .text_color(tokens.text_muted)
+                    .child(strings.scan_progress_cancelling_body.clone()),
+            )
+        })
         .when(cancelling, |this| {
             this.child(
                 div()
@@ -9966,19 +10180,6 @@ fn render_table_row_exit(
                 )
         }))
         .into_any_element()
-}
-
-fn owner_window_label(window: &OwnerWindow, strings: &Strings) -> String {
-    let process = window
-        .executable
-        .as_ref()
-        .and_then(|path| path.file_name())
-        .map(|name| name.to_string_lossy().to_string())
-        .unwrap_or_else(|| format!("PID {}", window.process_id));
-    Strings::fill(
-        &strings.owner_window_item,
-        &[("title", &window.title), ("process", &process)],
-    )
 }
 
 fn modal_scroll_body(
@@ -11631,8 +11832,13 @@ pub fn bind_keys(cx: &mut App) {
     let focus_search = "cmd-f";
     #[cfg(not(target_os = "macos"))]
     let focus_search = "ctrl-f";
+    #[cfg(target_os = "macos")]
+    let open_locator = "cmd-l";
+    #[cfg(not(target_os = "macos"))]
+    let open_locator = "ctrl-l";
     cx.bind_keys([
         KeyBinding::new(focus_search, FocusSearch, Some("UnisInventory")),
+        KeyBinding::new(open_locator, OpenLocator, Some("UnisInventory")),
         KeyBinding::new("escape", CloseModal, Some("UnisInventory")),
         KeyBinding::new("escape", CloseModal, Some("UnisModal")),
         KeyBinding::new("delete", UninstallSelected, Some("UnisInventory")),
@@ -11888,6 +12094,7 @@ mod tests {
 
 #[cfg(test)]
 mod headless_tests {
+    use super::ReviewFreshness;
     use std::collections::VecDeque;
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -11968,6 +12175,7 @@ mod headless_tests {
         verification: UninstallVerification,
         scan: Result<LeftoverPreviewSession, ScanActionError>,
         scan_queue: VecDeque<Result<LeftoverPreviewSession, ScanActionError>>,
+        verify_queue: VecDeque<Result<LeftoverPreviewSession, ScanActionError>>,
         cleaned: Vec<Vec<LeftoverTarget>>,
         clean: Result<CleanupOutcome, String>,
         backups: Result<Vec<BackupSummary>, String>,
@@ -11978,6 +12186,8 @@ mod headless_tests {
         owner_windows: Result<Vec<OwnerWindow>, String>,
         owner_path: Option<Result<OwnershipLookup, String>>,
         owner_window: Option<Result<OwnershipLookup, String>>,
+        pick_window: Option<Result<Option<OwnershipLookup>, String>>,
+        reveal_result: Result<(), String>,
         open_appx_management: Result<(), String>,
     }
 
@@ -12001,6 +12211,7 @@ mod headless_tests {
                     },
                     scan: Ok(leftover_session()),
                     scan_queue: VecDeque::new(),
+                    verify_queue: VecDeque::new(),
                     cleaned: Vec::new(),
                     clean: Ok(CleanupOutcome::Completed {
                         manifest: manifest.clone(),
@@ -12029,6 +12240,8 @@ mod headless_tests {
                     owner_windows: Ok(Vec::new()),
                     owner_path: None,
                     owner_window: None,
+                    pick_window: None,
+                    reveal_result: Ok(()),
                     open_appx_management: Ok(()),
                 }),
             }
@@ -12071,6 +12284,20 @@ mod headless_tests {
 
         fn push_scan_action_result(&self, result: Result<LeftoverPreviewSession, ScanActionError>) {
             self.state.lock().scan_queue.push_back(result);
+        }
+
+        fn push_verify_result(&self, result: Result<LeftoverPreviewSession, String>) {
+            self.state
+                .lock()
+                .verify_queue
+                .push_back(result.map_err(ScanActionError::Failed));
+        }
+
+        fn push_verify_action_result(
+            &self,
+            result: Result<LeftoverPreviewSession, ScanActionError>,
+        ) {
+            self.state.lock().verify_queue.push_back(result);
         }
 
         fn cleaned_targets(&self) -> Vec<Vec<LeftoverTarget>> {
@@ -12118,6 +12345,14 @@ mod headless_tests {
 
         fn set_owner_window_lookup(&self, result: Result<OwnershipLookup, String>) {
             self.state.lock().owner_window = Some(result);
+        }
+
+        fn set_pick_window_result(&self, result: Result<Option<OwnershipLookup>, String>) {
+            self.state.lock().pick_window = Some(result);
+        }
+
+        fn set_reveal_result(&self, result: Result<(), String>) {
+            self.state.lock().reveal_result = result;
         }
 
         fn set_open_appx_management(&self, result: Result<(), String>) {
@@ -12265,6 +12500,24 @@ mod headless_tests {
             result
         }
 
+        fn verify_selected_leftovers(
+            &self,
+            session: &LeftoverPreviewSession,
+            cancel: &AtomicBool,
+            progress: &mut dyn FnMut(LeftoverScanProgress),
+        ) -> Result<LeftoverPreviewSession, ScanActionError> {
+            let result = {
+                let mut state = self.state.lock();
+                state.calls.push("verify_selected".to_string());
+                state
+                    .verify_queue
+                    .pop_front()
+                    .unwrap_or_else(|| Ok(session.clone()))
+            };
+            report_fake_scan_progress(cancel, progress)?;
+            result
+        }
+
         fn clean_leftovers(
             &self,
             session: &LeftoverPreviewSession,
@@ -12362,6 +12615,7 @@ mod headless_tests {
                     observation: OwnerObservation::path(path, false),
                     matches: Vec::new(),
                     orphan_name: None,
+                    system_host: false,
                 }),
             }
         }
@@ -12377,8 +12631,50 @@ mod headless_tests {
                     observation: OwnerObservation::from_window(window),
                     matches: Vec::new(),
                     orphan_name: None,
+                    system_host: false,
                 }),
             }
+        }
+
+        fn pick_owner_window(
+            &self,
+            _cancel: &AtomicBool,
+            _copy: unis_app::WindowPickerCopy,
+        ) -> Result<Option<OwnershipLookup>, String> {
+            let mut state = self.state.lock();
+            state.calls.push("pick_owner_window".to_string());
+            match &state.pick_window {
+                Some(result) => result.clone(),
+                None => Ok(None),
+            }
+        }
+
+        fn scan_associated_leftovers(
+            &self,
+            observation: &OwnerObservation,
+            cancel: &AtomicBool,
+            progress: &mut dyn FnMut(LeftoverScanProgress),
+        ) -> Result<LeftoverPreviewSession, ScanActionError> {
+            let label = observation
+                .primary_path()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "window".to_string());
+            let result = {
+                let mut state = self.state.lock();
+                state.calls.push(format!("scan_associated:{label}"));
+                state
+                    .scan_queue
+                    .pop_front()
+                    .unwrap_or_else(|| state.scan.clone())
+            };
+            report_fake_scan_progress(cancel, progress)?;
+            result
+        }
+
+        fn reveal_in_explorer(&self, path: &std::path::Path) -> Result<(), String> {
+            let mut state = self.state.lock();
+            state.calls.push(format!("reveal:{}", path.display()));
+            state.reveal_result.clone()
         }
 
         fn open_appx_management(&self) -> Result<(), String> {
@@ -16793,6 +17089,7 @@ mod headless_tests {
     #[gpui_kit::test]
     fn cancelled_cleanup_rescan_keeps_preview_without_confirming_cleanup(cx: &mut TestAppContext) {
         let actions = Arc::new(FakeActions::new());
+        actions.set_scan_result(Ok(global_leftover_session()));
         let (view, cx) = open_view_with_actions(
             cx,
             FakeSource::ok(fixture_apps()),
@@ -16801,9 +17098,21 @@ mod headless_tests {
         );
         cx.run_until_parked();
         cx.update(|window, cx| window.render_frame(cx));
-        begin_uninstall(cx);
-        run_uninstall(cx);
-        actions.push_scan_action_result(Err(ScanActionError::Cancelled(
+        open_scan_from_toolbar(cx);
+        cx.update(|window, cx| window.click("scan-global", cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|window, cx| {
+            window.click("leftover-item-0", cx);
+            window.click("leftover-item-1", cx);
+            window.render_frame(cx);
+        });
+        close_leftover_preview(cx);
+        open_scan_from_toolbar(cx);
+        cx.update(|window, cx| window.click("scan-global", cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        actions.push_verify_action_result(Err(ScanActionError::Cancelled(
             LeftoverScanPhase::SearchingRegistry,
         )));
         cx.update(|window, cx| {
@@ -16832,13 +17141,21 @@ mod headless_tests {
                 assert_eq!(*phase, LeftoverScanPhase::SearchingRegistry);
                 assert_eq!(preview.read(cx).session().summary().selected_count, 2);
             }
-            _ => panic!("expected cancelled cleanup rescan to return to preview"),
+            _ => panic!("expected cancelled cleanup verify to return to preview"),
         });
         cx.update(|window, _| {
             assert!(window.try_find("leftover-scan-cancelled").is_some());
             assert!(window.try_find("leftover-cleanup-confirm").is_none());
         });
         let calls = actions.calls();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| call.as_str() == "verify_selected")
+                .count(),
+            1
+        );
+        assert_eq!(scan_global_calls(&actions), 1);
         assert!(
             !calls
                 .iter()
@@ -16968,7 +17285,9 @@ mod headless_tests {
     }
 
     #[gpui_kit::test]
-    fn manual_leftover_scan_rescans_before_cleanup(cx: &mut TestAppContext) {
+    fn manual_leftover_scan_opens_cleanup_confirm_without_redundant_rescan(
+        cx: &mut TestAppContext,
+    ) {
         let actions = Arc::new(FakeActions::new());
         let (view, cx) = open_view_with_actions(
             cx,
@@ -16997,13 +17316,18 @@ mod headless_tests {
                 .iter()
                 .filter(|call| call.as_str() == "scan_target:Contoso")
                 .count(),
-            2
+            1,
+            "clicking clean on a fresh manual scan must not run a redundant full rescan"
+        );
+        assert!(
+            !calls.iter().any(|call| call == "verify_selected"),
+            "a fresh manual scan transitions directly to confirmation"
         );
         assert!(!calls.iter().any(|call| call == "clean"));
     }
 
     #[gpui_kit::test]
-    fn manual_leftover_scan_caches_normalized_targets_and_rescans(cx: &mut TestAppContext) {
+    fn manual_leftover_scan_runs_fresh_and_preserves_review_selection(cx: &mut TestAppContext) {
         let actions = Arc::new(FakeActions::new());
         let (view, cx) = open_view_with_actions(
             cx,
@@ -17037,8 +17361,11 @@ mod headless_tests {
         submit_manual_scan(cx, "  contoso  ");
         assert_eq!(
             scan_target_calls(&actions),
-            vec!["scan_target:Contoso".to_string()],
-            "a cached target scan must not hit the backend again"
+            vec![
+                "scan_target:Contoso".to_string(),
+                "scan_target:contoso".to_string(),
+            ],
+            "explicitly clicking scan by exact name must always run a fresh backend scan"
         );
         view.read_with(cx, |view, cx| match &view.modal {
             Some(Modal::Leftovers {
@@ -17051,10 +17378,10 @@ mod headless_tests {
                 assert_eq!(
                     preview.read(cx).session().summary().selected_count,
                     0,
-                    "cached results reopen the same review with the user's selection"
+                    "re-running a scan for a parked target still preserves the user's selection"
                 );
             }
-            _ => panic!("expected cached manual leftover preview"),
+            _ => panic!("expected refreshed manual leftover preview"),
         });
 
         actions.push_scan_result(Ok(leftover_session_filtered(|target| {
@@ -17069,6 +17396,7 @@ mod headless_tests {
             scan_target_calls(&actions),
             vec![
                 "scan_target:Contoso".to_string(),
+                "scan_target:contoso".to_string(),
                 "scan_target:contoso".to_string(),
             ]
         );
@@ -17086,6 +17414,16 @@ mod headless_tests {
         });
         close_leftover_preview(cx);
 
+        actions.push_scan_result(Ok(leftover_session_filtered(|_| false)));
+        open_scan_from_toolbar(cx);
+        submit_manual_scan(cx, "EmptyApp");
+        view.read_with(cx, |view, _| {
+            assert!(
+                !view.leftover_cache.targets.contains_key("emptyapp"),
+                "empty scan results must never be cached"
+            );
+        });
+        close_leftover_preview(cx);
         open_scan_from_toolbar(cx);
         submit_manual_scan(cx, "Fabrikam Viewer");
         assert_eq!(
@@ -17093,6 +17431,8 @@ mod headless_tests {
             vec![
                 "scan_target:Contoso".to_string(),
                 "scan_target:contoso".to_string(),
+                "scan_target:contoso".to_string(),
+                "scan_target:EmptyApp".to_string(),
                 "scan_target:Fabrikam Viewer".to_string(),
             ]
         );
@@ -17120,8 +17460,8 @@ mod headless_tests {
         });
         assert_eq!(
             scan_target_calls(&actions).len(),
-            2,
-            "cleanup must rescan the backend instead of trusting the cache"
+            1,
+            "fresh manual scan goes straight to confirmation without rescanning"
         );
 
         cx.update(|window, cx| {
@@ -17145,7 +17485,7 @@ mod headless_tests {
         submit_manual_scan(cx, "Contoso");
         assert_eq!(
             scan_target_calls(&actions).len(),
-            3,
+            2,
             "a successful cleanup clears cached scan results"
         );
         view.read_with(cx, |view, _| {
@@ -17185,6 +17525,7 @@ mod headless_tests {
                 reboot_required,
                 rescan,
                 cleanup,
+                ..
             }) => {
                 assert_eq!(app_name, "This PC");
                 assert!(!reboot_required);
@@ -17247,7 +17588,9 @@ mod headless_tests {
     }
 
     #[gpui_kit::test]
-    fn global_leftover_scan_rescans_globally_before_cleanup(cx: &mut TestAppContext) {
+    fn global_leftover_scan_verifies_selected_items_when_reopened_from_cache(
+        cx: &mut TestAppContext,
+    ) {
         let actions = Arc::new(FakeActions::new());
         actions.set_scan_result(Ok(global_leftover_session()));
         let (view, cx) = open_view_with_actions(
@@ -17272,20 +17615,28 @@ mod headless_tests {
             window.click("leftover-item-1", cx);
             window.render_frame(cx);
         });
+        // Close and reopen via "View last results" so the review comes from cache.
+        close_leftover_preview(cx);
+        open_scan_from_toolbar(cx);
+        cx.update(|window, cx| window.click("scan-global", cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
         view.read_with(cx, |view, cx| match &view.modal {
             Some(Modal::Leftovers {
                 view: preview,
                 rescan,
+                freshness,
                 ..
             }) => {
                 assert!(matches!(rescan, LeftoverRescan::Global));
+                assert_eq!(*freshness, ReviewFreshness::CachedOrStale);
                 assert_eq!(preview.read(cx).session().summary().selected_count, 2);
             }
-            _ => panic!("expected global leftover preview"),
+            _ => panic!("expected cached global leftover preview"),
         });
 
         let kept = PathBuf::from(r"C:\Users\Contoso\AppData\Local\OldApp");
-        actions.push_scan_result(Ok(global_leftover_session_filtered(
+        actions.push_verify_result(Ok(global_leftover_session_filtered(
             |target| matches!(target, LeftoverTarget::FileSystem(path) if path == &kept),
         )));
 
@@ -17312,7 +17663,15 @@ mod headless_tests {
                 .iter()
                 .filter(|call| call.as_str() == "scan_global")
                 .count(),
-            2
+            1,
+            "cached global cleanup verifies selected items instead of re-running a full global scan"
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| call.as_str() == "verify_selected")
+                .count(),
+            1
         );
         assert!(!calls.iter().any(|call| call == "clean"));
     }
@@ -17813,6 +18172,14 @@ mod headless_tests {
             window.click("leftover-item-2", cx);
             window.render_frame(cx);
         });
+        // Mark the review stale (as after being parked over the staleness threshold).
+        cx.update(|_, cx| {
+            view.update(cx, |view, _| {
+                if let Some(Modal::Leftovers { freshness, .. }) = &mut view.modal {
+                    *freshness = ReviewFreshness::CachedOrStale;
+                }
+            });
+        });
         view.read_with(cx, |view, cx| {
             let Some(Modal::Leftovers { view: preview, .. }) = &view.modal else {
                 panic!("expected leftovers preview");
@@ -17822,7 +18189,7 @@ mod headless_tests {
 
         let install_folder = PathBuf::from(r"C:\Program Files\Contoso");
         let review_folder = PathBuf::from(r"C:\Users\Contoso\AppData\Local\Contoso");
-        actions.push_scan_result(Ok(leftover_session_filtered(
+        actions.push_verify_result(Ok(leftover_session_filtered(
             |target| !matches!(target, LeftoverTarget::FileSystem(path) if path == &install_folder),
         )));
 
@@ -17855,7 +18222,14 @@ mod headless_tests {
                 .iter()
                 .filter(|call| call.as_str() == "scan:contoso:baseline")
                 .count(),
-            2
+            1
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| call.as_str() == "verify_selected")
+                .count(),
+            1
         );
         assert!(!calls.iter().any(|call| call == "clean"));
 
@@ -17903,7 +18277,14 @@ mod headless_tests {
         cx.update(|window, cx| window.render_frame(cx));
         begin_uninstall(cx);
         run_uninstall(cx);
-        actions.push_scan_result(Ok(leftover_session_filtered(|_| false)));
+        cx.update(|_, cx| {
+            view.update(cx, |view, _| {
+                if let Some(Modal::Leftovers { freshness, .. }) = &mut view.modal {
+                    *freshness = ReviewFreshness::CachedOrStale;
+                }
+            });
+        });
+        actions.push_verify_result(Ok(leftover_session_filtered(|_| false)));
         cx.update(|window, cx| {
             window.click("clean-leftovers", cx);
             window.render_frame(cx);
@@ -17928,9 +18309,9 @@ mod headless_tests {
         assert_eq!(
             calls
                 .iter()
-                .filter(|call| call.as_str() == "scan:contoso:baseline")
+                .filter(|call| call.as_str() == "verify_selected")
                 .count(),
-            2
+            1
         );
         assert!(
             !calls
@@ -17952,7 +18333,14 @@ mod headless_tests {
         cx.update(|window, cx| window.render_frame(cx));
         begin_uninstall(cx);
         run_uninstall(cx);
-        actions.push_scan_result(Err("Contoso registry is busy".to_string()));
+        cx.update(|_, cx| {
+            view.update(cx, |view, _| {
+                if let Some(Modal::Leftovers { freshness, .. }) = &mut view.modal {
+                    *freshness = ReviewFreshness::CachedOrStale;
+                }
+            });
+        });
+        actions.push_verify_result(Err("Contoso registry is busy".to_string()));
 
         open_cleanup_confirm(cx);
         view.read_with(cx, |view, cx| match &view.modal {
@@ -17991,8 +18379,15 @@ mod headless_tests {
         cx.update(|window, cx| window.render_frame(cx));
         begin_uninstall(cx);
         run_uninstall(cx);
+        cx.update(|_, cx| {
+            view.update(cx, |view, _| {
+                if let Some(Modal::Leftovers { freshness, .. }) = &mut view.modal {
+                    *freshness = ReviewFreshness::CachedOrStale;
+                }
+            });
+        });
         let protected = PathBuf::from(r"C:\Program Files\Contoso\link");
-        actions.push_scan_result(Ok(leftover_session_filtered(
+        actions.push_verify_result(Ok(leftover_session_filtered(
             |target| matches!(target, LeftoverTarget::FileSystem(path) if path == &protected),
         )));
 
@@ -18016,9 +18411,9 @@ mod headless_tests {
         assert_eq!(
             calls
                 .iter()
-                .filter(|call| call.as_str() == "scan:contoso:baseline")
+                .filter(|call| call.as_str() == "verify_selected")
                 .count(),
-            2
+            1
         );
         assert!(!calls.iter().any(|call| call == "clean"));
     }
@@ -20157,7 +20552,9 @@ mod headless_tests {
                     app_name.clone(),
                     reboot_required,
                     rescan.clone(),
+                    ReviewFreshness::CachedOrStale,
                     CleanupState::Idle,
+                    cx,
                 );
                 let start = view.tasks.start(
                     "Refreshing leftovers…".to_string(),
@@ -20795,11 +21192,11 @@ mod headless_tests {
     }
 
     fn owner_window_fixture() -> OwnerWindow {
-        OwnerWindow {
-            title: "Contoso Notes".to_string(),
-            process_id: 4242,
-            executable: Some(PathBuf::from(r"C:\Program Files\Contoso\contoso.exe")),
-        }
+        OwnerWindow::new(
+            "Contoso Notes",
+            4242,
+            Some(PathBuf::from(r"C:\Program Files\Contoso\contoso.exe")),
+        )
     }
 
     fn owner_match_fixture() -> OwnerMatch {
@@ -20821,6 +21218,7 @@ mod headless_tests {
             observation: OwnerObservation::path(r"C:\Program Files\Contoso\contoso.exe", false),
             matches: vec![owner_match_fixture()],
             orphan_name: Some("Contoso".to_string()),
+            system_host: false,
         }));
         let (view, cx) = open_view_with_actions(
             cx,
@@ -20881,6 +21279,7 @@ mod headless_tests {
                 ..owner_match_fixture()
             }],
             orphan_name: None,
+            system_host: false,
         }));
         let (view, cx) = open_view_with_actions(
             cx,
@@ -20933,6 +21332,7 @@ mod headless_tests {
                 ..owner_match_fixture()
             }],
             orphan_name: Some("Contoso".to_string()),
+            system_host: false,
         }));
         let (view, cx) = open_view_with_actions(
             cx,
@@ -20968,6 +21368,7 @@ mod headless_tests {
             observation: OwnerObservation::path(r"C:\ProgramData\Contoso\cache.dat", false),
             matches: Vec::new(),
             orphan_name: Some("Contoso".to_string()),
+            system_host: false,
         }));
         let (view, cx) = open_view_with_actions(
             cx,
@@ -21171,5 +21572,548 @@ mod headless_tests {
                 outcome.body
             );
         });
+    }
+
+    #[gpui_kit::test]
+    fn empty_post_uninstall_preview_does_not_park_review_strip_on_close(cx: &mut TestAppContext) {
+        let actions = Arc::new(FakeActions::new());
+        actions.push_scan_result(Ok(leftover_session_filtered(|_| false)));
+        let (view, cx) = open_view_with_actions(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            actions.clone(),
+            Locale::ZhCn,
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+
+        begin_uninstall(cx);
+        run_uninstall(cx);
+        view.read_with(cx, |view, cx| match &view.modal {
+            Some(Modal::Leftovers { view: preview, .. }) => {
+                assert!(preview.read(cx).session().preview().is_empty());
+            }
+            _ => panic!("expected empty leftover preview after uninstall"),
+        });
+
+        cx.update(|window, cx| {
+            window.click("leftover-done", cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, _| {
+            assert!(view.modal.is_none());
+            assert!(
+                view.detached_review.is_none(),
+                "closing an empty leftover preview must not park a detached review"
+            );
+        });
+        cx.update(|window, _| {
+            assert!(window.try_find("review-strip").is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn empty_post_uninstall_preview_does_not_park_review_strip_on_escape(cx: &mut TestAppContext) {
+        let actions = Arc::new(FakeActions::new());
+        actions.push_scan_result(Ok(leftover_session_filtered(|_| false)));
+        let (view, cx) = open_view_with_actions(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            actions.clone(),
+            Locale::ZhCn,
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+
+        begin_uninstall(cx);
+        run_uninstall(cx);
+        view.update_in(cx, |view, window, cx| {
+            view.modal_focus.focus(window, cx);
+        });
+        cx.simulate_keystrokes("escape");
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, _| {
+            assert!(view.modal.is_none());
+            assert!(
+                view.detached_review.is_none(),
+                "dismissing an empty leftover preview with Escape must not park a detached review"
+            );
+        });
+        cx.update(|window, _| {
+            assert!(window.try_find("review-strip").is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn hidden_empty_scan_shows_info_outcome_without_review_strip(cx: &mut TestAppContext) {
+        let actions = Arc::new(FakeActions::new());
+        actions.push_scan_result(Ok(leftover_session_filtered(|_| false)));
+        let (view, cx) = open_view_with_actions(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            actions.clone(),
+            Locale::En,
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+
+        view.update(cx, |view, cx| {
+            view.surface_or_store_scan_result(
+                "Contoso".to_string(),
+                leftover_session_filtered(|_| false),
+                false,
+                LeftoverRescan::Target("Contoso".to_string()),
+                cx,
+            );
+        });
+        cx.update(|window, cx| window.render_frame(cx));
+
+        view.read_with(cx, |view, _| {
+            assert!(view.modal.is_none());
+            assert!(view.detached_review.is_none());
+            let outcome = view.tasks.outcome().expect("empty scan outcome");
+            assert_eq!(outcome.tone, NoticeTone::Info);
+            assert_eq!(outcome.title, view.locale.strings().leftover_empty_title);
+            assert_eq!(outcome.action, None);
+        });
+        cx.update(|window, cx| {
+            assert!(window.try_find("task-outcome-review").is_none());
+            window.click("task-outcome-dismiss", cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, _| {
+            assert!(view.detached_review.is_none());
+        });
+        cx.update(|window, _| {
+            assert!(window.try_find("review-strip").is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn locator_window_picker_handles_cancel_untitled_popup_reveal_and_association_scan(
+        cx: &mut TestAppContext,
+    ) {
+        let actions = Arc::new(FakeActions::new());
+        let (view, cx) = open_view_with_actions(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            actions.clone(),
+            Locale::En,
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+
+        // Open Locator via Ctrl+L shortcut.
+        cx.simulate_keystrokes("ctrl-l");
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, _| {
+            assert!(matches!(view.modal, Some(Modal::OwnershipLookup { .. })));
+        });
+        cx.update(|window, _| {
+            assert!(window.try_find("owner-pick-window").is_some());
+            assert!(window.try_find("owner-drop-zone").is_some());
+        });
+
+        // 1. User cancels picking (Esc / right-click): returns calmly without error.
+        actions.set_pick_window_result(Ok(None));
+        cx.update(|window, cx| {
+            window.click("owner-pick-window", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, _| match &view.modal {
+            Some(Modal::OwnershipLookup { error, busy, .. }) => {
+                assert!(error.is_none());
+                assert!(!busy);
+            }
+            _ => panic!("expected Locator modal after cancelled pick"),
+        });
+
+        // 2. User picks an untitled annoying popup with PE info & parent process.
+        let popup_window = OwnerWindow {
+            title: String::new(),
+            process_id: 9012,
+            executable: Some(PathBuf::from(r"C:\Program Files\AcmePop\pop.exe")),
+            class_name: Some("AdPopupFrame".to_string()),
+            pe_info: Some(unis_core::PeVersionInfo {
+                company_name: Some("AcmeCorp".to_string()),
+                product_name: Some("AcmePop".to_string()),
+                file_description: None,
+            }),
+            parent_process: Some(unis_core::ParentProcessInfo {
+                process_id: 4001,
+                executable: Some(PathBuf::from(r"C:\Program Files\AcmePop\updater.exe")),
+            }),
+            access_limited: false,
+        };
+        actions.set_pick_window_result(Ok(Some(OwnershipLookup {
+            observation: OwnerObservation::from_window(&popup_window),
+            matches: Vec::new(),
+            orphan_name: Some("AcmePop".to_string()),
+            system_host: false,
+        })));
+        cx.update(|window, cx| {
+            window.click("owner-pick-window", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, _| {
+            assert!(matches!(view.modal, Some(Modal::OwnershipResult { .. })));
+        });
+        cx.update(|window, _| {
+            assert!(window.try_find("owner-pe-info").is_some());
+            assert!(window.try_find("owner-parent-process").is_some());
+            assert!(window.try_find("owner-reveal-location").is_some());
+            assert!(window.try_find("owner-scan-associations").is_some());
+            assert!(window.try_find("owner-system-host-notice").is_none());
+        });
+
+        // 3. Reveal in Explorer (success, then error displayed inline).
+        cx.update(|window, cx| {
+            window.click("owner-reveal-location", cx);
+        });
+        cx.run_until_parked();
+        assert!(
+            actions
+                .calls()
+                .iter()
+                .any(|c| c == r"reveal:C:\Program Files\AcmePop\pop.exe")
+        );
+        actions.set_reveal_result(Err("Explorer unavailable".to_string()));
+        cx.update(|window, cx| {
+            window.click("owner-reveal-location", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|window, _| {
+            assert!(window.try_find("owner-reveal-error").is_some());
+        });
+
+        // 4. Launch full association scan -> opens fresh Leftovers -> Clean goes straight to CleanupConfirm!
+        cx.update(|window, cx| {
+            window.click("owner-scan-associations", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, _| {
+            assert!(matches!(
+                view.modal,
+                Some(Modal::Leftovers {
+                    freshness: ReviewFreshness::Fresh,
+                    ..
+                })
+            ));
+        });
+        assert!(
+            actions
+                .calls()
+                .iter()
+                .any(|c| c == r"scan_associated:C:\Program Files\AcmePop\pop.exe")
+        );
+
+        open_cleanup_confirm(cx);
+        view.read_with(cx, |view, _| {
+            assert!(matches!(view.modal, Some(Modal::CleanupConfirm { .. })));
+        });
+        assert!(
+            !actions.calls().iter().any(|c| c == "verify_selected"),
+            "fresh association scan goes straight to CleanupConfirm without redundant rescan"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn external_shortcut_drop_handles_valid_broken_multi_and_system_host(cx: &mut TestAppContext) {
+        let actions = Arc::new(FakeActions::new());
+        let (view, cx) = open_view_with_actions(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            actions.clone(),
+            Locale::ZhCn,
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+
+        // 1. Drop valid .lnk matching an installed app.
+        actions.set_owner_path_lookup(Ok(OwnershipLookup {
+            observation: OwnerObservation::shortcut(
+                unis_core::ShortcutInfo {
+                    shortcut_path: PathBuf::from(r"C:\Users\Contoso\Desktop\Contoso.lnk"),
+                    target_path: Some(PathBuf::from(r"C:\Program Files\Contoso\contoso.exe")),
+                    arguments: Some("--tray".to_string()),
+                    working_dir: Some(PathBuf::from(r"C:\Program Files\Contoso")),
+                    target_exists: true,
+                },
+                Some(unis_core::PeVersionInfo {
+                    company_name: Some("Contoso Labs".to_string()),
+                    product_name: Some("Contoso Editor".to_string()),
+                    file_description: None,
+                }),
+            ),
+            matches: vec![owner_match_fixture()],
+            orphan_name: Some("Contoso Editor".to_string()),
+            system_host: false,
+        }));
+        view.update_in(cx, |view, window, cx| {
+            view.handle_external_drop(
+                &[PathBuf::from(r"C:\Users\Contoso\Desktop\Contoso.lnk")],
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|window, _| {
+            assert!(window.try_find("owner-match-0").is_some());
+            assert!(window.try_find("owner-match-scan-0").is_some());
+            assert!(window.try_find("owner-match-uninstall-0").is_some());
+            assert!(window.try_find("owner-shortcut-missing").is_none());
+            assert!(window.try_find("owner-drop-notice").is_none());
+        });
+
+        // 2. Drop multiple paths with a broken shortcut -> shows multi-drop notice & broken badge.
+        actions.set_owner_path_lookup(Ok(OwnershipLookup {
+            observation: OwnerObservation::shortcut(
+                unis_core::ShortcutInfo {
+                    shortcut_path: PathBuf::from(r"C:\Users\Contoso\Desktop\Ghost.lnk"),
+                    target_path: Some(PathBuf::from(r"C:\Program Files\Ghost\ghost.exe")),
+                    arguments: None,
+                    working_dir: None,
+                    target_exists: false,
+                },
+                None,
+            ),
+            matches: Vec::new(),
+            orphan_name: Some("Ghost".to_string()),
+            system_host: false,
+        }));
+        view.update_in(cx, |view, window, cx| {
+            view.handle_external_drop(
+                &[
+                    PathBuf::from(r"C:\Users\Contoso\Desktop\Ghost.lnk"),
+                    PathBuf::from(r"C:\Users\Contoso\Desktop\Second.lnk"),
+                ],
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|window, _| {
+            assert!(window.try_find("owner-drop-notice").is_some());
+            assert!(window.try_find("owner-shortcut-missing").is_some());
+            assert!(window.try_find("owner-scan-associations").is_some());
+        });
+
+        // 3. Drop a Windows system host -> shows warning and hides all scan actions.
+        actions.set_owner_path_lookup(Ok(OwnershipLookup {
+            observation: OwnerObservation::path(r"C:\Windows\System32\rundll32.exe", false),
+            matches: Vec::new(),
+            orphan_name: None,
+            system_host: true,
+        }));
+        view.update_in(cx, |view, window, cx| {
+            view.handle_external_drop(
+                &[PathBuf::from(r"C:\Windows\System32\rundll32.exe")],
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|window, _| {
+            assert!(window.try_find("owner-system-host-notice").is_some());
+            assert!(window.try_find("owner-scan-associations").is_none());
+            assert!(window.try_find("owner-orphan").is_none());
+            assert!(window.try_find("owner-reveal-location").is_some());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn locator_window_list_filters_untitled_popups_and_fits_scales_themes_and_locales(
+        cx: &mut TestAppContext,
+    ) {
+        let actions = Arc::new(FakeActions::new());
+        let titled = owner_window_fixture();
+        let untitled_popup = OwnerWindow {
+            title: String::new(),
+            process_id: 7777,
+            executable: Some(PathBuf::from(r"C:\Program Files\PromoTool\promo.exe")),
+            class_name: Some("PromoPopupClass".to_string()),
+            pe_info: None,
+            parent_process: None,
+            access_limited: false,
+        };
+        actions.set_owner_windows(Ok(vec![titled, untitled_popup.clone()]));
+        actions.set_owner_window_lookup(Ok(OwnershipLookup {
+            observation: OwnerObservation::from_window(&untitled_popup),
+            matches: Vec::new(),
+            orphan_name: Some("PromoTool".to_string()),
+            system_host: false,
+        }));
+
+        for locale in [Locale::ZhCn, Locale::En] {
+            let (view, cx) =
+                open_view_with_actions(cx, FakeSource::ok(fixture_apps()), actions.clone(), locale);
+            cx.run_until_parked();
+            cx.update(|window, cx| window.render_frame(cx));
+
+            cx.update(|window, cx| {
+                window.click("find-owner", cx);
+                window.render_frame(cx);
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| window.render_frame(cx));
+
+            for (theme_pref, scale) in [
+                (ThemePreference::Light, 1.0_f32),
+                (ThemePreference::Dark, 1.25_f32),
+                (ThemePreference::Light, 1.5_f32),
+                (ThemePreference::Dark, 2.0_f32),
+            ] {
+                view.update_in(cx, |view, window, cx| {
+                    view.set_theme_preference(theme_pref, window, cx);
+                    view.capture_viewport = Some(size(px(900.), px(560.)));
+                });
+                cx.update(|window, cx| {
+                    window.set_rem_size(px(16. * scale));
+                    window.render_frame(cx);
+                    assert!(window.try_find("owner-pick-window").is_some());
+                    assert!(window.try_find("owner-dialog-cancel").is_some());
+                });
+            }
+
+            // Filter window list to only the untitled popup and open its inspection result.
+            view.update_in(cx, |view, window, cx| {
+                if let Some(Modal::OwnershipLookup { window_filter, .. }) = &view.modal {
+                    window_filter.update(cx, |input, cx| {
+                        input.set_value("PromoPopup", window, cx);
+                    });
+                }
+            });
+            cx.update(|window, cx| {
+                window.set_rem_size(px(16.));
+                window.render_frame(cx);
+                assert!(window.try_find("owner-window-0").is_some());
+                assert!(window.try_find("owner-window-1").is_none());
+                window.click("owner-window-0", cx);
+                window.render_frame(cx);
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.render_frame(cx);
+                assert!(window.try_find("owner-pick-again").is_some());
+                assert!(window.try_find("owner-result-close").is_some());
+                assert!(window.try_find("owner-scan-associations").is_some());
+            });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn dropping_file_while_review_is_open_parks_review_instead_of_discarding_it(
+        cx: &mut TestAppContext,
+    ) {
+        let actions = Arc::new(FakeActions::new());
+        let (view, cx) = open_view_with_actions(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            actions.clone(),
+            Locale::En,
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+
+        open_scan_from_toolbar(cx);
+        submit_manual_scan(cx, "Contoso");
+        view.read_with(cx, |view, _| {
+            assert!(matches!(view.modal, Some(Modal::Leftovers { .. })));
+            assert!(view.detached_review.is_none());
+        });
+
+        actions.set_owner_path_lookup(Ok(OwnershipLookup {
+            observation: OwnerObservation::path(r"C:\Program Files\Fabrikam\app.exe", false),
+            matches: Vec::new(),
+            orphan_name: Some("Fabrikam".to_string()),
+            system_host: false,
+        }));
+        view.update_in(cx, |view, window, cx| {
+            view.handle_external_drop(
+                &[PathBuf::from(r"C:\Program Files\Fabrikam\app.exe")],
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |view, _| {
+            assert!(matches!(view.modal, Some(Modal::OwnershipResult { .. })));
+            assert!(
+                view.detached_review.is_some(),
+                "dropping a shortcut while reviewing leftovers must park the active review"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn backing_out_of_cached_cleanup_confirm_re_verifies_newly_checked_cached_items(
+        cx: &mut TestAppContext,
+    ) {
+        let actions = Arc::new(FakeActions::new());
+        actions.set_scan_result(Ok(global_leftover_session()));
+        let (_view, cx) = open_view_with_actions(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            actions.clone(),
+            Locale::En,
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+
+        // Initial global scan -> check item 0 -> close -> reopen from cache.
+        open_scan_from_toolbar(cx);
+        cx.update(|window, cx| window.click("scan-global", cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            window.click("leftover-item-0", cx);
+            window.render_frame(cx);
+        });
+        close_leftover_preview(cx);
+
+        open_scan_from_toolbar(cx);
+        cx.update(|window, cx| window.click("scan-global", cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+
+        // First Clean click verifies selected item 0 (item 1 remains unselected & unverified).
+        open_cleanup_confirm(cx);
+        assert_eq!(
+            actions
+                .calls()
+                .iter()
+                .filter(|c| c.as_str() == "verify_selected")
+                .count(),
+            1
+        );
+
+        // User backs out, checks previously unverified item 1, and clicks Clean again.
+        cx.update(|window, cx| {
+            window.click("leftover-cleanup-back", cx);
+            window.render_frame(cx);
+            window.click("leftover-item-1", cx);
+            window.render_frame(cx);
+        });
+        open_cleanup_confirm(cx);
+        assert_eq!(
+            actions
+                .calls()
+                .iter()
+                .filter(|c| c.as_str() == "verify_selected")
+                .count(),
+            2,
+            "selecting another unverified item from a cached review must trigger fast verification"
+        );
     }
 }

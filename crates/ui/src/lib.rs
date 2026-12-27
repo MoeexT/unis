@@ -6,6 +6,7 @@ pub mod format;
 pub mod i18n;
 pub mod inventory;
 pub mod leftover;
+pub mod locator;
 pub mod row_motion;
 pub mod scroll_motion;
 pub mod task;

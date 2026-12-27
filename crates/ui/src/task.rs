@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use unis_app::{CleanupMode, CleanupProgress, LeftoverScanProgress};
-use unis_core::{JobState, UninstallReceipt};
+use unis_core::{JobState, OwnerObservation, UninstallReceipt};
 
 use crate::actions::UninstallProgress;
 
@@ -63,6 +63,10 @@ impl TaskStage {
 pub enum ScanRetry {
     Global,
     Target(String),
+    Observation {
+        observation: Box<OwnerObservation>,
+        label: String,
+    },
 }
 
 /// The one primary continuation offered after a task finishes.

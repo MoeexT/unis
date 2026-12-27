@@ -543,13 +543,14 @@ impl LeftoverPreviewView {
                         div()
                             .min_w_0()
                             .flex_1()
+                            .truncate()
                             .text_size(metrics::FONT_SM)
                             .font_semibold()
-                            .line_clamp(1)
                             .child(name),
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .text_size(metrics::FONT_XS)
                             .text_color(tokens.text_muted)
                             .child(meta),
@@ -558,17 +559,19 @@ impl LeftoverPreviewView {
             .child(
                 div()
                     .w_full()
+                    .min_w_0()
+                    .truncate()
                     .text_size(metrics::FONT_XS)
                     .text_color(tokens.text_muted)
-                    .line_clamp(1)
                     .child(evidence),
             )
             .child(
                 div()
                     .w_full()
+                    .min_w_0()
+                    .truncate()
                     .text_size(metrics::FONT_XS)
                     .text_color(tokens.text_muted)
-                    .line_clamp(1)
                     .child(impact),
             )
             .into_any_element()
