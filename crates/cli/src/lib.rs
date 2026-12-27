@@ -77,6 +77,15 @@ pub enum Command {
         /// Use the silent uninstall command.
         #[arg(long)]
         silent: bool,
+        /// Use an inferred, allow-listed silent switch when QuietUninstallString is absent.
+        #[arg(long)]
+        use_inferred_silent: bool,
+        /// Build a guarded force-removal plan when an entry is broken or missing its uninstaller.
+        #[arg(long)]
+        force: bool,
+        /// Explicitly unlock high-risk actions (non-allow-listed paths, system components, AppX removal).
+        #[arg(long)]
+        allow_high_risk: bool,
         /// Skip the confirmation prompt.
         #[arg(long)]
         yes: bool,
@@ -89,6 +98,31 @@ pub enum Command {
         /// Seconds to wait before asking what to do.
         #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECONDS, value_name = "SECONDS")]
         timeout: u64,
+    },
+    /// Show rich metadata, signature status, inferred silent hints, cohorts, and disk footprint.
+    Info {
+        /// Application id or exact name.
+        target: String,
+        /// Compute true disk footprint breakdown (program files, user data, caches & logs).
+        #[arg(long)]
+        footprint: bool,
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Discover applications in external user ecosystems (Scoop, WinGet portable, Steam, Epic).
+    Ecosystems {
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage persisted leftover scan exclusions.
+    Exclusions {
+        #[command(subcommand)]
+        action: ExclusionsAction,
+        /// Print machine-readable JSON.
+        #[arg(long, global = true)]
+        json: bool,
     },
     /// Scan for leftovers of an application.
     Scan {
@@ -156,6 +190,18 @@ pub enum Command {
     },
 }
 
+#[derive(Debug, Subcommand)]
+pub enum ExclusionsAction {
+    /// List all excluded paths, registry keys, and app IDs.
+    List,
+    /// Add a filesystem path to the exclusion list.
+    AddPath { path: String },
+    /// Add a registry key path to the exclusion list.
+    AddRegistry { key: String },
+    /// Remove all persisted exclusions.
+    Clear,
+}
+
 trait CliBackend {
     fn list_installed(&self) -> Result<Vec<InstalledApp>, AppError>;
 
@@ -178,6 +224,23 @@ trait CliBackend {
         _baseline: Option<&LeftoverSnapshotSession>,
     ) -> Result<LeftoverPreviewSession, AppError> {
         Err(AppError::Platform(PlatformError::Unsupported))
+    }
+
+    fn enrich_app(&self, app: &InstalledApp, compute_footprint: bool) -> unis_core::AppEnrichment {
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        unis_app::enrich_app(app, compute_footprint, &cancel)
+    }
+
+    fn remove_appx_package(
+        &self,
+        full_name: &str,
+        policy: &unis_core::HighRiskSettings,
+    ) -> Result<UninstallReceipt, AppError> {
+        unis_app::remove_appx_package_verified(full_name, policy)
+    }
+
+    fn discover_ecosystems(&self) -> Vec<unis_app::EcosystemApp> {
+        unis_app::discover_ecosystem_apps()
     }
 
     fn scan(&self, target: &str) -> Result<LeftoverPreviewSession, AppError>;
@@ -438,6 +501,9 @@ fn run_cli(cli: Cli, backend: &dyn CliBackend, io: &mut CliIo<'_>) -> anyhow::Re
         Command::Uninstall {
             target,
             silent,
+            use_inferred_silent,
+            force,
+            allow_high_risk,
             yes,
             dry_run,
             json,
@@ -448,12 +514,116 @@ fn run_cli(cli: Cli, backend: &dyn CliBackend, io: &mut CliIo<'_>) -> anyhow::Re
             }
             let apps = backend.list_installed()?;
             let app = resolve_target(&apps, &target)?;
-            let mode = if silent {
+            let policy = unis_core::HighRiskSettings {
+                allow_system_components: allow_high_risk,
+                allow_non_allowlisted_paths: allow_high_risk,
+                allow_process_termination: allow_high_risk,
+                allow_appx_removal: allow_high_risk,
+            };
+
+            if force {
+                let force_plan = unis_app::plan_force_removal(app, &policy);
+                if !force_plan.allowed_by_settings {
+                    bail!("system component force removal requires --allow-high-risk");
+                }
+                if json {
+                    serde_json::to_writer_pretty(&mut *io.output, &force_plan)?;
+                    writeln!(io.output)?;
+                } else {
+                    writeln!(
+                        io.output,
+                        "Force removal plan for {} ({} item(s)):",
+                        force_plan.app_name,
+                        force_plan.items.len()
+                    )?;
+                    for item in &force_plan.items {
+                        writeln!(
+                            io.output,
+                            "  [{:?}] {:?} — {}",
+                            item.tier, item.target, item.reason
+                        )?;
+                    }
+                }
+                return Ok(0);
+            }
+
+            if let unis_core::AppSource::Appx { full_name, .. } = &app.source
+                && allow_high_risk
+            {
+                if dry_run {
+                    if json {
+                        serde_json::to_writer_pretty(
+                            &mut *io.output,
+                            &serde_json::json!({
+                                "dry_run": true,
+                                "appx_full_name": full_name,
+                                "removes_app_data": true,
+                                "per_user_scope": true,
+                            }),
+                        )?;
+                        writeln!(io.output)?;
+                    } else {
+                        writeln!(
+                            io.output,
+                            "Would remove Store/MSIX package {full_name} for the current user (app data deleted by default)."
+                        )?;
+                    }
+                    return Ok(0);
+                }
+                if !yes
+                    && !confirm(
+                        io,
+                        &format!(
+                            "Remove Store/MSIX package {full_name} for current user (app data will be deleted)? [y/N] "
+                        ),
+                    )?
+                {
+                    return Ok(EXIT_USER_CANCELLED);
+                }
+                let receipt = backend.remove_appx_package(full_name, &policy)?;
+                let recorded = backend.record_history(HistoryKind::Uninstall {
+                    app_id: app.id.clone(),
+                    app_name: app.name.clone(),
+                    receipt: Some(receipt.clone()),
+                    error: None,
+                    rechecked_at: None,
+                });
+                if json {
+                    serde_json::to_writer_pretty(&mut *io.output, &receipt)?;
+                    writeln!(io.output)?;
+                } else {
+                    writeln!(
+                        io.output,
+                        "AppX package {} removal result: {:?}",
+                        app.name, receipt.verification.state
+                    )?;
+                }
+                warn_history(io, recorded)?;
+                return Ok(0);
+            }
+
+            let mode = if silent || use_inferred_silent {
                 UninstallMode::Silent
             } else {
                 UninstallMode::Interactive
             };
-            let plan = plan_uninstall(app, mode)?;
+            let plan = if use_inferred_silent {
+                match plan_uninstall(app, UninstallMode::Silent) {
+                    Ok(plan) => plan,
+                    Err(_) => {
+                        let enrichment = backend.enrich_app(app, false);
+                        let Some(hint) = enrichment.silent_hint else {
+                            bail!(
+                                "no silent uninstall command or recognized installer fingerprint for {}",
+                                app.name
+                            );
+                        };
+                        unis_app::plan_inferred_silent_uninstall(app, &hint)?
+                    }
+                }
+            } else {
+                plan_uninstall(app, mode)?
+            };
 
             if dry_run {
                 if json {
@@ -838,6 +1008,118 @@ fn run_cli(cli: Cli, backend: &dyn CliBackend, io: &mut CliIo<'_>) -> anyhow::Re
                 writeln!(io.output)?;
             } else {
                 write_owner_lookup(io.output, &lookup)?;
+            }
+            Ok(0)
+        }
+        Command::Info {
+            target,
+            footprint,
+            json,
+        } => {
+            let apps = backend.list_installed()?;
+            let app = resolve_target(&apps, &target)?;
+            let enrichment = backend.enrich_app(app, footprint);
+            let cohorts = unis_core::detect_install_cohorts(&apps);
+            let cohort = cohorts.get(&app.id).cloned();
+            if json {
+                serde_json::to_writer_pretty(
+                    &mut *io.output,
+                    &serde_json::json!({
+                        "app": app,
+                        "enrichment": enrichment,
+                        "cohort": cohort,
+                    }),
+                )?;
+                writeln!(io.output)?;
+            } else {
+                writeln!(io.output, "Name: {}", app.name)?;
+                writeln!(io.output, "ID: {}", app.id)?;
+                writeln!(io.output, "Signature: {:?}", enrichment.signature_status)?;
+                if let Some(modify) = &enrichment.modify_path {
+                    writeln!(io.output, "Modify: {modify}")?;
+                }
+                if let Some(hint) = &enrichment.silent_hint {
+                    writeln!(
+                        io.output,
+                        "Inferred silent ({}): {}",
+                        hint.engine.display_name(),
+                        hint.args_preview()
+                    )?;
+                }
+                if let Some(broken) = &enrichment.broken {
+                    writeln!(io.output, "Broken entry: {:?}", broken.reason)?;
+                }
+                if let Some(fp) = &enrichment.footprint {
+                    writeln!(
+                        io.output,
+                        "Footprint: total={} bytes (program={}, user_data={}, cache_and_logs={})",
+                        fp.total_bytes(),
+                        fp.program_bytes,
+                        fp.user_data_bytes,
+                        fp.cache_and_logs_bytes
+                    )?;
+                }
+                if let Some(c) = &cohort {
+                    writeln!(
+                        io.output,
+                        "Install cohort ({:?}): {}",
+                        c.clue,
+                        c.related_app_ids.join(", ")
+                    )?;
+                }
+            }
+            Ok(0)
+        }
+        Command::Ecosystems { json } => {
+            let items = backend.discover_ecosystems();
+            if json {
+                serde_json::to_writer_pretty(&mut *io.output, &items)?;
+                writeln!(io.output)?;
+            } else if items.is_empty() {
+                writeln!(io.output, "No external ecosystem apps discovered.")?;
+            } else {
+                for item in &items {
+                    writeln!(
+                        io.output,
+                        "{:?}\t{}\t{}",
+                        item.ecosystem,
+                        item.name,
+                        item.install_location.display()
+                    )?;
+                }
+            }
+            Ok(0)
+        }
+        Command::Exclusions { action, json } => {
+            let mut settings = unis_app::load_ui_settings().unwrap_or_default();
+            match action {
+                ExclusionsAction::List => {}
+                ExclusionsAction::AddPath { path } => {
+                    settings.exclusions.paths.push(path);
+                    settings = settings.normalized();
+                    unis_app::save_ui_settings(&settings)?;
+                }
+                ExclusionsAction::AddRegistry { key } => {
+                    settings.exclusions.registry_keys.push(key);
+                    settings = settings.normalized();
+                    unis_app::save_ui_settings(&settings)?;
+                }
+                ExclusionsAction::Clear => {
+                    settings.exclusions = unis_core::LeftoverExclusions::default();
+                    unis_app::save_ui_settings(&settings)?;
+                }
+            }
+            if json {
+                serde_json::to_writer_pretty(&mut *io.output, &settings.exclusions)?;
+                writeln!(io.output)?;
+            } else {
+                writeln!(
+                    io.output,
+                    "Exclusions: {} path(s), {} registry key(s), {} app(s)",
+                    settings.exclusions.paths.len(),
+                    settings.exclusions.registry_keys.len(),
+                    settings.exclusions.app_ids.len()
+                )?;
             }
             Ok(0)
         }
@@ -2258,6 +2540,7 @@ mod tests {
                 dry_run,
                 json,
                 timeout,
+                ..
             } => {
                 assert_eq!(target, "Contoso App");
                 assert!(silent);
@@ -4630,5 +4913,90 @@ mod tests {
             r"C:\Users\Contoso\Desktop\Contoso.lnk",
         ]);
         assert!(conflict.is_err());
+    }
+
+    #[test]
+    fn info_force_plan_and_appx_dry_run_work_in_json() {
+        let runner = FakeRunner::exited(0);
+        let elevation = FakeElevation {
+            result: Ok(ElevatedRunOutcome::Exited { exit_code: 0 }),
+            calls: RefCell::new(Vec::new()),
+        };
+        let desktop = InstalledApp {
+            id: "registry:hkcu:64:Contoso".to_string(),
+            name: "Contoso App".to_string(),
+            version: Some("1.0.0".to_string()),
+            publisher: Some("Contoso".to_string()),
+            install_location: Some(PathBuf::from(r"C:\Program Files\Contoso")),
+            display_icon: None,
+            uninstall_string: Some(r#""C:\Program Files\Contoso\uninst.exe""#.to_string()),
+            quiet_uninstall_string: None,
+            estimated_size_kb: Some(4096),
+            install_date: Some("20260401".to_string()),
+            source: unis_core::AppSource::Registry {
+                hive: RegistryHive::CurrentUser,
+                view: RegistryView::Registry64,
+                key: "Contoso".to_string(),
+            },
+            install_scope: unis_core::InstallScope::CurrentUser,
+            system_component: false,
+            is_update: false,
+        };
+        let appx = InstalledApp {
+            id: "appx:Contoso.Notes_abc".to_string(),
+            name: "Contoso Notes".to_string(),
+            version: Some("1.0.0.0".to_string()),
+            publisher: Some("Contoso".to_string()),
+            install_location: None,
+            display_icon: None,
+            uninstall_string: None,
+            quiet_uninstall_string: None,
+            estimated_size_kb: None,
+            install_date: None,
+            source: unis_core::AppSource::Appx {
+                family_name: "Contoso.Notes_abc".to_string(),
+                full_name: "Contoso.Notes_1.0.0.0_x64__abc".to_string(),
+            },
+            install_scope: unis_core::InstallScope::CurrentUser,
+            system_component: false,
+            is_update: false,
+        };
+        let backend = FakeBackend {
+            apps: vec![desktop, appx],
+            runner: &runner,
+            elevation: &elevation,
+        };
+
+        let (code, output, _) = execute(&["info", "Contoso App", "--json"], &backend, "", false);
+        assert_eq!(code.expect("info exit"), 0);
+        let parsed: serde_json::Value = serde_json::from_str(&output).expect("info json");
+        assert_eq!(parsed["app"]["name"], "Contoso App");
+
+        let (code, output, _) = execute(
+            &["uninstall", "Contoso App", "--force", "--json"],
+            &backend,
+            "",
+            false,
+        );
+        assert_eq!(code.expect("force exit"), 0);
+        let parsed: serde_json::Value = serde_json::from_str(&output).expect("force json");
+        assert_eq!(parsed["app_name"], "Contoso App");
+
+        let (code, output, _) = execute(
+            &[
+                "uninstall",
+                "Contoso Notes",
+                "--allow-high-risk",
+                "--dry-run",
+                "--json",
+            ],
+            &backend,
+            "",
+            false,
+        );
+        assert_eq!(code.expect("appx dry-run exit"), 0);
+        let parsed: serde_json::Value = serde_json::from_str(&output).expect("appx json");
+        assert_eq!(parsed["dry_run"], true);
+        assert_eq!(parsed["appx_full_name"], "Contoso.Notes_1.0.0.0_x64__abc");
     }
 }
