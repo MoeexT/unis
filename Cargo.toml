@@ -8,6 +8,8 @@ members = [
     "crates/cli",
     "crates/shim",
     "crates/unis",
+    "tools/xtask",
+    "tools/unis-probe",
 ]
 default-members = ["crates/unis"]
 

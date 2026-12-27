@@ -3,7 +3,15 @@ name: ci
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '*.md'
+      - 'changes/**'
   pull_request:
+    paths-ignore:
+      - 'docs/**'
+      - '*.md'
+      - 'changes/**'
   workflow_dispatch:
 
 permissions:
@@ -15,7 +23,7 @@ concurrency:
 
 jobs:
   check:
-    name: fmt · clippy · test · audit
+    name: fmt · policy · clippy · test · audit
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -37,10 +45,21 @@ jobs:
         uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
           tool: cargo-deny
+      - name: install cargo-shear
+        uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: cargo-shear
       - name: fmt
         run: cargo fmt --all --check
       - name: typos
         run: typos
+      - name: policy & i18n & cycle checks
+        run: |
+          cargo xtask policy
+          cargo xtask i18n
+          cargo xtask cycles
+      - name: unis-probe scenario validation
+        run: cargo run --locked -p unis-probe -- --validate
       - name: clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: test
@@ -49,3 +68,5 @@ jobs:
         run: cargo audit
       - name: deny
         run: cargo deny check
+      - name: shear (unused dependencies)
+        run: cargo shear

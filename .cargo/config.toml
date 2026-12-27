@@ -5,6 +5,7 @@ rustflags = ["-C", "target-feature=+crt-static"]
 
 [alias]
 lint = "clippy --workspace --all-targets -- -D warnings"
+xtask = "run --package xtask --"
 
 # Versions published less than a week ago are skipped when resolving (unless already in
 # Cargo.lock), so a compromised release has time to be caught and yanked first.

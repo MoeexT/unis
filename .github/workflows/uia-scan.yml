@@ -1,0 +1,29 @@
+name: uia-scan
+
+on:
+  pull_request:
+    paths:
+      - 'crates/ui/**'
+      - 'locales/**'
+      - 'scripts/uia-scan.ps1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  uia:
+    name: Windows UIA accessibility scan
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: validate unis-probe scenarios
+        run: cargo run --locked -p unis-probe -- --validate
+      - name: build unis GUI binary
+        run: cargo build --locked -p unis --bin unis
+      - name: run Windows UIA scan
+        shell: pwsh
+        run: pwsh -NoProfile -File scripts\uia-scan.ps1 -UnisExe target\debug\unis.exe

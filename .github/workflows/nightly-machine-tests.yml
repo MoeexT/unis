@@ -1,0 +1,44 @@
+name: nightly-machine-tests
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  disposable-machine:
+    name: disposable-machine & upgrade smoke
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: install unzip
+        shell: pwsh
+        run: choco install unzip --version 6.0 -y --no-progress
+      - name: install Inno Setup
+        uses: ./.github/actions/install-inno-setup
+      - name: run registered real-system machine tests
+        env:
+          UNIS_DISPOSABLE_MACHINE: '1'
+        run: |
+          cargo test --locked -p unis-platform -- --ignored --nocapture
+      - name: build release & enforce size + perf budgets
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File scripts\build-release.ps1 -OutputDir dist\nightly
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          cargo xtask size-budget --exe "dist\nightly\unis-$ver-x64.exe" --shim target\release\unis-shim.exe --installer "dist\nightly\unis-$ver-x64-setup.exe"
+          cargo run --release --locked -p unis-app --example perf -- --unis-exe target\release\unis.exe --output target\perf-report.json
+          pwsh -NoProfile -File scripts\check-perf.ps1 -ReportPath target\perf-report.json -SummaryPath $env:GITHUB_STEP_SUMMARY
+      - name: install smoke on disposable runner
+        shell: pwsh
+        env:
+          UNIS_DISPOSABLE_MACHINE: '1'
+        run: |
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          pwsh -NoProfile -File scripts\smoke-install.ps1 -SetupPath "dist\nightly\unis-$ver-x64-setup.exe" -PortablePath "dist\nightly\unis-$ver-x64.exe"

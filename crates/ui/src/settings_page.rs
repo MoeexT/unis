@@ -670,9 +670,11 @@ impl InventoryView {
             &[
                 &strings.settings_language,
                 &strings.settings_language_hint,
+                &strings.language_zh_cn,
+                &strings.language_zh_tw,
+                &strings.language_en,
                 "language",
                 "locale",
-                "中文",
                 "english",
             ],
         ) {
