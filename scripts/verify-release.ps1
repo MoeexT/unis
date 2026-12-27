@@ -2,7 +2,10 @@
 param(
     [Parameter(Mandatory = $true)]
     [string]$Version,
-    [string]$Directory = 'dist'
+    [ValidateSet('x64', 'arm64')]
+    [string]$Arch = 'x64',
+    [string]$Directory = 'dist',
+    [switch]$SkipRunVersion
 )
 
 Set-StrictMode -Version Latest
@@ -21,9 +24,14 @@ if (-not (Test-Path -LiteralPath $Directory -PathType Container)) {
 }
 $releaseDir = (Resolve-Path -LiteralPath $Directory).Path
 
-$portableName = "unis-$Version-x64.exe"
-$installerName = "unis-$Version-x64-setup.exe"
+$portableName = "unis-$Version-$Arch.exe"
+$installerName = "unis-$Version-$Arch-setup.exe"
+$symbolsName = "unis-$Version-$Arch-symbols.zip"
 $expectedFiles = @($portableName, $installerName, 'LICENSE')
+if (Test-Path -LiteralPath (Join-Path $releaseDir $symbolsName) -PathType Leaf) {
+    $expectedFiles += $symbolsName
+}
+
 $requiredPaths = @(
     (Join-Path $releaseDir $portableName),
     (Join-Path $releaseDir $installerName),
@@ -68,13 +76,15 @@ foreach ($name in $expectedFiles) {
     }
 }
 
-$portablePath = Join-Path $releaseDir $portableName
-$reportedVersion = (& $portablePath --version | Out-String).Trim()
-if ($LASTEXITCODE -ne 0) {
-    throw "Portable executable --version failed with exit code $LASTEXITCODE."
-}
-if ($reportedVersion -ne "unis $Version") {
-    throw "Portable executable reports '$reportedVersion', expected 'unis $Version'."
+if (-not $SkipRunVersion) {
+    $portablePath = Join-Path $releaseDir $portableName
+    $reportedVersion = (& $portablePath --version | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0) {
+        throw "Portable executable --version failed with exit code $LASTEXITCODE."
+    }
+    if ($reportedVersion -ne "unis $Version") {
+        throw "Portable executable reports '$reportedVersion', expected 'unis $Version'."
+    }
 }
 
-Write-Output "Verified release artifacts for unis $Version."
+Write-Output "Verified release artifacts for unis $Version ($Arch)."

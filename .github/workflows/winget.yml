@@ -1,0 +1,50 @@
+name: winget
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version without v prefix (e.g. 0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  manifest:
+    name: generate & validate WinGet manifest
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: generate WinGet manifests from release checksums
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version || github.event.release.tag_name }}
+        run: |
+          $ver = $env:VERSION.TrimStart('v')
+          $tag = "v$ver"
+          New-Item -ItemType Directory -Path dist\release -Force | Out-Null
+          gh release download $tag -D dist\release -p "SHA256SUMS.txt"
+          $sums = Get-Content -LiteralPath dist\release\SHA256SUMS.txt
+          $x64Line = $sums | Where-Object { $_ -match "unis-$([regex]::Escape($ver))-x64-setup\.exe$" } | Select-Object -First 1
+          $armLine = $sums | Where-Object { $_ -match "unis-$([regex]::Escape($ver))-arm64-setup\.exe$" } | Select-Object -First 1
+          if (-not $x64Line) { throw "x64 installer checksum not found in SHA256SUMS.txt" }
+          $x64Hash = ($x64Line -split '\s+')[0]
+          $armHash = if ($armLine) { ($armLine -split '\s+')[0] } else { '' }
+          $args = @('-Version', $ver, '-X64InstallerSha256', $x64Hash, '-OutputDir', 'dist\winget')
+          if ($armHash) { $args += @('-Arm64InstallerSha256', $armHash) }
+          pwsh -NoProfile -File scripts\generate-winget.ps1 @args
+          if (Get-Command winget.exe -ErrorAction SilentlyContinue) {
+              winget validate --manifest "dist\winget\manifests\m\MoeexT\unis\$ver"
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: winget-manifest
+          path: dist/winget/**
+          retention-days: 14

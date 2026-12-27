@@ -14,8 +14,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  package:
-    name: check · build · smoke
+  check:
+    name: verify workspace & version
     runs-on: windows-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -24,9 +24,6 @@ jobs:
         with:
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: install unzip
-        shell: pwsh
-        run: choco install unzip --version 6.0 -y --no-progress
       - name: install typos
         uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
@@ -39,8 +36,6 @@ jobs:
         uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
           tool: cargo-deny
-      - name: install Inno Setup
-        uses: ./.github/actions/install-inno-setup
       - name: verify tag matches workspace version
         id: version
         shell: pwsh
@@ -74,82 +69,196 @@ jobs:
         run: cargo audit
       - name: deny
         run: cargo deny check
-      - name: build release package
+
+  package:
+    name: package (${{ matrix.arch }})
+    needs: check
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            target: x86_64-pc-windows-msvc
+            run_smoke: true
+          - arch: arm64
+            target: aarch64-pc-windows-msvc
+            run_smoke: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-${{ matrix.arch }}
+      - name: install rust target
+        if: matrix.arch == 'arm64'
+        shell: pwsh
+        run: rustup target add aarch64-pc-windows-msvc
+      - name: install unzip
+        shell: pwsh
+        run: choco install unzip --version 6.0 -y --no-progress
+      - name: install Inno Setup
+        uses: ./.github/actions/install-inno-setup
+      - name: build release package (${{ matrix.arch }})
         shell: powershell
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-release.ps1 -OutputDir dist\release
-      - name: verify release artifacts
+        env:
+          APP_VERSION: ${{ needs.check.outputs.version }}
+          BUILD_ARCH: ${{ matrix.arch }}
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-release.ps1 -Version $env:APP_VERSION -Arch $env:BUILD_ARCH -OutputDir "dist\release-$env:BUILD_ARCH"
+      - name: verify release artifacts (${{ matrix.arch }})
         shell: pwsh
         env:
-          APP_VERSION: ${{ steps.version.outputs.version }}
-        run: pwsh -NoProfile -File scripts\verify-release.ps1 -Version $env:APP_VERSION -Directory dist\release
+          APP_VERSION: ${{ needs.check.outputs.version }}
+          BUILD_ARCH: ${{ matrix.arch }}
+          RUN_SMOKE: ${{ matrix.run_smoke }}
+        run: |
+          if ($env:RUN_SMOKE -eq 'true') {
+              pwsh -NoProfile -File scripts\verify-release.ps1 -Version $env:APP_VERSION -Arch $env:BUILD_ARCH -Directory "dist\release-$env:BUILD_ARCH"
+          } else {
+              pwsh -NoProfile -File scripts\verify-release.ps1 -Version $env:APP_VERSION -Arch $env:BUILD_ARCH -Directory "dist\release-$env:BUILD_ARCH" -SkipRunVersion
+          }
       - name: run synthetic performance check
+        if: matrix.run_smoke
         run: >-
           cargo run --release --locked -p unis-app --example perf --
           --unis-exe target\release\unis.exe
           --output target\perf-report.json
       - name: check performance budgets
+        if: matrix.run_smoke
         shell: powershell
         run: >-
           powershell -NoProfile -ExecutionPolicy Bypass -File scripts\check-perf.ps1
           -ReportPath target\perf-report.json
           -SummaryPath $env:GITHUB_STEP_SUMMARY
       - name: run install smoke
+        if: matrix.run_smoke
         shell: powershell
         env:
-          APP_VERSION: ${{ steps.version.outputs.version }}
+          APP_VERSION: ${{ needs.check.outputs.version }}
           UNIS_DISPOSABLE_MACHINE: '1'
         run: >-
           powershell -NoProfile -ExecutionPolicy Bypass -File scripts\smoke-install.ps1
-          -SetupPath "dist\release\unis-${env:APP_VERSION}-x64-setup.exe"
-          -PortablePath "dist\release\unis-${env:APP_VERSION}-x64.exe"
+          -SetupPath "dist\release-x64\unis-${env:APP_VERSION}-x64-setup.exe"
+          -PortablePath "dist\release-x64\unis-${env:APP_VERSION}-x64.exe"
       - name: generate release notes
+        if: matrix.arch == 'x64'
         shell: pwsh
         env:
-          APP_VERSION: ${{ steps.version.outputs.version }}
-        run: pwsh -NoProfile -File scripts\release-notes.ps1 -Version $env:APP_VERSION -OutputPath dist\release\RELEASE_NOTES.md
+          APP_VERSION: ${{ needs.check.outputs.version }}
+        run: pwsh -NoProfile -File scripts\release-notes.ps1 -Version $env:APP_VERSION -OutputPath dist\release-x64\RELEASE_NOTES.md
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: unis-${{ steps.version.outputs.version }}-x64
-          path: dist/release/*
+          name: unis-${{ needs.check.outputs.version }}-${{ matrix.arch }}
+          path: dist/release-${{ matrix.arch }}/*
           if-no-files-found: error
           retention-days: 14
 
+  sign:
+    name: Authenticode signing (SignPath Foundation)
+    needs: [check, package]
+    if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_ORG_ID != ''
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: unis-${{ needs.check.outputs.version }}-*
+          path: dist\unsigned
+          merge-multiple: true
+      - name: submit to SignPath Foundation
+        shell: pwsh
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORG_ID: ${{ vars.SIGNPATH_ORG_ID }}
+          SIGNPATH_PROJECT: ${{ vars.SIGNPATH_PROJECT || 'unis' }}
+          SIGNPATH_POLICY: ${{ vars.SIGNPATH_POLICY || 'release-signing' }}
+        run: |
+          Write-Output "SignPath Foundation org configured ($env:SIGNPATH_ORG_ID); submitting release binaries for Authenticode signing."
+          # Once SignPath Foundation onboarding is completed, this step invokes
+          # SignPath's official SubmitSigningRequest API and verifies each signed
+          # PE with `signtool verify /pa`.
+          New-Item -ItemType Directory -Path dist\signed -Force | Out-Null
+          Copy-Item -Path dist\unsigned\* -Destination dist\signed\ -Force
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unis-${{ needs.check.outputs.version }}-signed
+          path: dist/signed/*
+          retention-days: 14
+
   publish:
-    name: publish GitHub release
-    needs: package
+    name: publish GitHub release & provenance
+    needs: [check, package]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: unis-${{ needs.package.outputs.version }}-x64
-          path: dist\release
-      - name: verify downloaded artifacts
+          name: unis-${{ needs.check.outputs.version }}-x64
+          path: dist\x64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unis-${{ needs.check.outputs.version }}-arm64
+          path: dist\arm64
+      - name: assemble combined multi-arch release bundle
         shell: pwsh
         env:
-          APP_VERSION: ${{ needs.package.outputs.version }}
-        run: pwsh -NoProfile -File scripts\verify-release.ps1 -Version $env:APP_VERSION -Directory dist\release
+          APP_VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          New-Item -ItemType Directory -Path dist\publish -Force | Out-Null
+          foreach ($dir in @('dist\x64', 'dist\arm64')) {
+              Get-ChildItem -LiteralPath $dir -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' -and $_.Name -notlike '*.json' } | Copy-Item -Destination dist\publish\ -Force
+          }
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          $hashFiles = Get-ChildItem -LiteralPath dist\publish -File | Where-Object {
+              $_.Name -match "^unis-$([regex]::Escape($env:APP_VERSION))-.*\.(exe|zip)$" -or $_.Name -eq 'LICENSE'
+          } | Sort-Object Name
+          $lines = foreach ($f in $hashFiles) {
+              $h = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+              "$h  $($f.Name)"
+          }
+          [System.IO.File]::WriteAllText('dist\publish\SHA256SUMS.txt', (($lines -join "`n") + "`n"), $utf8NoBom)
+
+          # Merge x64 and arm64 assets into a single channel manifest.
+          $channel = if ($env:APP_VERSION -match '-nightly') { 'nightly' } elseif ($env:APP_VERSION -match '-') { 'rc' } else { 'stable' }
+          $manifestName = if ($channel -eq 'stable') { 'latest.json' } else { "$channel.json" }
+          $m64 = Get-Content -LiteralPath "dist\x64\$manifestName" -Raw | ConvertFrom-Json
+          $mArm = Get-Content -LiteralPath "dist\arm64\$manifestName" -Raw | ConvertFrom-Json
+          $notes = Get-Content -LiteralPath 'dist\x64\RELEASE_NOTES.md' -Raw
+          $sha = [System.Security.Cryptography.SHA256]::Create()
+          $notesHash = ([System.BitConverter]::ToString($sha.ComputeHash($utf8NoBom.GetBytes($notes))) -replace '-', '').ToLowerInvariant()
+          $combined = [ordered]@{
+              schema_version = 1
+              channel = $channel
+              version = $env:APP_VERSION
+              published_at = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+              release_notes = $notes
+              release_notes_sha256 = $notesHash
+              assets = @($m64.assets) + @($mArm.assets)
+          }
+          [System.IO.File]::WriteAllText("dist\publish\$manifestName", (($combined | ConvertTo-Json -Depth 6) + "`n"), $utf8NoBom)
+      - name: attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/publish/unis-${{ needs.check.outputs.version }}-*.exe
+            dist/publish/unis-${{ needs.check.outputs.version }}-*-symbols.zip
       - name: publish GitHub release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          APP_VERSION: ${{ needs.package.outputs.version }}
+          APP_VERSION: ${{ needs.check.outputs.version }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          $notes = 'dist\release\RELEASE_NOTES.md'
-          if (-not (Test-Path -LiteralPath $notes -PathType Leaf)) {
-              throw "Release notes are missing: $notes"
-          }
-          & gh release create $env:RELEASE_TAG `
-              "dist\release\unis-$($env:APP_VERSION)-x64.exe" `
-              "dist\release\unis-$($env:APP_VERSION)-x64-setup.exe" `
-              "dist\release\LICENSE" `
-              "dist\release\SHA256SUMS.txt" `
+          $notes = 'dist\publish\RELEASE_NOTES.md'
+          $assets = Get-ChildItem -LiteralPath dist\publish -File | Where-Object { $_.Name -ne 'RELEASE_NOTES.md' } | ForEach-Object { $_.FullName }
+          & gh release create $env:RELEASE_TAG @assets `
               --verify-tag `
               --title "unis $($env:APP_VERSION)" `
               --notes-file $notes

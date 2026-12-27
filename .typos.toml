@@ -1,3 +1,7 @@
+[default]
+# Ignore Minisign Ed25519 base64 public keys
+extend-ignore-re = ["RW[A-Za-z0-9+/=]{40,}"]
+
 [default.extend-words]
 # Windows Structured Exception Handling (SEH)
 SEH = "SEH"

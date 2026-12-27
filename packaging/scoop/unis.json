@@ -1,0 +1,39 @@
+{
+  "version": "0.1.0",
+  "description": "Open-source Windows uninstall utility with leftover preview, quarantine backups, and CLI",
+  "homepage": "https://github.com/MoeexT/unis",
+  "license": "AGPL-3.0-only",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/MoeexT/unis/releases/download/v0.1.0/unis-0.1.0-x64.exe#/unis.exe",
+      "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "arm64": {
+      "url": "https://github.com/MoeexT/unis/releases/download/v0.1.0/unis-0.1.0-arm64.exe#/unis.exe",
+      "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  },
+  "bin": "unis.exe",
+  "shortcuts": [
+    [
+      "unis.exe",
+      "unis"
+    ]
+  ],
+  "checkver": {
+    "github": "https://github.com/MoeexT/unis"
+  },
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/MoeexT/unis/releases/download/v$version/unis-$version-x64.exe#/unis.exe"
+      },
+      "arm64": {
+        "url": "https://github.com/MoeexT/unis/releases/download/v$version/unis-$version-arm64.exe#/unis.exe"
+      }
+    },
+    "hash": {
+      "url": "$baseurl/SHA256SUMS.txt"
+    }
+  }
+}

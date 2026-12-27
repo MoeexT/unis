@@ -11,6 +11,7 @@ The project builds on the following open-source Rust crates and components (each
 | `serde` / `serde_json` | MIT OR Apache-2.0 | Serialization for settings, history, manifests, and JSON CLI output |
 | `anyhow` / `thiserror` | MIT OR Apache-2.0 | Application and domain error handling |
 | `parking_lot` | MIT OR Apache-2.0 | Compact synchronization primitives |
+| `ring` / `untrusted` | Apache-2.0 AND ISC / ISC | Ed25519 signature verification for signed update manifests |
 | `async-channel` | Apache-2.0 OR MIT | Async event channel between background tasks and UI |
 | `image` | MIT OR Apache-2.0 | Icon decoding and PNG baseline rendering |
 | `embed-resource` | MIT | Embedding Windows icons and PE `VERSIONINFO` metadata at build time |
