@@ -34,7 +34,9 @@ The following paths and operations are **always rejected**, and tests must cover
 - Drive roots, `%SystemRoot%`, `System32`, `SysWOW64`, and the `Program Files` root itself
 - User profile roots, `Documents`, `Desktop`, `Downloads`, and other user folders themselves
 - Paths containing any reparse point (junction/symlink); reparse points delete only the link itself, never entering the target
-- Directories or registry keys outside the allow-list; items whose ownership cannot be determined are marked "needs review" and never cleaned automatically
+- Directories or registry keys outside the allow-list in the current `0.1.0` default flow; items whose ownership cannot be determined are marked "needs review" and never cleaned automatically
+
+**Planned tiered high-risk policy (M8)**: the structural OS root protections and reparse-point prohibitions above remain unconditional and cannot be disabled. For users who intentionally need to remove **non-allow-listed custom paths** (such as custom folders on another drive) or **system components**, M8 introduces an explicit opt-in high-risk tier (off by default, configurable in Settings) that surfaces prominent danger warnings, never pre-selects high-risk items, keeps quarantine backup on by default, and requires explicit user confirmation before execution.
 
 ## Backup and restore contract
 
@@ -88,6 +90,7 @@ Backup is the default cleanup mode. Permanent deletion without a backup is avail
 - Before cleanup, use Restart Manager to detect file occupancy and supplement with directory handle probes; never terminate processes or restart programs automatically.
 - Occupied or unverifiable targets (no permission, timeout, scan limit exceeded) are not deleted automatically; results list occupier processes or the reason for uncertainty; occupied directories without an identifiable process are marked separately.
 - Occupancy detection is read-only and changes no files, registry entries, or process state.
+- **Planned occupancy recovery (M8)**: guided termination of locking processes (including elevated or system-adjacent processes when explicitly unlocked) will require explicit per-process user confirmation with PID, executable path, privilege level, and prominent stability warnings, alongside an opt-in delete-on-reboot (`MoveFileExW` + `MOVEFILE_DELAY_UNTIL_REBOOT`) option; unis will never auto-kill processes or bypass Windows kernel/PPL protections.
 
 ## Elevation boundary
 

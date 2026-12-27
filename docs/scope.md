@@ -54,5 +54,6 @@ Content explicitly not done or not yet done is in [wont-do.md](wont-do.md). Serv
 - **PR policy**: no external PRs before 1.0, Issues only; maintainer PRs follow the template and checklist.
 - **Build environment**: Windows 11 + MSVC toolchain; WSL2 only for editing, scripts, and docs.
 - **Installer**: Inno Setup 6.7.4 or later (Arke route); default per-user install with optional all-users; silent install/uninstall for testing and updates.
-- **Interface languages**: zh-CN and en first.
-- **Updates**: in-app updates and minisign signing evaluated after 1.0.
+- **Interface languages**: zh-CN and en first; expand pluralization and additional languages before 1.0.
+- **Updates and signing**: in-app updates with Minisign verification (plus optional ML-DSA hardening), ARM64 builds, and free open-source Authenticode signing via SignPath Foundation (`SignPath.io`) are planned before 1.0 (see [roadmap.md](roadmap.md)).
+- **GUI + CLI entry point**: release builds use the Windows GUI subsystem for `unis.exe` (no console flash) paired with a lightweight `unis.com` console shim (and `AttachConsole` fallback for standalone portable use).
