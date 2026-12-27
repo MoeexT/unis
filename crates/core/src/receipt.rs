@@ -96,6 +96,15 @@ fn success_state(
     }
 }
 
+/// Optional locked-file / reboot-delete recovery records attached to a cleanup receipt.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CleanupRecoveryReceipt {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reboot_delete_scheduled_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub terminated_processes: Vec<String>,
+}
+
 /// Quarantine and permanent-deletion facts accumulated after the uninstaller exited.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct CleanupReceipt {
@@ -103,6 +112,8 @@ pub struct CleanupReceipt {
     pub backup_id: Option<String>,
     pub permanent_deleted_targets: usize,
     pub skipped_targets: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<Box<CleanupRecoveryReceipt>>,
 }
 
 /// A change that unis reports but cannot roll back from this receipt.
@@ -185,6 +196,23 @@ impl UninstallReceipt {
                     targets: deleted_targets,
                 });
         }
+    }
+
+    pub fn record_reboot_delete(&mut self, path: impl Into<String>) {
+        self.cleanup
+            .recovery
+            .get_or_insert_with(|| Box::new(CleanupRecoveryReceipt::default()))
+            .reboot_delete_scheduled_paths
+            .push(path.into());
+        self.verification.state = RemovalState::RebootPending;
+    }
+
+    pub fn record_terminated_process(&mut self, summary: impl Into<String>) {
+        self.cleanup
+            .recovery
+            .get_or_insert_with(|| Box::new(CleanupRecoveryReceipt::default()))
+            .terminated_processes
+            .push(summary.into());
     }
 }
 

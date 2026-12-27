@@ -7,9 +7,12 @@ pub mod appx;
 pub mod backup;
 pub mod build_info;
 pub mod export;
+pub mod fingerprint;
 pub mod hash;
+pub mod high_risk;
 pub mod history;
 pub mod icon;
+pub mod intelligence;
 pub mod inventory;
 pub mod leftover;
 pub mod leftover_preview;
@@ -17,6 +20,7 @@ pub mod model;
 pub mod occupancy;
 pub mod owner;
 pub mod receipt;
+pub mod semantic;
 pub mod settings;
 pub mod snapshot;
 pub mod uninstall;
@@ -39,12 +43,27 @@ pub use backup::{
     render_registry_value_export, validate_backup_target, validate_manifest,
 };
 pub use export::{ExportFormat, export_apps_csv, export_apps_json};
+pub use fingerprint::{
+    FingerprintConfidence, InstallerEngine, SilentHint, fingerprint_pe_bytes,
+    verify_inferred_silent_args,
+};
 pub use hash::{Sha256, hex_encode, sha256, sha256_hex};
+pub use high_risk::{
+    AppxRemovalImpact, BrokenEntryReason, BrokenEntryStatus, ForceRemovalItem, ForceRemovalPlan,
+    RiskTier, build_force_removal_plan, classify_path_risk, detect_broken_entry,
+    evaluate_appx_removal, is_hard_forbidden_path,
+};
 pub use history::{
     HISTORY_VERSION, HistoryEntry, HistoryKind, MAX_HISTORY_ENTRIES, OperationHistory,
     PendingRecheck,
 };
 pub use icon::{IconLocation, expand_environment_variables, parse_icon_location};
+pub use intelligence::{
+    AppEnrichment, AuthenticodeStatus, CUSTOM_RULES_SCHEMA_VERSION, CohortClue, CustomRule,
+    CustomRulesFile, InstallCohortHint, PermissionDeniedRecovery, ReappearedApp,
+    detect_install_cohorts, detect_reappeared_apps, filter_excluded_candidates,
+    parse_custom_rules_json,
+};
 pub use inventory::{
     AppCategory, AppFilter, LARGE_APP_MIN_KB, QuickFilter, compare_apps, parse_install_date,
     parse_registry_app_id, query_app_indices, registry_key_display_path, sort_app_indices,
@@ -87,7 +106,11 @@ pub use owner::{
     ShortcutInfo, is_system_host_observation, is_system_host_path, lookup_ownership,
 };
 pub use receipt::{
-    CleanupReceipt, IrreversibleChange, RemovalState, UninstallReceipt, UninstallVerification,
+    CleanupReceipt, CleanupRecoveryReceipt, IrreversibleChange, RemovalState, UninstallReceipt,
+    UninstallVerification,
+};
+pub use semantic::{
+    DiskFootprintBreakdown, SemanticCategory, classify_semantic_path, classify_semantic_target,
 };
 pub use settings::{
     AppLanguage, BACKUP_RETENTION_DEFAULT_DAYS, BACKUP_WARN_DEFAULT_MB, ColumnWidths,
