@@ -29,6 +29,13 @@ pub enum TaskStage {
         progress: CleanupProgress,
         mode: CleanupMode,
     },
+    BackupRestore {
+        backup_id: String,
+        target_count: usize,
+    },
+    BackupDelete {
+        backup_id: String,
+    },
 }
 
 /// The real effect of requesting cancellation, shown next to the cancel action.
@@ -42,6 +49,8 @@ pub enum CancelEffect {
     CleanupBackup,
     /// Cleaning stops after the current item; deleted items cannot be restored.
     CleanupPermanent,
+    /// Operation cannot be cancelled mid-flight (restore, backup delete, AppX deploy).
+    NotCancellable,
 }
 
 impl TaskStage {
@@ -54,6 +63,7 @@ impl TaskStage {
                 ..
             } => CancelEffect::CleanupPermanent,
             Self::Cleanup { .. } => CancelEffect::CleanupBackup,
+            Self::BackupRestore { .. } | Self::BackupDelete { .. } => CancelEffect::NotCancellable,
         }
     }
 }

@@ -812,6 +812,10 @@ pub struct Strings {
     pub regedit_failed_body: String,
     pub integration_failed_title: String,
     pub integration_failed_body: String,
+    pub task_cancel_effect_not_cancellable: String,
+    pub backups_retention_notice_title: String,
+    pub backups_retention_notice_old: String,
+    pub backups_retention_notice_size: String,
 }
 
 impl Strings {

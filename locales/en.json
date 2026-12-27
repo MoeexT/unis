@@ -720,4 +720,8 @@
   ,"regedit_failed_body": "Registry Editor could not be opened: {detail}"
   ,"integration_failed_title": "Could not update Windows integration"
   ,"integration_failed_body": "Failed to apply integration setting: {detail}"
+  ,"task_cancel_effect_not_cancellable": "This operation finishes quickly and cannot be interrupted mid-flight."
+  ,"backups_retention_notice_title": "Quarantine review recommended"
+  ,"backups_retention_notice_old": "{count} backup(s) are older than {days} days. Review or delete backups you no longer need."
+  ,"backups_retention_notice_size": "Quarantine backups use {size}, exceeding your {limit} MB reminder threshold."
 }

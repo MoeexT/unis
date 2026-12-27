@@ -4062,11 +4062,16 @@ impl InventoryView {
             return;
         };
         let backup_id = plan.manifest.id;
+        let target_count = targets.len();
         let strings = self.locale.strings();
-        self.modal = Some(Modal::Busy {
-            title: strings.restore_running_title.clone(),
-            message: strings.restore_running_body.clone(),
-        });
+        let start = self.tasks.start(
+            strings.restore_running_title.clone(),
+            TaskStage::BackupRestore {
+                backup_id: backup_id.clone(),
+                target_count,
+            },
+        );
+        let task_id = start.id;
         let actions = self.actions.clone();
         let task_backup_id = backup_id.clone();
         let task = cx.background_executor().spawn(async move {
@@ -4079,7 +4084,9 @@ impl InventoryView {
         self._flow_task = Some(cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |view, cx| {
-                view.finish_restore(!all_selected, origin, result, cx);
+                if view.tasks.finish(task_id) {
+                    view.finish_restore(!all_selected, origin, result, cx);
+                }
             });
         }));
         cx.notify();
@@ -4107,18 +4114,21 @@ impl InventoryView {
                     },
                     cx,
                 );
-                self.modal = Some(Modal::Notice {
-                    tone: NoticeTone::Success,
-                    title: strings.restore_success_title.clone(),
-                    body: Strings::fill(
+                let mut outcome = TaskOutcome::new(
+                    NoticeTone::Success,
+                    strings.restore_success_title.clone(),
+                    Strings::fill(
                         &strings.restore_success_body,
                         &[
                             ("count", &report.restored_count.to_string()),
                             ("overwritten", &report.overwritten_count.to_string()),
                         ],
                     ),
-                    show_backups: false,
-                });
+                );
+                if origin == RestoreOrigin::Backups {
+                    outcome = outcome.with_backups();
+                }
+                self.tasks.show_outcome(outcome);
             }
             Err(error) => {
                 let detail = Strings::fill(&strings.backups_action_error, &[("detail", &error)]);
@@ -4149,10 +4159,13 @@ impl InventoryView {
         };
         let backup_id = backup.id;
         let strings = self.locale.strings();
-        self.modal = Some(Modal::Busy {
-            title: strings.delete_running_title.clone(),
-            message: strings.delete_running_body.clone(),
-        });
+        let start = self.tasks.start(
+            strings.delete_running_title.clone(),
+            TaskStage::BackupDelete {
+                backup_id: backup_id.clone(),
+            },
+        );
+        let task_id = start.id;
         let actions = self.actions.clone();
         let task_backup_id = backup_id.clone();
         let task = cx
@@ -4161,7 +4174,9 @@ impl InventoryView {
         self._flow_task = Some(cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |view, cx| {
-                view.finish_delete_backup(backup_id, result, cx);
+                if view.tasks.finish(task_id) {
+                    view.finish_delete_backup(backup_id, result, cx);
+                }
             });
         }));
         cx.notify();
@@ -4177,12 +4192,14 @@ impl InventoryView {
         match result {
             Ok(()) => {
                 self.refresh_backups(cx);
-                self.modal = Some(Modal::Notice {
-                    tone: NoticeTone::Success,
-                    title: strings.delete_success_title.clone(),
-                    body: Strings::fill(&strings.delete_success_body, &[("id", &backup_id)]),
-                    show_backups: false,
-                });
+                self.tasks.show_outcome(
+                    TaskOutcome::new(
+                        NoticeTone::Success,
+                        strings.delete_success_title.clone(),
+                        Strings::fill(&strings.delete_success_body, &[("id", &backup_id)]),
+                    )
+                    .with_backups(),
+                );
             }
             Err(error) => {
                 self.modal = Some(Modal::Backups {
@@ -7835,6 +7852,50 @@ impl InventoryView {
                             ],
                         )),
                 );
+                let mut retention_notes = Vec::new();
+                if self.settings.backup_warn_mb > 0 {
+                    let limit_bytes = u64::from(self.settings.backup_warn_mb) * 1024 * 1024;
+                    if total_bytes >= limit_bytes {
+                        retention_notes.push(Strings::fill(
+                            &strings.backups_retention_notice_size,
+                            &[
+                                ("size", &format_size_bytes(total_bytes)),
+                                ("limit", &self.settings.backup_warn_mb.to_string()),
+                            ],
+                        ));
+                    }
+                }
+                if self.settings.backup_retention_days > 0 {
+                    let max_age_secs = u64::from(self.settings.backup_retention_days) * 86_400;
+                    let cutoff = unis_app::unix_now().saturating_sub(max_age_secs);
+                    let old_count = items
+                        .iter()
+                        .filter(|backup| backup.created_at > 0 && backup.created_at < cutoff)
+                        .count();
+                    if old_count > 0 {
+                        retention_notes.push(Strings::fill(
+                            &strings.backups_retention_notice_old,
+                            &[
+                                ("count", &old_count.to_string()),
+                                ("days", &self.settings.backup_retention_days.to_string()),
+                            ],
+                        ));
+                    }
+                }
+                if !retention_notes.is_empty() {
+                    body = body.child(
+                        div()
+                            .id("backups-retention-notice")
+                            .test_support()
+                            .w_full()
+                            .child(notice_panel(
+                                NoticeTone::Warning,
+                                strings.backups_retention_notice_title.clone(),
+                                retention_notes.join(" "),
+                                tokens,
+                            )),
+                    );
+                }
                 if let Some(error) = &self.backups.error {
                     body = body.child(
                         h_flex()
@@ -8355,7 +8416,7 @@ impl InventoryView {
             Some(CancelEffect::CleanupBackup | CancelEffect::CleanupPermanent) => {
                 self.cancel_active_cleanup(cx);
             }
-            None => {}
+            Some(CancelEffect::NotCancellable) | None => {}
         }
         self.task_focus.focus(window, cx);
     }
@@ -8661,21 +8722,26 @@ impl InventoryView {
                                 cx.listener(|this, _, window, cx| this.hide_task_view(window, cx)),
                             ),
                     )
-                    .child(
-                        Button::new(cancel_id)
-                            .secondary()
-                            .small()
-                            .label(cancel_label)
-                            .disabled(cancelling)
-                            .tooltip(effect.clone())
-                            .accessibility_label(task_cancel_label(
-                                task.stage(),
-                                cancelling,
-                                strings,
-                            ))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.cancel_active_task(window, cx)
-                            })),
+                    .when(
+                        task.cancel_effect() != CancelEffect::NotCancellable,
+                        |this| {
+                            this.child(
+                                Button::new(cancel_id)
+                                    .secondary()
+                                    .small()
+                                    .label(cancel_label)
+                                    .disabled(cancelling)
+                                    .tooltip(effect.clone())
+                                    .accessibility_label(task_cancel_label(
+                                        task.stage(),
+                                        cancelling,
+                                        strings,
+                                    ))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.cancel_active_task(window, cx)
+                                    })),
+                            )
+                        },
                     ),
             )
             .child(
@@ -8783,6 +8849,16 @@ impl InventoryView {
             TaskStage::Cleanup { progress, mode } => {
                 render_cleanup_progress_body(*progress, *mode, cancelling, strings, tokens)
             }
+            TaskStage::BackupRestore { .. } => div()
+                .text_size(metrics::FONT_SM)
+                .text_color(tokens.text_muted)
+                .child(strings.restore_running_body.clone())
+                .into_any_element(),
+            TaskStage::BackupDelete { .. } => div()
+                .text_size(metrics::FONT_SM)
+                .text_color(tokens.text_muted)
+                .child(strings.delete_running_body.clone())
+                .into_any_element(),
         }
     }
 
@@ -8854,6 +8930,13 @@ impl InventoryView {
                         &strings.task_detail_mode,
                         &[("mode", &cleanup_mode_label(*mode, strings))],
                     ),
+                    tokens,
+                ));
+            }
+            TaskStage::BackupRestore { backup_id, .. } | TaskStage::BackupDelete { backup_id } => {
+                details = details.child(fact_line(
+                    "task-detail-backup-id",
+                    Strings::fill(&strings.backup_id_line, &[("id", backup_id)]),
                     tokens,
                 ));
             }
@@ -10001,6 +10084,7 @@ fn cancel_effect_copy(effect: CancelEffect, strings: &Strings) -> String {
         CancelEffect::UninstallWait => strings.task_cancel_effect_uninstall.clone(),
         CancelEffect::CleanupBackup => strings.task_cancel_effect_cleanup_backup.clone(),
         CancelEffect::CleanupPermanent => strings.task_cancel_effect_cleanup_permanent.clone(),
+        CancelEffect::NotCancellable => strings.task_cancel_effect_not_cancellable.clone(),
     }
 }
 
@@ -10037,6 +10121,7 @@ fn task_cancel_label(stage: &TaskStage, cancelling: bool, strings: &Strings) -> 
                 strings.leftover_cancel_cleaning.clone()
             }
         }
+        TaskStage::BackupRestore { .. } | TaskStage::BackupDelete { .. } => String::new(),
     }
 }
 
@@ -10045,6 +10130,8 @@ fn task_cancel_button_id(stage: &TaskStage) -> &'static str {
         TaskStage::Scan(_) => "scan-progress-cancel",
         TaskStage::Uninstall { .. } => "uninstall-progress-cancel",
         TaskStage::Cleanup { .. } => "cleanup-progress-cancel",
+        TaskStage::BackupRestore { .. } => "restore-progress-cancel",
+        TaskStage::BackupDelete { .. } => "delete-progress-cancel",
     }
 }
 
@@ -10124,6 +10211,11 @@ fn task_strip_summary(stage: &TaskStage, cancelling: bool, strings: &Strings) ->
                 label
             }
         }
+        TaskStage::BackupRestore { target_count, .. } => Strings::fill(
+            &strings.restore_confirm_body,
+            &[("count", &target_count.to_string())],
+        ),
+        TaskStage::BackupDelete { .. } => strings.delete_running_body.clone(),
     }
 }
 
@@ -19627,15 +19719,16 @@ mod headless_tests {
         });
         cx.run_until_parked();
         cx.update(|window, cx| window.render_frame(cx));
-        view.read_with(cx, |view, _| match &view.modal {
-            Some(Modal::Notice {
-                tone, title, body, ..
-            }) => {
-                assert_eq!(*tone, NoticeTone::Success);
-                assert_eq!(title, "Restore complete");
-                assert!(body.contains("overwrote 1"), "body: {body}");
-            }
-            _ => panic!("expected restore success notice"),
+        view.read_with(cx, |view, _| {
+            assert!(view.modal.is_none());
+            let outcome = view.tasks.outcome().expect("restore outcome on TaskBoard");
+            assert_eq!(outcome.tone, NoticeTone::Success);
+            assert_eq!(outcome.title, "Restore complete");
+            assert!(
+                outcome.body.contains("overwrote 1"),
+                "body: {}",
+                outcome.body
+            );
         });
         assert!(
             actions
@@ -19684,13 +19777,9 @@ mod headless_tests {
         cx.run_until_parked();
         cx.update(|window, cx| window.render_frame(cx));
         view.read_with(cx, |view, _| {
-            assert!(matches!(
-                view.modal,
-                Some(Modal::Notice {
-                    tone: NoticeTone::Success,
-                    ..
-                })
-            ));
+            assert!(view.modal.is_none());
+            let outcome = view.tasks.outcome().expect("restore outcome on TaskBoard");
+            assert_eq!(outcome.tone, NoticeTone::Success);
         });
         assert!(
             actions
@@ -19758,12 +19847,11 @@ mod headless_tests {
         });
         cx.run_until_parked();
         cx.update(|window, cx| window.render_frame(cx));
-        view.read_with(cx, |view, _| match &view.modal {
-            Some(Modal::Notice { tone, title, .. }) => {
-                assert_eq!(*tone, NoticeTone::Success);
-                assert_eq!(title, "Backup deleted");
-            }
-            _ => panic!("expected delete success notice"),
+        view.read_with(cx, |view, _| {
+            assert!(view.modal.is_none());
+            let outcome = view.tasks.outcome().expect("delete outcome on TaskBoard");
+            assert_eq!(outcome.tone, NoticeTone::Success);
+            assert_eq!(outcome.title, "Backup deleted");
         });
         assert!(
             actions
@@ -22537,5 +22625,26 @@ mod headless_tests {
         cx.run_until_parked();
         assert!(actions.calls().contains(&"cli_path:true".to_string()));
         assert!(actions.calls().contains(&"explorer_menu:true".to_string()));
+    }
+
+    #[gpui_kit::test]
+    fn backups_modal_shows_retention_notice_for_old_backups(cx: &mut TestAppContext) {
+        let actions = Arc::new(FakeActions::new());
+        let (_view, cx) =
+            open_view_with_actions(cx, FakeSource::ok(fixture_apps()), actions, Locale::En);
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.click("open-backups", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            // Fixture backups use created_at_unix = 1700000000 (2023), older than default 30d retention.
+            assert!(
+                window.try_find("backups-retention-notice").is_some(),
+                "old backups trigger the quarantine review notice"
+            );
+        });
     }
 }

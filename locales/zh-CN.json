@@ -720,4 +720,8 @@
   ,"regedit_failed_body": "打开注册表编辑器失败：{detail}"
   ,"integration_failed_title": "无法更新 Windows 集成设置"
   ,"integration_failed_body": "应用系统集成选项失败：{detail}"
+  ,"task_cancel_effect_not_cancellable": "该操作正在执行关键文件变更，无法中途中断，请等待完成。"
+  ,"backups_retention_notice_title": "建议整理隔离区备份"
+  ,"backups_retention_notice_old": "有 {count} 份备份已超过 {days} 天，请检查并清理不再需要的备份。"
+  ,"backups_retention_notice_size": "隔离区备份共占用 {size}，已超过你设置的 {limit} MB 提醒阈值。"
 }
