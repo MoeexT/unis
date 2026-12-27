@@ -1,0 +1,8 @@
+[advisories]
+ignore = [
+    # zbus is a Linux D-Bus crate pulled transitively by gpui-kit's Linux cfg branch
+    # (ashpd / accesskit_unix) and is absent from unis's Windows targets
+    # (x86_64-pc-windows-msvc and aarch64-pc-windows-msvc). Verified with
+    # `cargo tree --target x86_64-pc-windows-msvc -i zbus@5.19.0` / `zbus@6.8.0`.
+    "RUSTSEC-2026-0724",
+]

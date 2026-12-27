@@ -1,0 +1,3 @@
+[default.extend-words]
+# Windows Structured Exception Handling (SEH)
+SEH = "SEH"
