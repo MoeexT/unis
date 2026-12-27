@@ -131,6 +131,7 @@ mod system {
     const KEY_NAME_CHARS: usize = 256;
     const MAX_VALUE_NAME_CHARS: usize = 32_768;
     const ROOT_PROGRESS_INTERVAL: usize = 64;
+    const PER_ROOT_SUMMARY_ENTRIES: usize = 10_000;
 
     struct OwnedKey(HKEY);
 
@@ -218,7 +219,11 @@ mod system {
             {
                 emit_progress(observer, &mut state);
             }
-            capture_path(&root.path, 0, &mut snapshot, &mut state, observer)?;
+            if plan.capture_file_descendants {
+                capture_path(&root.path, 0, &mut snapshot, &mut state, observer)?;
+            } else {
+                capture_path_summary(&root.path, &mut snapshot, &mut state, observer)?;
+            }
             state.completed_roots += 1;
             if state.completed_roots == state.total_roots
                 || state.completed_roots.is_multiple_of(ROOT_PROGRESS_INTERVAL)
@@ -240,6 +245,12 @@ mod system {
                 || state.completed_roots.is_multiple_of(ROOT_PROGRESS_INTERVAL)
             {
                 emit_progress(observer, &mut state);
+            }
+            if !plan.capture_registry_descendants
+                && state.registry_entries >= state.limits.max_registry_entries
+            {
+                state.completed_roots += 1;
+                continue;
             }
             capture_registry_root(
                 &root.key,
@@ -384,6 +395,120 @@ mod system {
                 check_cancel(observer)?;
                 capture_path(&child, depth + 1, snapshot, state, observer)?;
             }
+        }
+        Ok(true)
+    }
+
+    /// Capture one filesystem root in summary mode for standalone / global scans.
+    ///
+    /// Records the root entry with its bounded accumulated size and at most one
+    /// nested reparse-point marker so `contains_reparse_point` protection still
+    /// holds without storing every descendant or failing the entire scan when
+    /// one orphan directory is unusually large or deeply nested.
+    fn capture_path_summary(
+        path: &Path,
+        snapshot: &mut UninstallSnapshot,
+        state: &mut CaptureState,
+        observer: &mut dyn SnapshotObserver,
+    ) -> Result<bool, PlatformError> {
+        check_cancel(observer)?;
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(_) => return Ok(false),
+        };
+        let normalized =
+            NormalizedPath::parse(path).map_err(|_| PlatformError::SnapshotInvalidData)?;
+        let kind = if metadata.is_dir() {
+            FilesystemKind::Directory
+        } else {
+            FilesystemKind::File
+        };
+        let reparse_point = is_reparse_point(&metadata);
+        let modified = metadata.modified().ok().and_then(snapshot_timestamp);
+        let mut total_size = if kind == FilesystemKind::File {
+            metadata.len()
+        } else {
+            0
+        };
+        state.file_entries += 1;
+        maybe_emit_entry_progress(observer, state);
+
+        let mut nested_reparse: Option<FilesystemSnapshotEntry> = None;
+        if kind == FilesystemKind::Directory && !reparse_point {
+            let entry_budget = state.limits.max_file_entries.min(PER_ROOT_SUMMARY_ENTRIES);
+            let mut inspected = 1usize;
+            let mut stack: Vec<(std::path::PathBuf, usize)> = vec![(path.to_path_buf(), 0)];
+            while let Some((dir, depth)) = stack.pop() {
+                check_cancel(observer)?;
+                if inspected >= entry_budget || depth >= state.limits.max_file_depth {
+                    continue;
+                }
+                let Ok(entries) = fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in entries {
+                    check_cancel(observer)?;
+                    if inspected >= entry_budget {
+                        break;
+                    }
+                    let Ok(entry) = entry else {
+                        continue;
+                    };
+                    let child_path = entry.path();
+                    let Ok(child_meta) = fs::symlink_metadata(&child_path) else {
+                        continue;
+                    };
+                    inspected += 1;
+                    state.file_entries += 1;
+                    maybe_emit_entry_progress(observer, state);
+
+                    let child_reparse = is_reparse_point(&child_meta);
+                    let child_dir = child_meta.is_dir();
+                    if child_reparse {
+                        if nested_reparse.is_none()
+                            && let Ok(child_norm) = NormalizedPath::parse(&child_path)
+                        {
+                            nested_reparse = Some(FilesystemSnapshotEntry {
+                                path: child_path,
+                                normalized_path: child_norm,
+                                kind: if child_dir {
+                                    FilesystemKind::Directory
+                                } else {
+                                    FilesystemKind::File
+                                },
+                                size: 0,
+                                modified: child_meta.modified().ok().and_then(snapshot_timestamp),
+                                reparse_point: true,
+                            });
+                        }
+                        continue;
+                    }
+                    if child_dir {
+                        if depth + 1 < state.limits.max_file_depth {
+                            stack.push((child_path, depth + 1));
+                        }
+                    } else {
+                        total_size = total_size.saturating_add(child_meta.len());
+                    }
+                }
+            }
+        }
+
+        snapshot.files.insert(
+            normalized.clone(),
+            FilesystemSnapshotEntry {
+                path: path.to_path_buf(),
+                normalized_path: normalized,
+                kind,
+                size: total_size,
+                modified,
+                reparse_point,
+            },
+        );
+        if let Some(marker) = nested_reparse {
+            snapshot
+                .files
+                .insert(marker.normalized_path.clone(), marker);
         }
         Ok(true)
     }
@@ -827,6 +952,7 @@ mod tests {
             ],
             registry: Vec::new(),
             registry_values: Vec::new(),
+            capture_file_descendants: true,
             capture_registry_descendants: true,
         }
     }
@@ -900,6 +1026,26 @@ mod tests {
             shallow.capture(&path_plan(&root)),
             Err(PlatformError::SnapshotTooLarge)
         ));
+
+        let mut summary_plan = path_plan(&root);
+        summary_plan.capture_file_descendants = false;
+        let summary_snapshot = limited
+            .capture(&summary_plan)
+            .expect("summary mode must not abort");
+        assert!(
+            summary_snapshot
+                .files
+                .contains_key(&unis_core::NormalizedPath::parse(&root).expect("norm")),
+            "summary mode retains the root entry even when the per-root walk budget is small"
+        );
+        let shallow_summary = shallow
+            .capture(&summary_plan)
+            .expect("summary mode must not abort on deep trees");
+        assert!(
+            shallow_summary
+                .files
+                .contains_key(&unis_core::NormalizedPath::parse(&root).expect("norm"))
+        );
     }
 
     #[test]
@@ -1045,6 +1191,7 @@ mod tests {
                 ownership: OwnershipEvidence::RegisteredUninstallEntry,
             }],
             registry_values: Vec::new(),
+            capture_file_descendants: true,
             capture_registry_descendants: true,
         };
         let snapshot = WindowsSnapshotSource::new()

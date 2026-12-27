@@ -3,14 +3,22 @@
 use std::fmt;
 
 use unis_core::{
-    GLOBAL_SCAN_APP_ID, GLOBAL_SCAN_APP_NAME, InstalledApp, LeftoverCandidate, LeftoverPreview,
-    LeftoverReport, LeftoverSelection, LeftoverSelectionError, LeftoverSelectionSummary,
-    LeftoverTarget, OwnershipEvidence, RegistryHive, RegistryKeyRef, RegistryView, SnapshotDiff,
-    SnapshotPlan, SystemLocations, UNINSTALL_REGISTRY_PATH, UninstallSnapshot,
-    build_global_scan_plan, build_name_scan_plan, build_registry_scan_plan, build_snapshot_plan,
-    evaluate_leftover_plan, evaluate_leftover_snapshots, extend_plan_with_discovered_registry,
-    extend_plan_with_discovered_registry_checked, global_scan_roots, parse_registry_app_id,
-    scan_global_search_terms, scan_search_terms, select_global_scan_names,
+    AppScanIdentity, GLOBAL_SCAN_APP_ID, GLOBAL_SCAN_APP_NAME, InstalledApp, LeftoverCandidate,
+    LeftoverPreview, LeftoverReport, LeftoverSelection, LeftoverSelectionError,
+    LeftoverSelectionSummary, LeftoverSource, LeftoverTarget, OwnerObservation, OwnershipEvidence,
+    RegistryHive, RegistryKeyRef, RegistryView, SnapshotDiff, SnapshotPlan, SystemLocations,
+    UNINSTALL_REGISTRY_PATH, UninstallSnapshot, build_global_scan_plan, build_name_scan_plan,
+    build_observation_scan_plan, build_registry_scan_plan, build_snapshot_plan,
+    build_verification_plan, evaluate_leftover_plan, evaluate_leftover_snapshots,
+    extend_plan_with_discovered_paths, extend_plan_with_discovered_registry,
+    extend_plan_with_discovered_registry_checked, extend_plan_with_discovered_shortcuts,
+    extend_plan_with_discovered_software_keys, extend_plan_with_discovered_tasks,
+    extract_app_scan_identity, extract_name_scan_identity, extract_observation_scan_identity,
+    global_scan_roots, is_filesystem_container_ignored, is_protected_microsoft_software_child,
+    is_software_container_ignored, is_system_host_observation, matches_product_name,
+    matches_vendor_name, parse_registry_app_id, scan_global_search_terms, scan_search_terms,
+    scan_search_terms_for_identity, scheduled_tasks_root, select_global_scan_names,
+    shortcut_discovery_roots, targeted_discovery_roots,
 };
 use unis_platform::{
     LeftoverDiscoveryObserver, LeftoverLocationDiscovery, PlatformError, RegistryDiscoveryProgress,
@@ -159,6 +167,25 @@ impl LeftoverPreviewSession {
         self.selection
             .preserve_from(&self.preview, &previous.preview, &previous.selection);
     }
+
+    /// Replace only the verified subset of items with fresh observations while
+    /// keeping unverified items untouched and preserving explicit user choices.
+    pub fn with_verified_selection(
+        &self,
+        verified_keys: &std::collections::BTreeSet<String>,
+        verified_report: &LeftoverReport,
+    ) -> Self {
+        let preview = self
+            .preview
+            .apply_verified_subset(verified_keys, verified_report);
+        let mut selection = LeftoverSelection::for_preview(&preview);
+        selection.preserve_from(&preview, &self.preview, &self.selection);
+        Self {
+            preview,
+            selection,
+            diff: self.diff.clone(),
+        }
+    }
 }
 
 /// Build the snapshot plan using the current Windows known folders.
@@ -175,18 +202,282 @@ pub fn leftover_snapshot_plan_with(
     build_snapshot_plan(app, locations)
 }
 
+const MAX_VENDOR_FS_CONTAINERS_PER_ROOT: usize = 32;
+const MAX_FALLBACK_FS_CONTAINERS_PER_ROOT: usize = 512;
+const MAX_VENDOR_SOFTWARE_KEYS_PER_VIEW: usize = 32;
+const MAX_FALLBACK_SOFTWARE_KEYS_PER_VIEW: usize = 512;
+
+const SOFTWARE_DISCOVERY_VIEWS: [(RegistryHive, RegistryView); 3] = [
+    (RegistryHive::CurrentUser, RegistryView::Registry64),
+    (RegistryHive::LocalMachine, RegistryView::Registry64),
+    (RegistryHive::LocalMachine, RegistryView::Registry32),
+];
+
 fn extend_plan_with_registry_discovery(
     plan: &mut SnapshotPlan,
-    names: &[String],
+    identity: &AppScanIdentity,
     discovery: &(impl LeftoverLocationDiscovery + ?Sized),
 ) -> Result<(), AppError> {
-    let terms = scan_search_terms(names, plan);
+    let terms = scan_search_terms_for_identity(identity, plan);
     if terms.is_empty() {
         return Ok(());
     }
     let candidates = discovery.registry_candidates(&terms)?;
     extend_plan_with_discovered_registry(plan, &candidates, OwnershipEvidence::NameMatch);
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn discover_targeted_locations_observed(
+    plan: &mut SnapshotPlan,
+    identity: &AppScanIdentity,
+    locations: &SystemLocations,
+    discovery: &(impl LeftoverLocationDiscovery + ?Sized),
+    reporter: &mut ScanReporter<'_>,
+    phase_index: usize,
+    phase_count: usize,
+    allow_verified_associations: bool,
+) -> Result<(), AppError> {
+    let fs_roots = targeted_discovery_roots(locations);
+    let shortcut_roots = shortcut_discovery_roots(locations);
+    let tasks_root = scheduled_tasks_root(locations);
+    let total_units = fs_roots.len()
+        + SOFTWARE_DISCOVERY_VIEWS.len()
+        + shortcut_roots.len()
+        + usize::from(tasks_root.is_some());
+    reporter.begin_phase(
+        LeftoverScanPhase::Discovering,
+        phase_index,
+        phase_count,
+        total_units,
+        None,
+    )?;
+    if identity.product_names.is_empty() && identity.anchor_paths.is_empty() {
+        reporter.complete_phase();
+        return reporter.check_cancel();
+    }
+
+    let mut matched_paths: Vec<(std::path::PathBuf, LeftoverSource)> = Vec::new();
+    let mut vendor_fs_containers: Vec<(std::path::PathBuf, LeftoverSource)> = Vec::new();
+    let mut fallback_fs_containers: Vec<(std::path::PathBuf, LeftoverSource)> = Vec::new();
+
+    for (root, source) in fs_roots {
+        reporter.set_location(Some(root.to_string_lossy().into_owned()))?;
+        let current_phase = reporter.phase;
+        let children = {
+            let mut adapter = DiscoveryObserverAdapter {
+                observer: &mut *reporter.observer,
+                phase_index,
+                phase_count,
+                candidates_found: reporter.candidates_found,
+            };
+            discovery
+                .child_directories_observed(&root, &mut adapter)
+                .map_err(|error| map_scan_platform_error(error, current_phase))?
+        };
+        let mut root_vendor_count = 0usize;
+        let mut root_fallback_count = 0usize;
+        for child in children {
+            reporter.check_cancel()?;
+            if matches_product_name(&child, identity, false) {
+                matched_paths.push((root.join(&child), source));
+            } else if matches_vendor_name(&child, identity)
+                && !is_filesystem_container_ignored(&child, identity)
+            {
+                if root_vendor_count < MAX_VENDOR_FS_CONTAINERS_PER_ROOT {
+                    root_vendor_count += 1;
+                    vendor_fs_containers.push((root.join(&child), source));
+                }
+            } else if !is_filesystem_container_ignored(&child, identity)
+                && root_fallback_count < MAX_FALLBACK_FS_CONTAINERS_PER_ROOT
+            {
+                root_fallback_count += 1;
+                fallback_fs_containers.push((root.join(&child), source));
+            }
+        }
+        reporter.advance(1)?;
+    }
+
+    for (container, source, is_vendor) in vendor_fs_containers
+        .into_iter()
+        .map(|(path, source)| (path, source, true))
+        .chain(
+            fallback_fs_containers
+                .into_iter()
+                .map(|(path, source)| (path, source, false)),
+        )
+    {
+        reporter.check_cancel()?;
+        let current_phase = reporter.phase;
+        let grandchildren = {
+            let mut adapter = DiscoveryObserverAdapter {
+                observer: &mut *reporter.observer,
+                phase_index,
+                phase_count,
+                candidates_found: reporter.candidates_found,
+            };
+            discovery
+                .child_directories_observed(&container, &mut adapter)
+                .map_err(|error| map_scan_platform_error(error, current_phase))?
+        };
+        for grandchild in grandchildren {
+            reporter.check_cancel()?;
+            if matches_product_name(&grandchild, identity, is_vendor) {
+                matched_paths.push((container.join(&grandchild), source));
+            }
+        }
+    }
+
+    extend_plan_with_discovered_paths(
+        plan,
+        &matched_paths,
+        OwnershipEvidence::NameMatch,
+        locations,
+    );
+
+    let mut matched_keys: Vec<RegistryKeyRef> = Vec::new();
+    let mut vendor_sw_keys: Vec<(RegistryHive, RegistryView, String)> = Vec::new();
+    let mut fallback_sw_keys: Vec<(RegistryHive, RegistryView, String)> = Vec::new();
+
+    for (hive, view) in SOFTWARE_DISCOVERY_VIEWS {
+        let software_root = RegistryKeyRef::new(hive, view, "Software");
+        reporter.set_location(Some(software_root.path.clone()))?;
+        let current_phase = reporter.phase;
+        let subkeys = {
+            let mut adapter = DiscoveryObserverAdapter {
+                observer: &mut *reporter.observer,
+                phase_index,
+                phase_count,
+                candidates_found: reporter.candidates_found,
+            };
+            discovery
+                .registry_subkey_names_observed(&software_root, &mut adapter)
+                .map_err(|error| map_scan_platform_error(error, current_phase))?
+        };
+        let mut view_vendor_count = 0usize;
+        let mut view_fallback_count = 0usize;
+        for subkey in subkeys {
+            reporter.check_cancel()?;
+            if is_software_container_ignored(&subkey, identity) {
+                continue;
+            }
+            if matches_product_name(&subkey, identity, false) {
+                matched_keys.push(RegistryKeyRef::new(
+                    hive,
+                    view,
+                    format!(r"Software\{subkey}"),
+                ));
+            } else if matches_vendor_name(&subkey, identity) {
+                if view_vendor_count < MAX_VENDOR_SOFTWARE_KEYS_PER_VIEW {
+                    view_vendor_count += 1;
+                    vendor_sw_keys.push((hive, view, subkey));
+                }
+            } else if view_fallback_count < MAX_FALLBACK_SOFTWARE_KEYS_PER_VIEW {
+                view_fallback_count += 1;
+                fallback_sw_keys.push((hive, view, subkey));
+            }
+        }
+        reporter.advance(1)?;
+    }
+
+    for (hive, view, container_name, is_vendor) in vendor_sw_keys
+        .into_iter()
+        .map(|(h, v, n)| (h, v, n, true))
+        .chain(
+            fallback_sw_keys
+                .into_iter()
+                .map(|(h, v, n)| (h, v, n, false)),
+        )
+    {
+        reporter.check_cancel()?;
+        let container_key = RegistryKeyRef::new(hive, view, format!(r"Software\{container_name}"));
+        let current_phase = reporter.phase;
+        let children = {
+            let mut adapter = DiscoveryObserverAdapter {
+                observer: &mut *reporter.observer,
+                phase_index,
+                phase_count,
+                candidates_found: reporter.candidates_found,
+            };
+            discovery
+                .registry_subkey_names_observed(&container_key, &mut adapter)
+                .map_err(|error| map_scan_platform_error(error, current_phase))?
+        };
+        let is_microsoft = container_name.eq_ignore_ascii_case("microsoft");
+        for child in children {
+            reporter.check_cancel()?;
+            if is_microsoft && is_protected_microsoft_software_child(&child) {
+                continue;
+            }
+            if matches_product_name(&child, identity, is_vendor) {
+                matched_keys.push(RegistryKeyRef::new(
+                    hive,
+                    view,
+                    format!(r"Software\{container_name}\{child}"),
+                ));
+            }
+        }
+    }
+
+    extend_plan_with_discovered_software_keys(plan, &matched_keys, OwnershipEvidence::NameMatch);
+
+    let before_p1_paths = plan.paths.len();
+    for root in shortcut_roots {
+        reporter.set_location(Some(root.to_string_lossy().into_owned()))?;
+        let current_phase = reporter.phase;
+        let shortcuts = {
+            let mut adapter = DiscoveryObserverAdapter {
+                observer: &mut *reporter.observer,
+                phase_index,
+                phase_count,
+                candidates_found: reporter.candidates_found,
+            };
+            discovery
+                .shortcuts_observed(&root, &mut adapter)
+                .map_err(|error| map_scan_platform_error(error, current_phase))?
+        };
+        extend_plan_with_discovered_shortcuts(
+            plan,
+            &shortcuts,
+            identity,
+            allow_verified_associations,
+            locations,
+        );
+        reporter.advance(1)?;
+    }
+
+    if let Some(tasks_root) = tasks_root {
+        reporter.set_location(Some(tasks_root.to_string_lossy().into_owned()))?;
+        let current_phase = reporter.phase;
+        let tasks = {
+            let mut adapter = DiscoveryObserverAdapter {
+                observer: &mut *reporter.observer,
+                phase_index,
+                phase_count,
+                candidates_found: reporter.candidates_found,
+            };
+            discovery
+                .scheduled_tasks_observed(&tasks_root, &mut adapter)
+                .map_err(|error| map_scan_platform_error(error, current_phase))?
+        };
+        extend_plan_with_discovered_tasks(
+            plan,
+            &tasks,
+            identity,
+            allow_verified_associations,
+            locations,
+        );
+        reporter.advance(1)?;
+    }
+
+    let added_p1 = plan.paths.len().saturating_sub(before_p1_paths);
+    reporter.candidates_found = reporter
+        .candidates_found
+        .saturating_add(matched_paths.len())
+        .saturating_add(matched_keys.len())
+        .saturating_add(added_p1);
+    reporter.complete_phase();
+    reporter.check_cancel()
 }
 
 fn map_scan_platform_error(error: PlatformError, phase: LeftoverScanPhase) -> AppError {
@@ -515,8 +806,21 @@ pub fn capture_leftover_session_with_discovery(
     discovery: &(impl LeftoverLocationDiscovery + ?Sized),
     snapshotter: &(impl SnapshotSource + ?Sized),
 ) -> Result<LeftoverSnapshotSession, AppError> {
+    let identity = extract_app_scan_identity(app, locations);
     let mut plan = build_snapshot_plan(app, locations);
-    extend_plan_with_registry_discovery(&mut plan, std::slice::from_ref(&app.name), discovery)?;
+    let mut noop = NoopLeftoverScanObserver;
+    let mut reporter = ScanReporter::new(&mut noop);
+    discover_targeted_locations_observed(
+        &mut plan,
+        &identity,
+        locations,
+        discovery,
+        &mut reporter,
+        0,
+        2,
+        true,
+    )?;
+    extend_plan_with_registry_discovery(&mut plan, &identity, discovery)?;
     let snapshot = snapshotter.capture(&plan)?;
     Ok(LeftoverSnapshotSession {
         locations: locations.clone(),
@@ -627,18 +931,29 @@ pub fn scan_leftovers_observed_with(
     observer: &mut dyn LeftoverScanObserver,
 ) -> Result<LeftoverPreviewSession, AppError> {
     let mut reporter = ScanReporter::new(observer);
+    let identity = extract_app_scan_identity(app, locations);
     let mut plan = build_snapshot_plan(app, locations);
-    extend_plan_with_registry_discovery_observed(
+    discover_targeted_locations_observed(
         &mut plan,
-        std::slice::from_ref(&app.name),
+        &identity,
+        locations,
         discovery,
         &mut reporter,
         0,
-        3,
+        4,
+        true,
+    )?;
+    extend_plan_with_registry_discovery_observed(
+        &mut plan,
+        &identity.product_names,
+        discovery,
+        &mut reporter,
+        1,
+        4,
         RegistrySearchScope::ExactName,
     )?;
-    let snapshot = capture_plan_observed(&plan, snapshotter, &mut reporter, 1, 3)?;
-    let report = evaluate_observed(&mut reporter, 2, 3, || {
+    let snapshot = capture_plan_observed(&plan, snapshotter, &mut reporter, 2, 4)?;
+    let report = evaluate_observed(&mut reporter, 3, 4, || {
         evaluate_leftover_plan(&app.id, &app.name, &plan, locations, None, &snapshot, &[])
     })?;
     Ok(LeftoverPreviewSession::from_report(&report))
@@ -709,9 +1024,37 @@ pub fn scan_leftovers_after_uninstall_observed_with(
         return scan_leftovers_observed_with(app, locations, discovery, snapshotter, observer);
     };
     let mut reporter = ScanReporter::new(observer);
-    let after = capture_plan_observed(&before.plan, snapshotter, &mut reporter, 0, 2)?;
-    let report = evaluate_observed(&mut reporter, 1, 2, || {
-        compare_leftover_snapshots(app, before, &after, &[])
+    let identity = extract_app_scan_identity(app, locations);
+    let mut after_plan = before.plan.clone();
+    discover_targeted_locations_observed(
+        &mut after_plan,
+        &identity,
+        locations,
+        discovery,
+        &mut reporter,
+        0,
+        4,
+        true,
+    )?;
+    extend_plan_with_registry_discovery_observed(
+        &mut after_plan,
+        &identity.product_names,
+        discovery,
+        &mut reporter,
+        1,
+        4,
+        RegistrySearchScope::ExactName,
+    )?;
+    let after = capture_plan_observed(&after_plan, snapshotter, &mut reporter, 2, 4)?;
+    let report = evaluate_observed(&mut reporter, 3, 4, || {
+        evaluate_leftover_snapshots(
+            app,
+            &after_plan,
+            &before.locations,
+            Some(&before.snapshot),
+            &after,
+            &[],
+        )
     })?;
     Ok(LeftoverPreviewSession::from_report(&report))
 }
@@ -814,17 +1157,28 @@ pub fn scan_leftovers_by_target_observed_with(
 ) -> Result<LeftoverPreviewSession, AppError> {
     let mut reporter = ScanReporter::new(observer);
     let (app_id, app_name, mut plan) = target_scan_plan(target, locations);
-    extend_plan_with_registry_discovery_observed(
+    let identity = extract_name_scan_identity(&app_name);
+    discover_targeted_locations_observed(
         &mut plan,
-        std::slice::from_ref(&app_name),
+        &identity,
+        locations,
         discovery,
         &mut reporter,
         0,
-        3,
+        4,
+        false,
+    )?;
+    extend_plan_with_registry_discovery_observed(
+        &mut plan,
+        &identity.product_names,
+        discovery,
+        &mut reporter,
+        1,
+        4,
         RegistrySearchScope::ExactName,
     )?;
-    let snapshot = capture_plan_observed(&plan, snapshotter, &mut reporter, 1, 3)?;
-    let report = evaluate_observed(&mut reporter, 2, 3, || {
+    let snapshot = capture_plan_observed(&plan, snapshotter, &mut reporter, 2, 4)?;
+    let report = evaluate_observed(&mut reporter, 3, 4, || {
         evaluate_leftover_plan(&app_id, &app_name, &plan, locations, None, &snapshot, &[])
     })?;
     Ok(LeftoverPreviewSession::from_report(&report))
@@ -944,6 +1298,184 @@ pub fn scan_global_leftovers_observed_with(
         )
     })?;
     Ok(LeftoverPreviewSession::from_report(&report))
+}
+
+/// Scan all associated files, shortcuts, registry entries, startup values,
+/// services, and scheduled tasks for a picked window, dropped `.lnk` shortcut,
+/// or file/folder path. Every discovered item stays `NeedsReview`.
+pub fn scan_leftovers_for_observation_observed(
+    observation: &OwnerObservation,
+    observer: &mut dyn LeftoverScanObserver,
+) -> Result<LeftoverPreviewSession, AppError> {
+    let locations = current_system_locations();
+    scan_leftovers_for_observation_observed_with(
+        observation,
+        &locations,
+        &WindowsLeftoverLocationDiscovery::new(),
+        &WindowsSnapshotSource::new(),
+        observer,
+    )
+}
+
+/// Scan all associated items for an observation using injected collaborators.
+pub fn scan_leftovers_for_observation_observed_with(
+    observation: &OwnerObservation,
+    locations: &SystemLocations,
+    discovery: &(impl LeftoverLocationDiscovery + ?Sized),
+    snapshotter: &(impl SnapshotSource + ?Sized),
+    observer: &mut dyn LeftoverScanObserver,
+) -> Result<LeftoverPreviewSession, AppError> {
+    let identity = extract_observation_scan_identity(observation, locations);
+    let (app_id, app_name, mut plan) =
+        build_observation_scan_plan(observation, &identity, locations);
+    if is_system_host_observation(observation) {
+        let report = LeftoverReport {
+            app_id,
+            app_name,
+            items: Vec::new(),
+            diff: None,
+        };
+        return Ok(LeftoverPreviewSession::from_report(&report));
+    }
+    let mut reporter = ScanReporter::new(observer);
+    discover_targeted_locations_observed(
+        &mut plan,
+        &identity,
+        locations,
+        discovery,
+        &mut reporter,
+        0,
+        4,
+        false,
+    )?;
+    let mut extra_terms = scan_search_terms_for_identity(&identity, &plan);
+    for anchor in &identity.anchor_paths {
+        let s = anchor.as_str().trim_end_matches('\\').to_string();
+        if s.len() > 3 && !extra_terms.iter().any(|existing| existing == &s) {
+            extra_terms.push(s);
+        }
+    }
+    extend_plan_with_registry_terms_observed(
+        &mut plan,
+        &extra_terms,
+        discovery,
+        &mut reporter,
+        1,
+        4,
+    )?;
+    let snapshot = capture_plan_observed(&plan, snapshotter, &mut reporter, 2, 4)?;
+    let report = evaluate_observed(&mut reporter, 3, 4, || {
+        evaluate_leftover_plan(&app_id, &app_name, &plan, locations, None, &snapshot, &[])
+    })?;
+    Ok(LeftoverPreviewSession::from_report(&report))
+}
+
+fn extend_plan_with_registry_terms_observed(
+    plan: &mut SnapshotPlan,
+    terms: &[String],
+    discovery: &(impl LeftoverLocationDiscovery + ?Sized),
+    reporter: &mut ScanReporter<'_>,
+    phase_index: usize,
+    phase_count: usize,
+) -> Result<(), AppError> {
+    let total_sections = if terms.is_empty() { 1 } else { 6 };
+    reporter.begin_phase(
+        LeftoverScanPhase::SearchingRegistry,
+        phase_index,
+        phase_count,
+        total_sections,
+        None,
+    )?;
+    if terms.is_empty() {
+        reporter.complete_phase();
+        return reporter.check_cancel();
+    }
+    let current_phase = reporter.phase;
+    let (result, observed_candidates) = {
+        let mut adapter = DiscoveryObserverAdapter {
+            observer: &mut *reporter.observer,
+            phase_index,
+            phase_count,
+            candidates_found: reporter.candidates_found,
+        };
+        let result = discovery.registry_candidates_observed(terms, &mut adapter);
+        (result, adapter.candidates_found)
+    };
+    match result {
+        Ok(candidates) => {
+            reporter.candidates_found = observed_candidates.max(candidates.len());
+            reporter.check_cancel()?;
+            extend_plan_with_discovered_registry_checked(
+                plan,
+                &candidates,
+                OwnershipEvidence::NameMatch,
+                |_, _| reporter.check_cancel(),
+            )?;
+            reporter.complete_phase();
+            reporter.check_cancel()
+        }
+        Err(error) => Err(map_scan_platform_error(error, current_phase)),
+    }
+}
+
+/// Observe a `.lnk` shortcut, executable, or folder path and scan all
+/// associated items read-only (CLI helper).
+pub fn scan_leftovers_for_path(input: &str) -> Result<LeftoverPreviewSession, AppError> {
+    let observation = crate::owner::observe_owner_path(input)?;
+    let mut observer = NoopLeftoverScanObserver;
+    scan_leftovers_for_observation_observed(&observation, &mut observer)
+}
+
+/// Quickly verify only the currently selected items in an existing preview
+/// session without re-scanning unrelated directories or registry trees.
+pub fn verify_selected_leftovers_observed(
+    session: &LeftoverPreviewSession,
+    observer: &mut dyn LeftoverScanObserver,
+) -> Result<LeftoverPreviewSession, AppError> {
+    let locations = current_system_locations();
+    verify_selected_leftovers_observed_with(
+        session,
+        &locations,
+        &WindowsSnapshotSource::new(),
+        observer,
+    )
+}
+
+/// Quickly verify only the currently selected items using injected locations
+/// and snapshotter.
+pub fn verify_selected_leftovers_observed_with(
+    session: &LeftoverPreviewSession,
+    locations: &SystemLocations,
+    snapshotter: &(impl SnapshotSource + ?Sized),
+    observer: &mut dyn LeftoverScanObserver,
+) -> Result<LeftoverPreviewSession, AppError> {
+    let selected_items: Vec<_> = session
+        .selection()
+        .selected_items(session.preview())
+        .cloned()
+        .collect();
+    if selected_items.is_empty() {
+        return Ok(session.clone());
+    }
+    let verified_keys: std::collections::BTreeSet<String> = selected_items
+        .iter()
+        .map(unis_core::LeftoverPreviewItem::key)
+        .collect();
+    let plan = build_verification_plan(&selected_items);
+    let mut reporter = ScanReporter::new(observer);
+    let snapshot = capture_plan_observed(&plan, snapshotter, &mut reporter, 0, 2)?;
+    let report = evaluate_observed(&mut reporter, 1, 2, || {
+        evaluate_leftover_plan(
+            &session.preview().app_id,
+            &session.preview().app_name,
+            &plan,
+            locations,
+            None,
+            &snapshot,
+            &[],
+        )
+    })?;
+    Ok(session.with_verified_selection(&verified_keys, &report))
 }
 
 #[cfg(test)]
@@ -1799,7 +2331,7 @@ mod tests {
                     })
             )
         }));
-        let plan = &snapshotter.plans.lock()[0];
+        let plan = snapshotter.plans.lock()[0].clone();
         assert!(
             plan.paths
                 .iter()
@@ -2192,10 +2724,266 @@ mod tests {
         assert!(matches!(
             error,
             AppError::ScanCancelled {
-                phase: LeftoverScanPhase::SearchingRegistry
+                phase: LeftoverScanPhase::Discovering
             }
         ));
         assert!(snapshotter.plans.lock().is_empty());
+    }
+
+    #[test]
+    fn targeted_discovery_finds_two_level_vendor_directories_and_software_keys() {
+        let locations = locations();
+        let mut directories = HashMap::new();
+        directories.insert(
+            PathBuf::from(r"C:\ProgramData"),
+            vec!["Contoso".to_string(), "Microsoft".to_string()],
+        );
+        directories.insert(
+            PathBuf::from(r"C:\ProgramData\Contoso"),
+            vec![
+                "XY Suite III".to_string(),
+                "OtherTool".to_string(),
+                "ALL".to_string(),
+            ],
+        );
+
+        let mut registry_keys = HashMap::new();
+        registry_keys.insert(
+            RegistryKeyRef::new(
+                RegistryHive::LocalMachine,
+                RegistryView::Registry32,
+                "Software",
+            )
+            .key_id()
+            .expect("sw key id"),
+            vec![
+                "Contoso".to_string(),
+                "Classes".to_string(),
+                "Policies".to_string(),
+            ],
+        );
+        registry_keys.insert(
+            RegistryKeyRef::new(
+                RegistryHive::LocalMachine,
+                RegistryView::Registry32,
+                r"Software\Contoso",
+            )
+            .key_id()
+            .expect("vendor key id"),
+            vec!["XYSuite3".to_string(), "OtherTool".to_string()],
+        );
+
+        let discovery = FakeDiscovery {
+            directories,
+            registry_keys,
+            candidates: Vec::new(),
+            terms: Mutex::new(Vec::new()),
+            fail: false,
+        };
+
+        let mut snapshot = UninstallSnapshot::default();
+        let leftover_dir = entry(
+            r"C:\ProgramData\Contoso\XY Suite III",
+            "XY Suite III",
+            false,
+        );
+        snapshot
+            .files
+            .insert(leftover_dir.normalized_path.clone(), leftover_dir);
+        let software_key = RegistrySnapshotEntry::key(
+            RegistryHive::LocalMachine,
+            RegistryView::Registry32,
+            r"Software\Contoso\XYSuite3",
+        );
+        snapshot
+            .registry
+            .insert(software_key.id().expect("id"), software_key);
+        let snapshotter = FakeSnapshotter::with_snapshot(snapshot);
+
+        let installed = InstalledApp {
+            id: "registry:hklm:32:{CONTOSO-GUID}".to_string(),
+            name: "XY Suite 3".to_string(),
+            version: Some("3.03.36".to_string()),
+            publisher: Some("ContosoTek Computer Inc.".to_string()),
+            install_location: None,
+            display_icon: None,
+            uninstall_string: None,
+            quiet_uninstall_string: None,
+            estimated_size_kb: None,
+            install_date: None,
+            source: AppSource::Registry {
+                hive: RegistryHive::LocalMachine,
+                view: RegistryView::Registry32,
+                key: "{CONTOSO-GUID}".to_string(),
+            },
+            install_scope: InstallScope::Machine,
+            system_component: false,
+            is_update: false,
+        };
+
+        let mut observer = RecordingScanObserver::new();
+        let session = scan_leftovers_observed_with(
+            &installed,
+            &locations,
+            &discovery,
+            &snapshotter,
+            &mut observer,
+        )
+        .expect("targeted scan");
+
+        let plan = snapshotter.plans.lock()[0].clone();
+        assert!(
+            plan.paths
+                .iter()
+                .any(|root| root.path == Path::new(r"C:\ProgramData\Contoso\XY Suite III")),
+            "two-level vendor product folder should be discovered"
+        );
+        assert!(
+            plan.paths.iter().all(|root| {
+                root.path != Path::new(r"C:\ProgramData\Contoso")
+                    && root.path != Path::new(r"C:\ProgramData\Contoso\OtherTool")
+            }),
+            "vendor container and unrelated sibling must never be added"
+        );
+        assert!(
+            plan.registry
+                .iter()
+                .any(|root| root.key.path == r"Software\Contoso\XYSuite3"),
+            "two-level Software\\Vendor\\Product key should be discovered"
+        );
+        assert!(
+            plan.registry
+                .iter()
+                .all(|root| root.key.path != r"Software\Contoso"
+                    && root.key.path != r"Software\Contoso\OtherTool"),
+            "vendor Software key and unrelated sibling must never be added"
+        );
+        assert_eq!(session.preview().counts().needs_review, 2);
+        assert_eq!(session.preview().counts().safe_to_clean, 0);
+        assert_eq!(session.summary().selected_count, 0);
+
+        let manual = scan_leftovers_by_target_with_discovery(
+            "XY Suite 3",
+            &locations,
+            &discovery,
+            &snapshotter,
+        )
+        .expect("manual scan");
+        assert_eq!(manual.preview().counts().needs_review, 2);
+        assert_eq!(manual.summary().selected_count, 0);
+    }
+
+    #[test]
+    fn targeted_discovery_does_not_starve_later_roots_when_earlier_roots_are_large() {
+        let locations = locations();
+        let mut directories = HashMap::new();
+        directories.insert(
+            PathBuf::from(r"C:\Program Files"),
+            (0..200).map(|i| format!("VendorA_{i:03}")).collect(),
+        );
+        directories.insert(
+            PathBuf::from(r"C:\Program Files (x86)"),
+            (0..100).map(|i| format!("VendorB_{i:03}")).collect(),
+        );
+        directories.insert(
+            PathBuf::from(r"C:\ProgramData"),
+            vec!["Contoso".to_string()],
+        );
+        directories.insert(
+            PathBuf::from(r"C:\ProgramData\Contoso"),
+            vec!["XY Suite III".to_string()],
+        );
+
+        let discovery = FakeDiscovery {
+            directories,
+            registry_keys: HashMap::new(),
+            candidates: Vec::new(),
+            terms: Mutex::new(Vec::new()),
+            fail: false,
+        };
+
+        let mut snapshot = UninstallSnapshot::default();
+        let leftover_dir = entry(
+            r"C:\ProgramData\Contoso\XY Suite III",
+            "XY Suite III",
+            false,
+        );
+        snapshot
+            .files
+            .insert(leftover_dir.normalized_path.clone(), leftover_dir);
+        let snapshotter = FakeSnapshotter::with_snapshot(snapshot);
+
+        let manual = scan_leftovers_by_target_with_discovery(
+            "XY Suite 3",
+            &locations,
+            &discovery,
+            &snapshotter,
+        )
+        .expect("manual scan");
+
+        let plan = snapshotter.plans.lock()[0].clone();
+        assert!(
+            plan.paths
+                .iter()
+                .any(|root| root.path == Path::new(r"C:\ProgramData\Contoso\XY Suite III")),
+            "ProgramData must not be starved by earlier Program Files container counts"
+        );
+        assert_eq!(manual.preview().counts().needs_review, 1);
+    }
+
+    #[test]
+    fn post_uninstall_scan_merges_newly_discovered_leftovers_while_keeping_diff() {
+        let locations = locations();
+        let installed = app();
+        let before_plan = build_snapshot_plan(&installed, &locations);
+        let mut before_snapshot = UninstallSnapshot::default();
+        let removed_exe = entry(r"C:\Program Files\Contoso\app.exe", "app.exe", false);
+        before_snapshot
+            .files
+            .insert(removed_exe.normalized_path.clone(), removed_exe);
+        let before = LeftoverSnapshotSession {
+            locations: locations.clone(),
+            plan: before_plan,
+            snapshot: before_snapshot,
+        };
+
+        let mut directories = HashMap::new();
+        directories.insert(
+            PathBuf::from(r"C:\ProgramData"),
+            vec!["ContosoVendor".to_string()],
+        );
+        directories.insert(
+            PathBuf::from(r"C:\ProgramData\ContosoVendor"),
+            vec!["Contoso".to_string()],
+        );
+        let discovery = FakeDiscovery {
+            directories,
+            registry_keys: HashMap::new(),
+            candidates: Vec::new(),
+            terms: Mutex::new(Vec::new()),
+            fail: false,
+        };
+
+        let mut after_snapshot = UninstallSnapshot::default();
+        let post_dir = entry(r"C:\ProgramData\ContosoVendor\Contoso", "Contoso", false);
+        after_snapshot
+            .files
+            .insert(post_dir.normalized_path.clone(), post_dir);
+        let snapshotter = FakeSnapshotter::with_snapshot(after_snapshot);
+
+        let mut observer = RecordingScanObserver::new();
+        let session = scan_leftovers_after_uninstall_observed_with(
+            &installed,
+            Some(&before),
+            &locations,
+            &discovery,
+            &snapshotter,
+            &mut observer,
+        )
+        .expect("post-uninstall scan");
+
+        assert_eq!(session.preview().counts().needs_review, 1);
+        assert_eq!(session.diff().expect("diff").removed_files.len(), 1);
     }
 
     #[test]
@@ -2224,5 +3012,234 @@ mod tests {
                 phase: LeftoverScanPhase::ScanningRegistry
             }
         ));
+    }
+
+    #[test]
+    fn verify_selected_leftovers_snapshots_only_selected_targets_and_drops_vanished() {
+        let locations = locations();
+        let kept_path = r"C:\Program Files\Contoso";
+        let vanished_path = r"C:\Users\Contoso\AppData\Local\Contoso";
+        let unselected_path = r"C:\ProgramData\Contoso";
+
+        let initial_report = LeftoverReport {
+            app_id: "scan:contoso".to_string(),
+            app_name: "Contoso".to_string(),
+            items: vec![
+                unis_core::ClassifiedLeftover {
+                    candidate: LeftoverCandidate::filesystem(
+                        kept_path,
+                        LeftoverSource::InstallLocation,
+                        OwnershipEvidence::RegisteredInstallLocation,
+                        unis_core::PathFacts::default(),
+                    ),
+                    classification: unis_core::LeftoverClass::SafeToClean,
+                    reason: unis_core::LeftoverReason::RegisteredInstallLocation,
+                    observed_size_bytes: Some(128),
+                },
+                unis_core::ClassifiedLeftover {
+                    candidate: LeftoverCandidate::filesystem(
+                        vanished_path,
+                        LeftoverSource::ApplicationData,
+                        OwnershipEvidence::NameMatch,
+                        unis_core::PathFacts::default(),
+                    ),
+                    classification: unis_core::LeftoverClass::NeedsReview,
+                    reason: unis_core::LeftoverReason::NameMatchRequiresReview,
+                    observed_size_bytes: Some(256),
+                },
+                unis_core::ClassifiedLeftover {
+                    candidate: LeftoverCandidate::filesystem(
+                        unselected_path,
+                        LeftoverSource::ApplicationData,
+                        OwnershipEvidence::NameMatch,
+                        unis_core::PathFacts::default(),
+                    ),
+                    classification: unis_core::LeftoverClass::NeedsReview,
+                    reason: unis_core::LeftoverReason::NameMatchRequiresReview,
+                    observed_size_bytes: Some(512),
+                },
+            ],
+            diff: None,
+        };
+        let mut session = LeftoverPreviewSession::from_report(&initial_report);
+        let vanished_key = LeftoverTarget::FileSystem(PathBuf::from(vanished_path)).sort_key();
+        session
+            .set_selected(&vanished_key, true)
+            .expect("select vanished item");
+        assert_eq!(session.summary().selected_count, 2);
+
+        let mut live_snapshot = UninstallSnapshot::default();
+        let mut live_kept = entry(kept_path, "Contoso", false);
+        live_kept.size = 4096;
+        live_snapshot
+            .files
+            .insert(live_kept.normalized_path.clone(), live_kept);
+        let snapshotter = FakeSnapshotter::with_snapshot(live_snapshot);
+
+        let mut observer = RecordingScanObserver::new();
+        let verified = verify_selected_leftovers_observed_with(
+            &session,
+            &locations,
+            &snapshotter,
+            &mut observer,
+        )
+        .expect("verify selected");
+
+        let captured_plan = snapshotter.plans.lock()[0].clone();
+        assert!(!captured_plan.capture_file_descendants);
+        assert!(!captured_plan.capture_registry_descendants);
+        assert_eq!(
+            captured_plan.paths.len(),
+            2,
+            "unselected targets must not be snapshotted"
+        );
+        assert_eq!(verified.summary().selected_count, 1);
+        assert_eq!(verified.preview().items.len(), 2);
+        let kept_key = LeftoverTarget::FileSystem(PathBuf::from(kept_path)).sort_key();
+        assert_eq!(
+            verified
+                .preview()
+                .item(&kept_key)
+                .expect("kept item")
+                .size_bytes,
+            Some(4096)
+        );
+        assert!(verified.preview().item(&vanished_key).is_none());
+        let unselected_key = LeftoverTarget::FileSystem(PathBuf::from(unselected_path)).sort_key();
+        assert!(verified.preview().item(&unselected_key).is_some());
+    }
+
+    struct P1FakeDiscovery {
+        shortcuts: Vec<unis_core::DiscoveredShortcut>,
+        tasks: Vec<unis_core::DiscoveredScheduledTask>,
+        registry_candidates: Vec<RegistryScanCandidate>,
+    }
+
+    impl LeftoverLocationDiscovery for P1FakeDiscovery {
+        fn child_directories(&self, _root: &Path) -> Result<Vec<String>, PlatformError> {
+            Ok(Vec::new())
+        }
+
+        fn registry_candidates(
+            &self,
+            _terms: &[String],
+        ) -> Result<Vec<RegistryScanCandidate>, PlatformError> {
+            Ok(self.registry_candidates.clone())
+        }
+
+        fn shortcuts_observed(
+            &self,
+            _root: &Path,
+            _observer: &mut dyn unis_platform::LeftoverDiscoveryObserver,
+        ) -> Result<Vec<unis_core::DiscoveredShortcut>, PlatformError> {
+            Ok(self.shortcuts.clone())
+        }
+
+        fn scheduled_tasks_observed(
+            &self,
+            _tasks_root: &Path,
+            _observer: &mut dyn unis_platform::LeftoverDiscoveryObserver,
+        ) -> Result<Vec<unis_core::DiscoveredScheduledTask>, PlatformError> {
+            Ok(self.tasks.clone())
+        }
+    }
+
+    #[test]
+    fn observation_scan_discovers_associated_shortcuts_tasks_and_startup_entries() {
+        let locations = locations();
+        let shortcut_obs = OwnerObservation::shortcut(
+            unis_core::ShortcutInfo {
+                shortcut_path: PathBuf::from(r"C:\Users\Contoso\Desktop\AcmePop.lnk"),
+                target_path: Some(PathBuf::from(r"C:\Program Files\AcmePop\pop.exe")),
+                arguments: None,
+                working_dir: Some(PathBuf::from(r"C:\Program Files\AcmePop")),
+                target_exists: true,
+            },
+            Some(unis_core::PeVersionInfo {
+                company_name: Some("AcmeCorp".to_string()),
+                product_name: Some("AcmePop".to_string()),
+                file_description: None,
+            }),
+        );
+        let run_key = RegistryKeyRef::new(
+            RegistryHive::CurrentUser,
+            RegistryView::Registry64,
+            r"Software\Microsoft\Windows\CurrentVersion\Run",
+        );
+        let discovery = P1FakeDiscovery {
+            shortcuts: vec![unis_core::DiscoveredShortcut {
+                shortcut_path: PathBuf::from(r"C:\Users\Contoso\Desktop\AcmePop.lnk"),
+                target_path: Some(PathBuf::from(r"C:\Program Files\AcmePop\pop.exe")),
+                arguments: None,
+            }],
+            tasks: vec![unis_core::DiscoveredScheduledTask {
+                task_path: PathBuf::from(r"C:\Windows\System32\Tasks\AcmeCorp\PopLauncher"),
+                relative_name: r"AcmeCorp\PopLauncher".to_string(),
+                actions: vec![unis_core::ParsedTaskAction {
+                    command: r"C:\Program Files\AcmePop\pop.exe".to_string(),
+                    arguments: None,
+                }],
+            }],
+            registry_candidates: vec![RegistryScanCandidate {
+                key: run_key.clone(),
+                value_name: Some("AcmePopTray".to_string()),
+            }],
+        };
+
+        let mut snapshot = UninstallSnapshot::default();
+        for (p, kind) in [
+            (r"C:\Program Files\AcmePop", FilesystemKind::Directory),
+            (
+                r"C:\Users\Contoso\Desktop\AcmePop.lnk",
+                FilesystemKind::File,
+            ),
+            (
+                r"C:\Windows\System32\Tasks\AcmeCorp\PopLauncher",
+                FilesystemKind::File,
+            ),
+        ] {
+            let mut item = entry(p, "item", false);
+            item.kind = kind;
+            snapshot.files.insert(item.normalized_path.clone(), item);
+        }
+        let run_entry = RegistrySnapshotEntry::value(
+            RegistryHive::CurrentUser,
+            RegistryView::Registry64,
+            r"Software\Microsoft\Windows\CurrentVersion\Run",
+            "AcmePopTray",
+            1,
+            b"C:\\Program Files\\AcmePop\\pop.exe".to_vec(),
+        );
+        snapshot
+            .registry
+            .insert(run_entry.id().expect("id"), run_entry);
+
+        let snapshotter = FakeSnapshotter::with_snapshot(snapshot);
+        let mut observer = RecordingScanObserver::new();
+        let session = scan_leftovers_for_observation_observed_with(
+            &shortcut_obs,
+            &locations,
+            &discovery,
+            &snapshotter,
+            &mut observer,
+        )
+        .expect("observation association scan");
+
+        assert_eq!(session.preview().counts().safe_to_clean, 0);
+        assert_eq!(session.preview().counts().needs_review, 4);
+        assert!(
+            session
+                .preview()
+                .items
+                .iter()
+                .any(|i| i.source == LeftoverSource::ScheduledTask)
+        );
+        assert!(
+            session
+                .preview()
+                .items
+                .iter()
+                .any(|i| i.source == LeftoverSource::StartupEntry)
+        );
     }
 }

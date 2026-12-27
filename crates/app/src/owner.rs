@@ -1,9 +1,15 @@
-//! Read-only ownership lookup use cases.
+//! Read-only ownership lookup, interactive window picker, and Explorer reveal
+//! use cases.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 use unis_core::{InstalledApp, OwnerObservation, OwnerWindow, OwnershipLookup, lookup_ownership};
-use unis_platform::{list_owner_windows as platform_windows, observe_path};
+use unis_platform::{
+    PathObservation, WindowPickOutcome, WindowPickerCopy, list_owner_windows as platform_windows,
+    observe_path, pick_window_interactive, query_parent_process, read_pe_version_info,
+    reveal_in_explorer as platform_reveal,
+};
 
 use crate::{AppError, list_installed};
 
@@ -12,15 +18,30 @@ pub fn list_owner_windows() -> Result<Vec<OwnerWindow>, AppError> {
     Ok(platform_windows()?)
 }
 
-/// Look up which installed apps own a file or folder.
+/// Observe a typed or dropped path (resolving `.lnk` shortcuts and PE metadata)
+/// without matching against installed applications yet.
+pub fn observe_owner_path(input: &str) -> Result<OwnerObservation, AppError> {
+    Ok(observation_from_path(observe_path(input)?))
+}
+
+fn observation_from_path(observed: PathObservation) -> OwnerObservation {
+    match observed {
+        PathObservation::FileOrDir {
+            path,
+            directory,
+            pe_info,
+        } => OwnerObservation::path_with_pe(path, directory, pe_info),
+        PathObservation::Shortcut { shortcut, pe_info } => {
+            OwnerObservation::shortcut(shortcut, pe_info)
+        }
+    }
+}
+
+/// Look up which installed apps own a file, folder, or `.lnk` shortcut.
 pub fn lookup_owner_path(input: &str) -> Result<OwnershipLookup, AppError> {
-    let observed = observe_path(input)?;
+    let observation = observe_owner_path(input)?;
     let installed = list_installed()?;
-    Ok(lookup_owner_path_with(
-        &installed,
-        observed.path,
-        observed.directory,
-    ))
+    Ok(lookup_ownership(&installed, &observation))
 }
 
 /// Look up a known, absolute path against an installed-app snapshot.
@@ -32,10 +53,20 @@ pub fn lookup_owner_path_with(
     lookup_ownership(installed, &OwnerObservation::path(path, directory))
 }
 
-/// Look up which installed apps own a window's process and title.
+/// Look up which installed apps own a window's process and title, enriching
+/// PE version info and parent-process clues when not already populated.
 pub fn lookup_owner_window(window: &OwnerWindow) -> Result<OwnershipLookup, AppError> {
+    let mut enriched = window.clone();
+    if enriched.pe_info.is_none()
+        && let Some(exe) = enriched.executable.as_deref()
+    {
+        enriched.pe_info = read_pe_version_info(exe);
+    }
+    if enriched.parent_process.is_none() && enriched.process_id != 0 {
+        enriched.parent_process = query_parent_process(enriched.process_id);
+    }
     let installed = list_installed()?;
-    Ok(lookup_owner_window_with(&installed, window))
+    Ok(lookup_owner_window_with(&installed, &enriched))
 }
 
 /// Look up a known window against an installed-app snapshot.
@@ -46,10 +77,33 @@ pub fn lookup_owner_window_with(
     lookup_ownership(installed, &OwnerObservation::from_window(window))
 }
 
+/// Launch the read-only interactive screen window picker and look up the picked
+/// window against the installed-application inventory. Returns `Ok(None)` when
+/// the user cancels picking.
+pub fn pick_owner_window(
+    cancel: &AtomicBool,
+    copy: WindowPickerCopy,
+) -> Result<Option<OwnershipLookup>, AppError> {
+    match pick_window_interactive(cancel, copy)? {
+        WindowPickOutcome::Cancelled => Ok(None),
+        WindowPickOutcome::Picked(window) => {
+            let installed = list_installed()?;
+            Ok(Some(lookup_owner_window_with(&installed, &window)))
+        }
+    }
+}
+
+/// Highlight an existing file or folder in Windows Explorer without running it.
+pub fn reveal_in_explorer(path: &Path) -> Result<(), AppError> {
+    Ok(platform_reveal(path)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use unis_core::{AppSource, InstallScope, OwnershipEvidence, RegistryHive, RegistryView};
+    use unis_core::{
+        AppSource, InstallScope, OwnershipEvidence, RegistryHive, RegistryView, ShortcutInfo,
+    };
 
     fn installed(id: &str, name: &str, location: &str) -> InstalledApp {
         InstalledApp {
@@ -92,7 +146,7 @@ mod tests {
     }
 
     #[test]
-    fn looks_up_windows_against_an_installed_snapshot() {
+    fn looks_up_windows_and_shortcuts_against_an_installed_snapshot() {
         let apps = vec![
             installed(
                 "registry:hklm:64:Contoso",
@@ -105,11 +159,11 @@ mod tests {
                 r"C:\Program Files\Fabrikam",
             ),
         ];
-        let window = OwnerWindow {
-            title: "Contoso Editor - Untitled".to_string(),
-            process_id: 4242,
-            executable: Some(PathBuf::from(r"C:\Program Files\Contoso\editor.exe")),
-        };
+        let window = OwnerWindow::new(
+            "Contoso Editor - Untitled",
+            4242,
+            Some(PathBuf::from(r"C:\Program Files\Contoso\editor.exe")),
+        );
         let lookup = lookup_owner_window_with(&apps, &window);
         assert_eq!(
             lookup.best().expect("match").app_id,
@@ -117,5 +171,21 @@ mod tests {
         );
         assert_eq!(lookup.matches.len(), 1);
         assert_eq!(lookup.orphan_name.as_deref(), Some("editor"));
+
+        let shortcut_obs = OwnerObservation::shortcut(
+            ShortcutInfo {
+                shortcut_path: PathBuf::from(r"C:\Users\Contoso\Desktop\Editor.lnk"),
+                target_path: Some(PathBuf::from(r"C:\Program Files\Contoso\editor.exe")),
+                arguments: None,
+                working_dir: None,
+                target_exists: true,
+            },
+            None,
+        );
+        let shortcut_lookup = lookup_ownership(&apps, &shortcut_obs);
+        assert_eq!(
+            shortcut_lookup.best().expect("shortcut match").app_id,
+            "registry:hklm:64:Contoso"
+        );
     }
 }

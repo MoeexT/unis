@@ -47,14 +47,23 @@ pub use inventory::{
     query_app_indices, sort_app_indices,
 };
 pub use leftover::{
-    ClassifiedLeftover, GLOBAL_SCAN_APP_ID, GLOBAL_SCAN_APP_NAME, LeftoverCandidate, LeftoverClass,
-    LeftoverReason, LeftoverReport, LeftoverSource, LeftoverTarget, OwnershipEvidence, PathFacts,
+    AppScanIdentity, ClassifiedLeftover, DiscoveredScheduledTask, DiscoveredShortcut,
+    GLOBAL_SCAN_APP_ID, GLOBAL_SCAN_APP_NAME, LeftoverCandidate, LeftoverClass, LeftoverReason,
+    LeftoverReport, LeftoverSource, LeftoverTarget, OwnershipEvidence, ParsedTaskAction, PathFacts,
     PathSnapshotRoot, RegistryScanCandidate, RegistrySnapshotRoot, RegistryValueSnapshotRoot,
     SnapshotPlan, SystemLocations, UNINSTALL_REGISTRY_PATH, build_global_scan_plan,
-    build_name_scan_plan, build_registry_scan_plan, build_snapshot_plan, classify_leftover,
-    evaluate_leftover_plan, evaluate_leftover_snapshots, extend_plan_with_discovered_registry,
-    extend_plan_with_discovered_registry_checked, global_scan_roots, scan_global_search_terms,
-    scan_search_terms, select_global_scan_names,
+    build_name_scan_plan, build_observation_scan_plan, build_registry_scan_plan,
+    build_snapshot_plan, build_verification_plan, classify_leftover, evaluate_leftover_plan,
+    evaluate_leftover_snapshots, extend_plan_with_discovered_paths,
+    extend_plan_with_discovered_registry, extend_plan_with_discovered_registry_checked,
+    extend_plan_with_discovered_shortcuts, extend_plan_with_discovered_software_keys,
+    extend_plan_with_discovered_tasks, extract_app_scan_identity, extract_name_scan_identity,
+    extract_observation_scan_identity, extract_task_exec_commands, global_scan_roots,
+    is_filesystem_container_ignored, is_protected_microsoft_software_child,
+    is_software_container_ignored, matches_product_name, matches_vendor_name,
+    scan_global_search_terms, scan_search_terms, scan_search_terms_for_identity,
+    scheduled_tasks_root, select_global_scan_names, shortcut_discovery_roots,
+    targeted_discovery_roots, task_action_references_anchors,
 };
 pub use leftover_preview::{
     CleanupDecision, CleanupDecisionGroups, CleanupDecisionSection, CleanupImpact,
@@ -70,7 +79,10 @@ pub use occupancy::{
     OccupyingProcess, PathInspection, PathInspectionOutcome, TargetOccupancy, evaluate_occupancy,
     filesystem_paths_for_occupancy, normalize_processes,
 };
-pub use owner::{OwnerMatch, OwnerObservation, OwnerWindow, OwnershipLookup, lookup_ownership};
+pub use owner::{
+    OwnerMatch, OwnerObservation, OwnerWindow, OwnershipLookup, ParentProcessInfo, PeVersionInfo,
+    ShortcutInfo, is_system_host_observation, is_system_host_path, lookup_ownership,
+};
 pub use receipt::{
     CleanupReceipt, IrreversibleChange, RemovalState, UninstallReceipt, UninstallVerification,
 };

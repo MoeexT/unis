@@ -2,7 +2,10 @@
 
 use std::path::Path;
 
-use unis_core::{RegistryKeyRef, RegistryScanCandidate};
+use unis_core::{
+    DiscoveredScheduledTask, DiscoveredShortcut, RegistryKeyRef, RegistryScanCandidate,
+    extract_task_exec_commands,
+};
 
 use crate::PlatformError;
 
@@ -70,6 +73,22 @@ pub trait LeftoverLocationDiscovery {
         let _ = observer;
         self.registry_candidates(terms)
     }
+
+    fn shortcuts_observed(
+        &self,
+        _root: &Path,
+        _observer: &mut dyn LeftoverDiscoveryObserver,
+    ) -> Result<Vec<DiscoveredShortcut>, PlatformError> {
+        Ok(Vec::new())
+    }
+
+    fn scheduled_tasks_observed(
+        &self,
+        _tasks_root: &Path,
+        _observer: &mut dyn LeftoverDiscoveryObserver,
+    ) -> Result<Vec<DiscoveredScheduledTask>, PlatformError> {
+        Ok(Vec::new())
+    }
 }
 
 /// Filesystem- and registry-backed discovery used by leftover scans.
@@ -104,9 +123,35 @@ impl LeftoverLocationDiscovery for WindowsLeftoverLocationDiscovery {
         root: &Path,
         observer: &mut dyn LeftoverDiscoveryObserver,
     ) -> Result<Vec<String>, PlatformError> {
+        const MAX_CHILD_DIRECTORIES: usize = 4_096;
+        if observer.should_cancel() {
+            return Err(PlatformError::ScanCancelled);
+        }
+        let root_meta = match std::fs::symlink_metadata(root) {
+            Ok(meta) => meta,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                return Ok(Vec::new());
+            }
+            Err(_) => return Err(PlatformError::LeftoverDiscoveryIo),
+        };
+        if !root_meta.is_dir() || is_reparse_point(&root_meta) {
+            return Ok(Vec::new());
+        }
         let entries = match std::fs::read_dir(root) {
             Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                return Ok(Vec::new());
+            }
             Err(_) => return Err(PlatformError::LeftoverDiscoveryIo),
         };
         let mut names = Vec::new();
@@ -114,17 +159,22 @@ impl LeftoverLocationDiscovery for WindowsLeftoverLocationDiscovery {
             if observer.should_cancel() {
                 return Err(PlatformError::ScanCancelled);
             }
-            let entry = entry.map_err(|_| PlatformError::LeftoverDiscoveryIo)?;
-            let file_type = entry
-                .file_type()
-                .map_err(|_| PlatformError::LeftoverDiscoveryIo)?;
-            if !file_type.is_dir() {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if !meta.is_dir() || is_reparse_point(&meta) {
                 continue;
             }
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
             names.push(name);
+            if names.len() >= MAX_CHILD_DIRECTORIES {
+                break;
+            }
         }
         names.sort_by_cached_key(|name| name.to_lowercase());
         if observer.should_cancel() {
@@ -148,6 +198,154 @@ impl LeftoverLocationDiscovery for WindowsLeftoverLocationDiscovery {
     ) -> Result<Vec<RegistryScanCandidate>, PlatformError> {
         registry_scan::candidates(terms, observer)
     }
+
+    fn shortcuts_observed(
+        &self,
+        root: &Path,
+        observer: &mut dyn LeftoverDiscoveryObserver,
+    ) -> Result<Vec<DiscoveredShortcut>, PlatformError> {
+        crate::shortcut::discover_shortcuts_observed(root, observer)
+    }
+
+    fn scheduled_tasks_observed(
+        &self,
+        tasks_root: &Path,
+        observer: &mut dyn LeftoverDiscoveryObserver,
+    ) -> Result<Vec<DiscoveredScheduledTask>, PlatformError> {
+        discover_scheduled_tasks_observed(tasks_root, observer)
+    }
+}
+
+#[cfg(windows)]
+fn discover_scheduled_tasks_observed(
+    tasks_root: &Path,
+    observer: &mut dyn LeftoverDiscoveryObserver,
+) -> Result<Vec<DiscoveredScheduledTask>, PlatformError> {
+    const MAX_TASK_SUBDIRS: usize = 256;
+    const MAX_TASKS_TOTAL: usize = 512;
+    const MAX_TASK_XML_BYTES: u64 = 64 * 1024;
+
+    if observer.should_cancel() {
+        return Err(PlatformError::ScanCancelled);
+    }
+    let root_meta = match std::fs::symlink_metadata(tasks_root) {
+        Ok(meta) => meta,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            return Ok(Vec::new());
+        }
+        Err(_) => return Err(PlatformError::LeftoverDiscoveryIo),
+    };
+    if !root_meta.is_dir() || is_reparse_point(&root_meta) {
+        return Ok(Vec::new());
+    }
+
+    let mut tasks = Vec::new();
+    let mut subdirs: Vec<(std::path::PathBuf, String)> = Vec::new();
+    let entries = match std::fs::read_dir(tasks_root) {
+        Ok(entries) => entries,
+        Err(_) => return Ok(Vec::new()),
+    };
+
+    for entry in entries {
+        if observer.should_cancel() {
+            return Err(PlatformError::ScanCancelled);
+        }
+        if tasks.len() >= MAX_TASKS_TOTAL {
+            break;
+        }
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case("microsoft") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if is_reparse_point(&meta) {
+            continue;
+        }
+        if meta.is_dir() {
+            if subdirs.len() < MAX_TASK_SUBDIRS {
+                subdirs.push((path, name));
+            }
+            continue;
+        }
+        if meta.is_file() {
+            let actions = read_task_actions(&path, meta.len(), MAX_TASK_XML_BYTES);
+            tasks.push(DiscoveredScheduledTask {
+                task_path: path,
+                relative_name: name,
+                actions,
+            });
+        }
+    }
+
+    for (subdir, container_name) in subdirs {
+        if observer.should_cancel() {
+            return Err(PlatformError::ScanCancelled);
+        }
+        if tasks.len() >= MAX_TASKS_TOTAL {
+            break;
+        }
+        let Ok(children) = std::fs::read_dir(&subdir) else {
+            continue;
+        };
+        for child in children {
+            if observer.should_cancel() {
+                return Err(PlatformError::ScanCancelled);
+            }
+            if tasks.len() >= MAX_TASKS_TOTAL {
+                break;
+            }
+            let Ok(child) = child else {
+                continue;
+            };
+            let Some(child_name) = child.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let child_path = child.path();
+            let Ok(meta) = std::fs::symlink_metadata(&child_path) else {
+                continue;
+            };
+            if !meta.is_file() || is_reparse_point(&meta) {
+                continue;
+            }
+            let actions = read_task_actions(&child_path, meta.len(), MAX_TASK_XML_BYTES);
+            tasks.push(DiscoveredScheduledTask {
+                task_path: child_path,
+                relative_name: format!(r"{container_name}\{child_name}"),
+                actions,
+            });
+        }
+    }
+
+    tasks.sort_by_cached_key(|task| task.relative_name.to_lowercase());
+    Ok(tasks)
+}
+
+#[cfg(windows)]
+fn read_task_actions(
+    path: &Path,
+    file_len: u64,
+    max_bytes: u64,
+) -> Vec<unis_core::ParsedTaskAction> {
+    if file_len == 0 || file_len > max_bytes {
+        return Vec::new();
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    extract_task_exec_commands(&bytes)
 }
 
 #[cfg(not(windows))]
@@ -158,12 +356,20 @@ impl LeftoverLocationDiscovery for WindowsLeftoverLocationDiscovery {
 }
 
 #[cfg(windows)]
+fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(windows)]
 mod registry_scan {
     use std::collections::HashSet;
 
     use unis_core::{RegistryHive, RegistryKeyRef, RegistryScanCandidate, RegistryView};
     use windows::Win32::Foundation::{
-        ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, WIN32_ERROR,
+        ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_PATH_NOT_FOUND,
+        ERROR_SUCCESS, WIN32_ERROR,
     };
     use windows::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY,
@@ -362,7 +568,10 @@ mod registry_scan {
         };
         if code == ERROR_SUCCESS {
             Ok(Some(OwnedKey(handle)))
-        } else if code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND {
+        } else if matches!(
+            code,
+            ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND | ERROR_ACCESS_DENIED
+        ) {
             Ok(None)
         } else {
             Err(registry_error(&key.path, code))
@@ -878,5 +1087,83 @@ mod tests {
             .child_directories_observed(temp.path(), &mut CancelDiscoveryObserver)
             .expect_err("cancelled discovery");
         assert_eq!(error, PlatformError::ScanCancelled);
+    }
+
+    #[test]
+    fn skips_directory_junctions_and_reparse_roots() {
+        use std::process::{Command, Stdio};
+
+        let temp = tempdir().expect("temp dir");
+        let root = temp.path().join("root");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(root.join("RealDir")).expect("create RealDir");
+        fs::create_dir_all(outside.join("InsideOutside")).expect("create outside");
+        let junction = root.join("LinkedDir");
+        let status = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&outside)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("run mklink");
+        if !status.success() {
+            return;
+        }
+
+        let discovery = WindowsLeftoverLocationDiscovery::new();
+        let names = discovery.child_directories(&root).expect("list root");
+        assert_eq!(names, vec!["RealDir".to_string()]);
+        let through_junction = discovery
+            .child_directories(&junction)
+            .expect("reparse root must be skipped");
+        assert!(through_junction.is_empty());
+    }
+
+    #[test]
+    fn discovers_two_level_scheduled_tasks_skipping_microsoft_and_oversized_xml() {
+        let temp = tempdir().expect("temp dir");
+        let tasks_root = temp.path().join("Tasks");
+        fs::create_dir_all(tasks_root.join("Microsoft").join("Windows")).expect("ms dir");
+        fs::create_dir_all(tasks_root.join("ContosoCorp")).expect("vendor dir");
+
+        let xml = r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task><Actions><Exec><Command>C:\Program Files\Contoso\updater.exe</Command></Exec></Actions></Task>"#;
+        let mut utf16 = vec![0xFF, 0xFE];
+        for u in xml.encode_utf16() {
+            utf16.extend_from_slice(&u.to_le_bytes());
+        }
+        fs::write(tasks_root.join("ContosoCorp").join("AutoUpdate"), &utf16).expect("write task");
+        fs::write(
+            tasks_root.join("Microsoft").join("Windows").join("BuiltIn"),
+            &utf16,
+        )
+        .expect("write ms task");
+        fs::write(tasks_root.join("OversizedTask"), vec![b' '; 70_000]).expect("write big task");
+
+        let discovery = WindowsLeftoverLocationDiscovery::new();
+        let discovered = discovery
+            .scheduled_tasks_observed(&tasks_root, &mut NoopLeftoverDiscoveryObserver)
+            .expect("discover tasks");
+
+        assert!(
+            discovered
+                .iter()
+                .all(|t| !t.relative_name.to_lowercase().starts_with("microsoft"))
+        );
+        let contoso = discovered
+            .iter()
+            .find(|t| t.relative_name == r"ContosoCorp\AutoUpdate")
+            .expect("contoso task");
+        assert_eq!(contoso.actions.len(), 1);
+        assert_eq!(
+            contoso.actions[0].command,
+            r"C:\Program Files\Contoso\updater.exe"
+        );
+        let oversized = discovered
+            .iter()
+            .find(|t| t.relative_name == "OversizedTask")
+            .expect("oversized task recorded without XML parse");
+        assert!(oversized.actions.is_empty());
     }
 }

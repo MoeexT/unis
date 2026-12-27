@@ -56,15 +56,18 @@ pub use leftover::{
     scan_leftovers_after_uninstall_with, scan_leftovers_by_target,
     scan_leftovers_by_target_observed, scan_leftovers_by_target_observed_with,
     scan_leftovers_by_target_with, scan_leftovers_by_target_with_discovery,
-    scan_leftovers_observed, scan_leftovers_observed_with, scan_leftovers_with,
-    scan_leftovers_with_discovery, try_capture_leftover_session, try_capture_leftover_session_with,
+    scan_leftovers_for_observation_observed, scan_leftovers_for_observation_observed_with,
+    scan_leftovers_for_path, scan_leftovers_observed, scan_leftovers_observed_with,
+    scan_leftovers_with, scan_leftovers_with_discovery, try_capture_leftover_session,
+    try_capture_leftover_session_with, verify_selected_leftovers_observed,
+    verify_selected_leftovers_observed_with,
 };
 pub use occupancy::{
     check_occupancy, check_occupancy_with, check_selected_occupancy, check_selected_occupancy_with,
 };
 pub use owner::{
     list_owner_windows, lookup_owner_path, lookup_owner_path_with, lookup_owner_window,
-    lookup_owner_window_with,
+    lookup_owner_window_with, observe_owner_path, pick_owner_window, reveal_in_explorer,
 };
 pub use receipt::{verify_uninstall_system, verify_uninstall_with};
 pub use self_uninstall::{
@@ -75,7 +78,9 @@ pub use uninstall::{
     NoopUninstallObserver, UninstallObserver, describe_uninstall_command, execute_uninstall,
     execute_uninstall_system, plan_uninstall, resolve_target,
 };
-pub use unis_platform::{RestorePlan, RestorePlanItem, RestoreReport};
+pub use unis_platform::{
+    RestorePlan, RestorePlanItem, RestoreReport, WindowPickOutcome, WindowPickerCopy,
+};
 pub use unis_platform::{local_utc_offset_seconds, unix_now};
 
 /// Errors surfaced by application use cases.

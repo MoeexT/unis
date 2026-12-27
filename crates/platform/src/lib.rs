@@ -14,10 +14,13 @@ pub mod locations;
 pub mod msi;
 pub mod occupancy;
 pub mod owner;
+pub mod pe_info;
+pub mod picker;
 pub mod process;
 pub mod registry;
 pub mod self_uninstall;
 pub mod settings;
+pub mod shortcut;
 pub mod snapshot;
 pub mod time;
 pub mod verification;
@@ -51,6 +54,8 @@ pub use locations::current_system_locations;
 pub use msi::{MsiProduct, MsiProductSource, WindowsMsiProducts};
 pub use occupancy::{OccupancyChecker, OccupancyLimits, WindowsOccupancyChecker};
 pub use owner::{PathObservation, list_owner_windows, observe_path};
+pub use pe_info::{query_parent_process, read_pe_version_info, reveal_in_explorer};
+pub use picker::{WindowPickOutcome, WindowPickerCopy, pick_window_interactive};
 pub use process::{
     NoopProcessObserver, ProcessObserver, ProcessRunOutcome, ProcessRunner, ProcessSpec,
     TimeoutDecision, WindowsProcessRunner,
@@ -62,6 +67,7 @@ pub use self_uninstall::{
     self_uninstall_targets_with,
 };
 pub use settings::{FileSettingsStore, SettingsStore, default_settings_path, settings_path_with};
+pub use shortcut::{discover_shortcuts_observed, is_shortcut_file, resolve_shortcut};
 pub use snapshot::{
     NoopSnapshotObserver, SnapshotLimits, SnapshotObserver, SnapshotPhase, SnapshotProgress,
     SnapshotSource, WindowsSnapshotSource,

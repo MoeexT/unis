@@ -242,6 +242,42 @@ impl LeftoverPreview {
         }
     }
 
+    /// Replace only the keys present in `verified_keys` with their freshly
+    /// evaluated results from `verified_report`, dropping verified keys that
+    /// no longer exist and leaving unverified items untouched.
+    pub fn apply_verified_subset(
+        &self,
+        verified_keys: &BTreeSet<String>,
+        verified_report: &LeftoverReport,
+    ) -> Self {
+        let verified_preview = Self::from_report(verified_report);
+        let mut verified_map: BTreeMap<String, LeftoverPreviewItem> = verified_preview
+            .items
+            .into_iter()
+            .map(|item| (item.key(), item))
+            .collect();
+        let mut items = Vec::with_capacity(self.items.len());
+        for existing in &self.items {
+            let key = existing.key();
+            if verified_keys.contains(&key) {
+                if let Some(updated) = verified_map.remove(&key) {
+                    items.push(updated);
+                }
+            } else {
+                items.push(existing.clone());
+            }
+        }
+        items.sort_by(|left, right| {
+            (left.classification.index(), left.key())
+                .cmp(&(right.classification.index(), right.key()))
+        });
+        Self {
+            app_id: self.app_id.clone(),
+            app_name: self.app_name.clone(),
+            items,
+        }
+    }
+
     /// Lead with recommended, needs-decision, and untouched groups, each split by
     /// the application inferred from the candidate itself.
     pub fn decision_groups(&self) -> CleanupDecisionGroups {

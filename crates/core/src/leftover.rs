@@ -278,6 +278,8 @@ pub struct SnapshotPlan {
     pub registry: Vec<RegistrySnapshotRoot>,
     #[serde(default)]
     pub registry_values: Vec<RegistryValueSnapshotRoot>,
+    #[serde(default = "default_capture_file_descendants")]
+    pub capture_file_descendants: bool,
     #[serde(default = "default_capture_registry_descendants")]
     pub capture_registry_descendants: bool,
 }
@@ -288,9 +290,14 @@ impl Default for SnapshotPlan {
             paths: Vec::new(),
             registry: Vec::new(),
             registry_values: Vec::new(),
+            capture_file_descendants: true,
             capture_registry_descendants: true,
         }
     }
+}
+
+fn default_capture_file_descendants() -> bool {
+    true
 }
 
 fn default_capture_registry_descendants() -> bool {
@@ -388,9 +395,670 @@ pub fn classify_leftover(
     }
 }
 
+/// Extracted product, vendor, and path clues used to guide bounded read-only
+/// leftover discovery without relying solely on an exact display name.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AppScanIdentity {
+    /// Product display names and derived variants (original name, version-stripped
+    /// base name, install-folder leaf name).
+    pub product_names: Vec<String>,
+    /// Vendor/publisher names and parent-container folder names under allowed roots.
+    pub vendor_names: Vec<String>,
+    /// Candidate install directories inferred from `DisplayIcon` or `UninstallString`
+    /// when `InstallLocation` is missing (always treated as weak name-match evidence).
+    pub derived_install_roots: Vec<PathBuf>,
+    /// Exact normalized anchor paths (such as registered install locations or
+    /// observed executables/folders) used to match `.lnk` targets and scheduled
+    /// task `<Command>` actions.
+    pub anchor_paths: Vec<NormalizedPath>,
+}
+
+/// Extract product, vendor, and derived path clues from an installed app entry.
+pub fn extract_app_scan_identity(
+    app: &InstalledApp,
+    locations: &SystemLocations,
+) -> AppScanIdentity {
+    let mut identity = AppScanIdentity::default();
+    add_product_name_variants(&mut identity.product_names, &app.name);
+    if let Some(leading) = leading_vendor_hint(&app.name) {
+        push_unique_ci(&mut identity.vendor_names, leading);
+    }
+
+    if let Some(publisher) = &app.publisher {
+        add_publisher_vendor_names(&mut identity.vendor_names, publisher);
+    }
+
+    if let Some(install_location) = &app.install_location {
+        extract_clues_from_install_dir(install_location, locations, &mut identity, false);
+        if let Ok(normalized) = NormalizedPath::parse(install_location)
+            && !normalized.is_filesystem_root()
+            && protected_filesystem_reason(&normalized, LeftoverSource::InstallLocation, locations)
+                .is_none()
+        {
+            push_unique_anchor(&mut identity.anchor_paths, normalized);
+        }
+    }
+
+    let collect_derived_root = app.install_location.is_none();
+    if let Some(icon) = &app.display_icon
+        && let Some(parsed) = crate::icon::parse_icon_location(icon)
+        && let Some(dir) = infer_install_dir_from_file(&parsed.path, locations)
+    {
+        extract_clues_from_install_dir(&dir, locations, &mut identity, collect_derived_root);
+    }
+
+    for command_line in [
+        app.uninstall_string.as_deref(),
+        app.quiet_uninstall_string.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(crate::uninstall::UninstallCommand::Exe { program, .. }) =
+            crate::uninstall::parse(command_line)
+            && !is_generic_runner_executable(&program)
+            && let Some(dir) = infer_install_dir_from_file(Path::new(&program), locations)
+        {
+            extract_clues_from_install_dir(&dir, locations, &mut identity, collect_derived_root);
+        }
+    }
+
+    identity
+}
+
+/// Extract product and vendor container clues for a manual name-based scan.
+pub fn extract_name_scan_identity(name: &str) -> AppScanIdentity {
+    let mut identity = AppScanIdentity::default();
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return identity;
+    }
+    add_product_name_variants(&mut identity.product_names, trimmed);
+    if let Some(leading) = leading_vendor_hint(trimmed) {
+        push_unique_ci(&mut identity.vendor_names, leading);
+    }
+    identity
+}
+
+/// Extract product, vendor, install-root, and anchor-path clues from an
+/// interactive target observation (dropped shortcut, file/folder, or picked window).
+pub fn extract_observation_scan_identity(
+    observation: &crate::owner::OwnerObservation,
+    locations: &SystemLocations,
+) -> AppScanIdentity {
+    let mut identity = AppScanIdentity::default();
+    if crate::owner::is_system_host_observation(observation) {
+        return identity;
+    }
+    if let Some(pe) = observation.pe_info() {
+        if let Some(product) = pe.product_name.as_deref() {
+            let trimmed = product.trim();
+            if trimmed.chars().count() >= 3 && !is_global_scan_ignored_name(trimmed) {
+                add_product_name_variants(&mut identity.product_names, trimmed);
+                if let Some(leading) = leading_vendor_hint(trimmed) {
+                    push_unique_ci(&mut identity.vendor_names, leading);
+                }
+            }
+        }
+        if let Some(company) = pe.company_name.as_deref() {
+            add_publisher_vendor_names(&mut identity.vendor_names, company);
+        }
+    }
+
+    if let Some(primary) = observation.primary_path() {
+        let is_dir = matches!(
+            observation,
+            crate::owner::OwnerObservation::Path {
+                directory: true,
+                ..
+            }
+        );
+        if is_dir {
+            extract_clues_from_install_dir(primary, locations, &mut identity, true);
+            if let Ok(normalized) = NormalizedPath::parse(primary)
+                && !normalized.is_filesystem_root()
+                && protected_filesystem_reason(
+                    &normalized,
+                    LeftoverSource::InstallLocation,
+                    locations,
+                )
+                .is_none()
+            {
+                push_unique_anchor(&mut identity.anchor_paths, normalized);
+            }
+            if let Some(leaf) = primary.file_name().and_then(|s| s.to_str())
+                && is_guessable_folder_name(leaf)
+                && !is_global_scan_ignored_name(leaf)
+            {
+                add_product_name_variants(&mut identity.product_names, leaf);
+            }
+        } else {
+            if let Ok(normalized) = NormalizedPath::parse(primary)
+                && !normalized.is_filesystem_root()
+                && protected_filesystem_reason(
+                    &normalized,
+                    LeftoverSource::InstallLocation,
+                    locations,
+                )
+                .is_none()
+            {
+                push_unique_anchor(&mut identity.anchor_paths, normalized);
+            }
+            if let Some(dir) = infer_install_dir_from_file(primary, locations) {
+                extract_clues_from_install_dir(&dir, locations, &mut identity, true);
+                if let Ok(normalized) = NormalizedPath::parse(&dir)
+                    && !normalized.is_filesystem_root()
+                    && protected_filesystem_reason(
+                        &normalized,
+                        LeftoverSource::InstallLocation,
+                        locations,
+                    )
+                    .is_none()
+                {
+                    push_unique_anchor(&mut identity.anchor_paths, normalized);
+                }
+            } else if let Some(parent) = primary.parent()
+                && let Some(parent_name) = parent.file_name().and_then(|s| s.to_str())
+                && is_guessable_folder_name(parent_name)
+                && !is_global_scan_ignored_name(parent_name)
+            {
+                add_product_name_variants(&mut identity.product_names, parent_name);
+            }
+            if let Some(stem) = primary.file_stem().and_then(|s| s.to_str())
+                && is_guessable_folder_name(stem)
+                && !is_global_scan_ignored_name(stem)
+                && !is_generic_runner_executable(&primary.to_string_lossy())
+            {
+                add_product_name_variants(&mut identity.product_names, stem);
+            }
+        }
+    }
+
+    match observation {
+        crate::owner::OwnerObservation::Shortcut { shortcut, .. } => {
+            if let Some(stem) = shortcut.shortcut_path.file_stem().and_then(|s| s.to_str())
+                && is_guessable_folder_name(stem)
+                && !is_global_scan_ignored_name(stem)
+            {
+                add_product_name_variants(&mut identity.product_names, stem);
+                if let Some(leading) = leading_vendor_hint(stem) {
+                    push_unique_ci(&mut identity.vendor_names, leading);
+                }
+            }
+        }
+        crate::owner::OwnerObservation::Window { title, .. } => {
+            if identity.product_names.is_empty()
+                && let Some(prefix) = title
+                    .split(" - ")
+                    .next()
+                    .map(str::trim)
+                    .filter(|name| is_guessable_folder_name(name))
+            {
+                add_product_name_variants(&mut identity.product_names, prefix);
+            }
+        }
+        crate::owner::OwnerObservation::Path { .. } => {}
+    }
+
+    identity
+}
+
+/// Build an initial read-only association scan plan anchored on an interactive
+/// target observation (dropped shortcut, file/folder, or picked window).
+/// Every discovered candidate stays `NeedsReview` so nothing is auto-selected.
+pub fn build_observation_scan_plan(
+    observation: &crate::owner::OwnerObservation,
+    identity: &AppScanIdentity,
+    locations: &SystemLocations,
+) -> (String, String, SnapshotPlan) {
+    let display_name = identity
+        .product_names
+        .first()
+        .cloned()
+        .or_else(|| {
+            observation
+                .primary_path()
+                .and_then(|path| path.file_stem().or_else(|| path.file_name()))
+                .map(|name| name.to_string_lossy().to_string())
+        })
+        .unwrap_or_else(|| "Target".to_string());
+    let app_id = format!("assoc:{}", display_name.to_lowercase());
+    let mut plan = SnapshotPlan {
+        capture_file_descendants: false,
+        capture_registry_descendants: false,
+        ..SnapshotPlan::default()
+    };
+    if crate::owner::is_system_host_observation(observation) {
+        return (app_id, display_name, plan);
+    }
+
+    let mut builder = PlanBuilder::new(&mut plan);
+    if let crate::owner::OwnerObservation::Shortcut { shortcut, .. } = observation {
+        builder.add_path_root(
+            shortcut.shortcut_path.clone(),
+            LeftoverSource::Shortcut,
+            OwnershipEvidence::NameMatch,
+            locations,
+        );
+    }
+    for root in &identity.derived_install_roots {
+        builder.add_path_root(
+            root.clone(),
+            LeftoverSource::InstallLocation,
+            OwnershipEvidence::NameMatch,
+            locations,
+        );
+    }
+    for product in &identity.product_names {
+        let name_plan = build_name_scan_plan(product, locations);
+        for root in name_plan.paths {
+            builder.add_path_root(
+                root.path,
+                root.source,
+                OwnershipEvidence::NameMatch,
+                locations,
+            );
+        }
+        for root in name_plan.registry {
+            builder.add_registry_root(root.key, root.source, OwnershipEvidence::NameMatch);
+        }
+        for root in name_plan.registry_values {
+            builder.add_registry_value_root(
+                root.key,
+                root.name,
+                root.source,
+                OwnershipEvidence::NameMatch,
+            );
+        }
+    }
+    drop(builder);
+    (app_id, display_name, plan)
+}
+
+fn push_unique_anchor(anchors: &mut Vec<NormalizedPath>, candidate: NormalizedPath) {
+    if !anchors
+        .iter()
+        .any(|existing| existing.as_str() == candidate.as_str())
+    {
+        anchors.push(candidate);
+    }
+}
+
+/// One `<Exec>` action parsed from a Windows Task Scheduler XML file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedTaskAction {
+    pub command: String,
+    pub arguments: Option<String>,
+}
+
+/// Read-only `.lnk` shortcut entry discovered under Desktop or Start Menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredShortcut {
+    pub shortcut_path: PathBuf,
+    pub target_path: Option<PathBuf>,
+    pub arguments: Option<String>,
+}
+
+/// Read-only scheduled task XML entry discovered under `System32\Tasks`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredScheduledTask {
+    pub task_path: PathBuf,
+    pub relative_name: String,
+    pub actions: Vec<ParsedTaskAction>,
+}
+
+/// Desktop and Start Menu roots searched (up to 2 levels) for `.lnk` shortcuts.
+pub fn shortcut_discovery_roots(locations: &SystemLocations) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut seen = BTreeSet::new();
+    let candidates = [
+        locations.desktop.clone(),
+        locations.public_desktop.clone(),
+        locations
+            .start_menu
+            .as_ref()
+            .map(|dir| dir.join("Programs")),
+        locations
+            .common_start_menu
+            .as_ref()
+            .map(|dir| dir.join("Programs")),
+    ];
+    for root in candidates.into_iter().flatten() {
+        let key = NormalizedPath::parse(&root)
+            .map(|path| path.as_str().to_string())
+            .unwrap_or_else(|_| root.to_string_lossy().to_lowercase());
+        if seen.insert(key) {
+            roots.push(root);
+        }
+    }
+    roots
+}
+
+/// `%SystemRoot%\System32\Tasks` root searched (up to 2 levels, skipping `Microsoft`).
+pub fn scheduled_tasks_root(locations: &SystemLocations) -> Option<PathBuf> {
+    locations
+        .windows_dir
+        .as_ref()
+        .map(|windows| windows.join("System32").join("Tasks"))
+}
+
+/// Parse `<Command>` and optional `<Arguments>` values from a Windows Task
+/// Scheduler XML payload (handling UTF-16LE/BE with or without BOM and UTF-8).
+pub fn extract_task_exec_commands(raw_bytes: &[u8]) -> Vec<ParsedTaskAction> {
+    let Some(text) = decode_task_xml(raw_bytes) else {
+        return Vec::new();
+    };
+    let lower = text.to_ascii_lowercase();
+    let mut actions = Vec::new();
+    let mut cursor = 0usize;
+    const MAX_ACTIONS: usize = 32;
+    while actions.len() < MAX_ACTIONS {
+        let Some(start_rel) = find_xml_open_tag(&lower[cursor..], "exec") else {
+            break;
+        };
+        let block_start = cursor + start_rel;
+        let Some(end_rel) = lower[block_start..].find("</exec>") else {
+            break;
+        };
+        let block = &text[block_start..block_start + end_rel];
+        let block_lower = &lower[block_start..block_start + end_rel];
+        if let Some(command) = extract_xml_tag_text(block, block_lower, "command") {
+            let trimmed = unescape_xml_entities(command.trim());
+            if !trimmed.is_empty() {
+                let arguments = extract_xml_tag_text(block, block_lower, "arguments")
+                    .map(|args| unescape_xml_entities(args.trim()))
+                    .filter(|args| !args.is_empty());
+                actions.push(ParsedTaskAction {
+                    command: trimmed,
+                    arguments,
+                });
+            }
+        }
+        cursor = block_start + end_rel + "</exec>".len();
+    }
+    actions
+}
+
+fn decode_task_xml(raw: &[u8]) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.starts_with(&[0xFF, 0xFE]) {
+        return decode_utf16(&raw[2..], true);
+    }
+    if raw.starts_with(&[0xFE, 0xFF]) {
+        return decode_utf16(&raw[2..], false);
+    }
+    if raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return Some(String::from_utf8_lossy(&raw[3..]).into_owned());
+    }
+    // Windows Task Scheduler XML is often UTF-16LE without BOM; detect NUL interleaving.
+    let sample_len = raw.len().min(64);
+    let odd_nulls = raw[..sample_len]
+        .iter()
+        .skip(1)
+        .step_by(2)
+        .filter(|&&b| b == 0)
+        .count();
+    let even_nulls = raw[..sample_len]
+        .iter()
+        .step_by(2)
+        .filter(|&&b| b == 0)
+        .count();
+    if sample_len >= 8 && odd_nulls >= sample_len / 4 && even_nulls == 0 {
+        return decode_utf16(raw, true);
+    }
+    if sample_len >= 8 && even_nulls >= sample_len / 4 && odd_nulls == 0 {
+        return decode_utf16(raw, false);
+    }
+    Some(String::from_utf8_lossy(raw).into_owned())
+}
+
+fn decode_utf16(bytes: &[u8], little_endian: bool) -> Option<String> {
+    let mut units = Vec::with_capacity(bytes.len() / 2);
+    for &[lo, hi] in bytes.as_chunks::<2>().0 {
+        let unit = if little_endian {
+            u16::from_le_bytes([lo, hi])
+        } else {
+            u16::from_be_bytes([lo, hi])
+        };
+        units.push(unit);
+    }
+    Some(String::from_utf16_lossy(&units))
+}
+
+fn find_xml_open_tag(haystack_lower: &str, tag: &str) -> Option<usize> {
+    let pattern = format!("<{tag}");
+    let mut offset = 0usize;
+    while let Some(pos) = haystack_lower[offset..].find(&pattern) {
+        let start = offset + pos;
+        let after_name = start + pattern.len();
+        let next_byte = haystack_lower.as_bytes().get(after_name).copied();
+        if matches!(next_byte, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n')) {
+            let close = haystack_lower[after_name..].find('>')?;
+            return Some(after_name + close + 1);
+        }
+        offset = after_name;
+    }
+    None
+}
+
+fn extract_xml_tag_text<'a>(block: &'a str, block_lower: &str, tag: &str) -> Option<&'a str> {
+    let start = find_xml_open_tag(block_lower, tag)?;
+    let end_tag = format!("</{tag}>");
+    let end_rel = block_lower[start..].find(&end_tag)?;
+    Some(&block[start..start + end_rel])
+}
+
+fn unescape_xml_entities(input: &str) -> String {
+    input
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+/// Whether a parsed task action points at any normalized anchor path.
+pub fn task_action_references_anchors(
+    action: &ParsedTaskAction,
+    anchors: &[NormalizedPath],
+    locations: &SystemLocations,
+) -> bool {
+    if anchors.is_empty() {
+        return false;
+    }
+    let expanded_cmd = expand_location_vars(&action.command, locations);
+    let cleaned_cmd = expanded_cmd.trim().trim_matches('"');
+    if let Ok(cmd_norm) = NormalizedPath::parse(Path::new(cleaned_cmd))
+        && anchors
+            .iter()
+            .any(|anchor| anchor.is_same_or_ancestor_of(&cmd_norm))
+    {
+        return true;
+    }
+    if let Some(args) = &action.arguments {
+        let expanded_args = expand_location_vars(args, locations).to_lowercase();
+        for anchor in anchors {
+            let anchor_str = anchor.as_str().trim_end_matches('\\');
+            if anchor_str.len() > 3 && expanded_args.contains(anchor_str) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn expand_location_vars(raw: &str, locations: &SystemLocations) -> String {
+    let mut out = raw.to_string();
+    let pairs: [(&str, Option<&PathBuf>); 7] = [
+        ("%programfiles%", locations.program_files.as_ref()),
+        ("%programfiles(x86)%", locations.program_files_x86.as_ref()),
+        ("%programdata%", locations.program_data.as_ref()),
+        ("%localappdata%", locations.local_app_data.as_ref()),
+        ("%appdata%", locations.roaming_app_data.as_ref()),
+        ("%userprofile%", locations.user_profile.as_ref()),
+        ("%systemroot%", locations.windows_dir.as_ref()),
+    ];
+    for (needle, value) in pairs {
+        let Some(path) = value else {
+            continue;
+        };
+        let replacement = path.to_string_lossy();
+        loop {
+            let lower = out.to_ascii_lowercase();
+            let Some(pos) = lower.find(needle) else {
+                break;
+            };
+            out.replace_range(pos..pos + needle.len(), &replacement);
+        }
+    }
+    // Also expand %windir% alias if present.
+    if let Some(windows) = locations.windows_dir.as_ref() {
+        let replacement = windows.to_string_lossy();
+        loop {
+            let lower = out.to_ascii_lowercase();
+            let Some(pos) = lower.find("%windir%") else {
+                break;
+            };
+            out.replace_range(pos..pos + "%windir%".len(), &replacement);
+        }
+    }
+    out
+}
+
+/// Add discovered `.lnk` shortcuts matching the identity or anchor paths into
+/// the snapshot plan. Shortcuts whose target lives inside an anchor path get
+/// `VerifiedAssociation` when `allow_verified` is true.
+pub fn extend_plan_with_discovered_shortcuts(
+    plan: &mut SnapshotPlan,
+    shortcuts: &[DiscoveredShortcut],
+    identity: &AppScanIdentity,
+    allow_verified: bool,
+    locations: &SystemLocations,
+) {
+    let mut builder = PlanBuilder::new(plan);
+    for shortcut in shortcuts {
+        let target_matches_anchor = shortcut
+            .target_path
+            .as_deref()
+            .and_then(|target| NormalizedPath::parse(target).ok())
+            .is_some_and(|norm| {
+                identity
+                    .anchor_paths
+                    .iter()
+                    .any(|anchor| anchor.is_same_or_ancestor_of(&norm))
+            });
+        let args_match_anchor = shortcut.arguments.as_deref().is_some_and(|args| {
+            let lower = args.to_lowercase();
+            identity.anchor_paths.iter().any(|anchor| {
+                let s = anchor.as_str().trim_end_matches('\\');
+                s.len() > 3 && lower.contains(s)
+            })
+        });
+        if target_matches_anchor || args_match_anchor {
+            let evidence = if allow_verified {
+                OwnershipEvidence::VerifiedAssociation
+            } else {
+                OwnershipEvidence::NameMatch
+            };
+            builder.add_path_root(
+                shortcut.shortcut_path.clone(),
+                LeftoverSource::Shortcut,
+                evidence,
+                locations,
+            );
+            continue;
+        }
+        let stem_matches = shortcut
+            .shortcut_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|stem| matches_product_name(stem, identity, false));
+        let target_name_matches = shortcut
+            .target_path
+            .as_deref()
+            .and_then(|target| target.file_stem().and_then(|s| s.to_str()))
+            .is_some_and(|stem| {
+                !is_generic_runner_executable(&format!("{stem}.exe"))
+                    && matches_product_name(stem, identity, false)
+            });
+        if stem_matches || target_name_matches {
+            builder.add_path_root(
+                shortcut.shortcut_path.clone(),
+                LeftoverSource::Shortcut,
+                OwnershipEvidence::NameMatch,
+                locations,
+            );
+        }
+    }
+}
+
+/// Add discovered `System32\Tasks` entries matching anchor paths or identity
+/// names into the snapshot plan (always skipping `Microsoft` subtree).
+pub fn extend_plan_with_discovered_tasks(
+    plan: &mut SnapshotPlan,
+    tasks: &[DiscoveredScheduledTask],
+    identity: &AppScanIdentity,
+    allow_verified: bool,
+    locations: &SystemLocations,
+) {
+    let mut builder = PlanBuilder::new(plan);
+    for task in tasks {
+        if task
+            .relative_name
+            .split('\\')
+            .next()
+            .is_some_and(|first| first.eq_ignore_ascii_case("microsoft"))
+        {
+            continue;
+        }
+        let action_matches_anchor = task.actions.iter().any(|action| {
+            task_action_references_anchors(action, &identity.anchor_paths, locations)
+        });
+        if action_matches_anchor {
+            let evidence = if allow_verified {
+                OwnershipEvidence::VerifiedAssociation
+            } else {
+                OwnershipEvidence::NameMatch
+            };
+            builder.add_path_root(
+                task.task_path.clone(),
+                LeftoverSource::ScheduledTask,
+                evidence,
+                locations,
+            );
+            continue;
+        }
+        let segments: Vec<&str> = task
+            .relative_name
+            .split('\\')
+            .filter(|s| !s.is_empty())
+            .collect();
+        let name_matches = match segments.as_slice() {
+            [leaf] => matches_product_name(leaf, identity, false),
+            [container, leaf, ..] => {
+                let in_vendor = matches_vendor_name(container, identity);
+                matches_product_name(container, identity, false)
+                    || matches_product_name(leaf, identity, in_vendor)
+            }
+            [] => false,
+        };
+        if name_matches {
+            builder.add_path_root(
+                task.task_path.clone(),
+                LeftoverSource::ScheduledTask,
+                OwnershipEvidence::NameMatch,
+                locations,
+            );
+        }
+    }
+}
+
 /// Build the file and registry roots worth observing before and after uninstalling.
 pub fn build_snapshot_plan(app: &InstalledApp, locations: &SystemLocations) -> SnapshotPlan {
     let mut plan = SnapshotPlan::default();
+    let identity = extract_app_scan_identity(app, locations);
 
     if let Some(path) = &app.install_location {
         add_path_root(
@@ -400,6 +1068,16 @@ pub fn build_snapshot_plan(app: &InstalledApp, locations: &SystemLocations) -> S
             OwnershipEvidence::RegisteredInstallLocation,
             locations,
         );
+    } else {
+        for derived in &identity.derived_install_roots {
+            add_path_root(
+                &mut plan,
+                derived.clone(),
+                LeftoverSource::InstallLocation,
+                OwnershipEvidence::NameMatch,
+                locations,
+            );
+        }
     }
 
     match &app.source {
@@ -438,10 +1116,12 @@ pub fn build_snapshot_plan(app: &InstalledApp, locations: &SystemLocations) -> S
         AppSource::Appx { .. } => {}
     }
 
-    add_name_match_roots(&mut plan, &app.name, locations);
-    add_name_match_shortcuts(&mut plan, &app.name, locations);
-    add_name_match_registry_roots(&mut plan, &app.name);
-    add_name_match_scheduled_task(&mut plan, &app.name, locations);
+    for name in &identity.product_names {
+        add_name_match_roots(&mut plan, name, locations);
+        add_name_match_shortcuts(&mut plan, name, locations);
+        add_name_match_registry_roots(&mut plan, name);
+        add_name_match_scheduled_task(&mut plan, name, locations);
+    }
 
     plan
 }
@@ -451,6 +1131,7 @@ pub fn build_snapshot_plan(app: &InstalledApp, locations: &SystemLocations) -> S
 /// Every candidate is a name match and therefore requires explicit review.
 pub fn build_name_scan_plan(name: &str, locations: &SystemLocations) -> SnapshotPlan {
     let mut plan = SnapshotPlan {
+        capture_file_descendants: false,
         capture_registry_descendants: false,
         ..SnapshotPlan::default()
     };
@@ -475,6 +1156,7 @@ pub fn build_registry_scan_plan(
     locations: &SystemLocations,
 ) -> SnapshotPlan {
     let mut plan = SnapshotPlan {
+        capture_file_descendants: false,
         capture_registry_descendants: false,
         ..SnapshotPlan::default()
     };
@@ -558,6 +1240,7 @@ pub fn build_global_scan_plan(
     locations: &SystemLocations,
 ) -> SnapshotPlan {
     let mut plan = SnapshotPlan {
+        capture_file_descendants: false,
         capture_registry_descendants: false,
         ..SnapshotPlan::default()
     };
@@ -578,6 +1261,62 @@ pub fn build_global_scan_plan(
     plan
 }
 
+/// Build a lightweight snapshot plan targeting only the given preview items so
+/// a cached or stale review can verify whether selected targets still exist
+/// without re-scanning unrelated directories or registry trees.
+pub fn build_verification_plan(
+    items: &[crate::leftover_preview::LeftoverPreviewItem],
+) -> SnapshotPlan {
+    let mut plan = SnapshotPlan {
+        capture_file_descendants: false,
+        capture_registry_descendants: false,
+        ..SnapshotPlan::default()
+    };
+    let mut seen_paths = BTreeSet::new();
+    let mut seen_keys = HashSet::new();
+    let mut seen_values = HashSet::new();
+    for item in items {
+        match &item.target {
+            LeftoverTarget::FileSystem(path) => {
+                if let Ok(normalized_path) = NormalizedPath::parse(path)
+                    && seen_paths.insert(normalized_path.as_str().to_string())
+                {
+                    plan.paths.push(PathSnapshotRoot {
+                        path: path.clone(),
+                        normalized_path,
+                        source: item.source,
+                        ownership: item.ownership,
+                    });
+                }
+            }
+            LeftoverTarget::RegistryKey(key) => {
+                if let Some(key_id) = key.key_id()
+                    && seen_keys.insert(key_id)
+                {
+                    plan.registry.push(RegistrySnapshotRoot {
+                        key: key.clone(),
+                        source: item.source,
+                        ownership: item.ownership,
+                    });
+                }
+            }
+            LeftoverTarget::RegistryValue { key, name } => {
+                if let Some(key_id) = key.key_id()
+                    && seen_values.insert(format!("{key_id}\0{}", name.to_lowercase()))
+                {
+                    plan.registry_values.push(RegistryValueSnapshotRoot {
+                        key: key.clone(),
+                        name: name.clone(),
+                        source: item.source,
+                        ownership: item.ownership,
+                    });
+                }
+            }
+        }
+    }
+    plan
+}
+
 /// Build the lowercase text terms used for bounded registry discovery.
 pub fn scan_search_terms(names: &[String], plan: &SnapshotPlan) -> Vec<String> {
     let mut terms = name_search_terms(names, true);
@@ -590,6 +1329,14 @@ pub fn scan_search_terms(names: &[String], plan: &SnapshotPlan) -> Vec<String> {
     terms.into_iter().collect()
 }
 
+/// Build registry discovery terms from an extracted app identity and plan.
+pub fn scan_search_terms_for_identity(
+    identity: &AppScanIdentity,
+    plan: &SnapshotPlan,
+) -> Vec<String> {
+    scan_search_terms(&identity.product_names, plan)
+}
+
 /// Build registry discovery terms for a global scan.
 ///
 /// A global scan receives many unrelated folder names at once. Splitting those
@@ -600,7 +1347,10 @@ pub fn scan_search_terms(names: &[String], plan: &SnapshotPlan) -> Vec<String> {
 /// Global discovery therefore searches by the full discovered name and its
 /// compact form, while exact-name scans keep token expansion and paths.
 pub fn scan_global_search_terms(names: &[String]) -> Vec<String> {
-    name_search_terms(names, false).into_iter().collect()
+    name_search_terms(names, false)
+        .into_iter()
+        .filter(|term| compact_name(term).chars().count() >= 4)
+        .collect()
 }
 
 fn name_search_terms(names: &[String], include_tokens: bool) -> BTreeSet<String> {
@@ -611,23 +1361,842 @@ fn name_search_terms(names: &[String], include_tokens: bool) -> BTreeSet<String>
             continue;
         }
         let tokens = name_tokens(name);
-        if tokens.is_empty() {
+        let compact = compact_name(name);
+        let has_alpha = compact.chars().any(char::is_alphabetic);
+        if tokens.is_empty() && !(has_alpha && compact.chars().count() >= 4) {
             continue;
         }
         terms.insert(name.to_lowercase());
-        let compact = compact_name(name);
         if compact.chars().count() >= 3 {
             terms.insert(compact);
         }
+        for variant in numeral_swapped_variants(name) {
+            terms.insert(variant.to_lowercase());
+            let variant_compact = compact_name(&variant);
+            if variant_compact.chars().count() >= 3 {
+                terms.insert(variant_compact);
+            }
+        }
         if include_tokens {
-            terms.extend(
-                tokens
-                    .into_iter()
-                    .filter(|token| token.chars().count() >= 3),
-            );
+            terms.extend(tokens.into_iter().filter(|token| {
+                token.chars().count() >= 3 && !token.chars().all(|ch| ch.is_ascii_digit())
+            }));
         }
     }
     terms
+}
+
+/// Whether a discovered directory or registry key name matches one of the
+/// identity's product names after normalization.
+///
+/// When `in_vendor_container` is `true`, the candidate lives directly beneath a
+/// matched vendor container (depth 2), so stripping the leading vendor prefix
+/// from the product name is also permitted.
+pub fn matches_product_name(
+    candidate: &str,
+    identity: &AppScanIdentity,
+    in_vendor_container: bool,
+) -> bool {
+    let candidate = candidate.trim();
+    if !is_guessable_folder_name(candidate) || is_global_scan_ignored_name(candidate) {
+        return false;
+    }
+    let cand_tokens = canonical_tokens(candidate);
+    let cand_compact: String = cand_tokens.concat();
+    if cand_compact.chars().count() < 3 || !cand_compact.chars().any(char::is_alphabetic) {
+        return false;
+    }
+
+    for product in &identity.product_names {
+        let prod_tokens = canonical_tokens(product);
+        if matches_canonical_product(&cand_tokens, &cand_compact, &prod_tokens) {
+            return true;
+        }
+        if in_vendor_container {
+            for vendor in &identity.vendor_names {
+                let vend_tokens = raw_alnum_tokens(vendor);
+                if !vend_tokens.is_empty()
+                    && prod_tokens.len() > vend_tokens.len()
+                    && prod_tokens[..vend_tokens.len()] == vend_tokens[..]
+                {
+                    let without_vendor = &prod_tokens[vend_tokens.len()..];
+                    if matches_vendor_scoped_product(&cand_tokens, &cand_compact, without_vendor) {
+                        return true;
+                    }
+                }
+            }
+            if let Some(base_tokens) = strip_trailing_numeral_token(&prod_tokens)
+                && has_distinctive_base_token(base_tokens)
+                && matches_canonical_product(&cand_tokens, &cand_compact, base_tokens)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether a top-level folder or `Software` key name looks like a vendor
+/// container belonging to the identity. Matching a vendor container only
+/// authorizes inspecting its direct children (depth 2); it never marks the
+/// container itself for cleanup.
+pub fn matches_vendor_name(candidate: &str, identity: &AppScanIdentity) -> bool {
+    let candidate = candidate.trim();
+    if !is_safe_single_segment(candidate) || is_system_only_container(candidate) {
+        return false;
+    }
+    let cand_tokens = raw_alnum_tokens(candidate);
+    let cand_compact: String = cand_tokens.concat();
+    if cand_compact.chars().count() < 3 || !cand_compact.chars().any(char::is_alphabetic) {
+        return false;
+    }
+    if is_generic_name_token(&cand_compact) {
+        return false;
+    }
+
+    for vendor in &identity.vendor_names {
+        let vend_tokens = raw_alnum_tokens(vendor);
+        let vend_compact: String = vend_tokens.concat();
+        if vend_compact.chars().count() < 3 {
+            continue;
+        }
+        if cand_compact == vend_compact {
+            return true;
+        }
+        if !cand_tokens.is_empty()
+            && vend_tokens.len() >= cand_tokens.len()
+            && vend_tokens[..cand_tokens.len()] == cand_tokens[..]
+        {
+            return true;
+        }
+        if cand_compact.chars().count() >= 4
+            && vend_compact.chars().count() >= 4
+            && (vend_compact.starts_with(&cand_compact) || cand_compact.starts_with(&vend_compact))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a top-level folder under an allow-listed root should be skipped when
+/// enumerating depth-2 candidate containers for a targeted scan.
+pub fn is_filesystem_container_ignored(name: &str, identity: &AppScanIdentity) -> bool {
+    let trimmed = name.trim();
+    if !is_safe_single_segment(trimmed) || is_system_only_container(trimmed) {
+        return true;
+    }
+    if trimmed.eq_ignore_ascii_case("microsoft") {
+        return !matches_vendor_name(trimmed, identity);
+    }
+    is_global_scan_ignored_name(trimmed)
+}
+
+/// Whether a top-level subkey under `HKCU\Software` or `HKLM\Software` should
+/// be skipped during bounded 1–2 level software key discovery.
+pub fn is_software_container_ignored(name: &str, identity: &AppScanIdentity) -> bool {
+    let trimmed = name.trim();
+    if !is_safe_single_segment(trimmed) {
+        return true;
+    }
+    let lower = trimmed.to_lowercase();
+    if matches!(
+        lower.as_str(),
+        "classes"
+            | "clients"
+            | "odbc"
+            | "policies"
+            | "registeredapplications"
+            | "wow6432node"
+            | "windows"
+            | "windows nt"
+            | "unis"
+    ) {
+        return true;
+    }
+    if lower == "microsoft" {
+        return !matches_vendor_name(trimmed, identity);
+    }
+    is_global_scan_ignored_name(trimmed)
+}
+
+fn is_safe_single_segment(name: &str) -> bool {
+    !name.is_empty() && !matches!(name, "." | "..") && !name.contains(['\\', '/', '\0', ':'])
+}
+
+/// Whether a depth-2 subkey inside `Software\Microsoft` must never be probed.
+pub fn is_protected_microsoft_software_child(name: &str) -> bool {
+    let lower = name.trim().to_lowercase();
+    matches!(
+        lower.as_str(),
+        "windows"
+            | "windows nt"
+            | "windows defender"
+            | "windowsupdate"
+            | "windows security"
+            | "policies"
+            | "cryptography"
+            | "systemcertificates"
+            | "enterprisecertificates"
+            | "protectedstorage"
+            | "internet explorer"
+            | "netframework"
+            | "ole"
+            | "rpc"
+            | "wbem"
+    )
+}
+
+/// Add discovered filesystem directories safely into a snapshot plan, respecting
+/// protected paths and ancestor/descendant deduplication.
+pub fn extend_plan_with_discovered_paths(
+    plan: &mut SnapshotPlan,
+    paths: &[(PathBuf, LeftoverSource)],
+    ownership: OwnershipEvidence,
+    locations: &SystemLocations,
+) {
+    let mut builder = PlanBuilder::new(plan);
+    for (path, source) in paths {
+        builder.add_path_root(path.clone(), *source, ownership, locations);
+    }
+}
+
+/// Add discovered `Software` registry keys safely into a snapshot plan.
+pub fn extend_plan_with_discovered_software_keys(
+    plan: &mut SnapshotPlan,
+    keys: &[RegistryKeyRef],
+    ownership: OwnershipEvidence,
+) {
+    let mut builder = PlanBuilder::new(plan);
+    for key in keys {
+        let Some(normalized) = key.normalized_path() else {
+            continue;
+        };
+        if normalized.split('\\').count() < 2
+            || is_protected_registry_path(&normalized)
+            || !is_app_software_key(&normalized)
+        {
+            continue;
+        }
+        builder.add_registry_root(key.clone(), LeftoverSource::SoftwareRegistryKey, ownership);
+    }
+}
+
+/// Filesystem roots scanned for a targeted single-app or manual-name scan,
+/// tagged with the corresponding [`LeftoverSource`].
+pub fn targeted_discovery_roots(locations: &SystemLocations) -> Vec<(PathBuf, LeftoverSource)> {
+    let mut roots = Vec::new();
+    let mut seen = BTreeSet::new();
+    let candidates = [
+        (
+            locations.program_files.clone(),
+            LeftoverSource::InstallLocation,
+        ),
+        (
+            locations.program_files_x86.clone(),
+            LeftoverSource::InstallLocation,
+        ),
+        (
+            locations
+                .local_app_data
+                .as_ref()
+                .map(|dir| dir.join("Programs")),
+            LeftoverSource::InstallLocation,
+        ),
+        (
+            locations.program_data.clone(),
+            LeftoverSource::ApplicationData,
+        ),
+        (
+            locations.local_app_data.clone(),
+            LeftoverSource::ApplicationData,
+        ),
+        (
+            locations.roaming_app_data.clone(),
+            LeftoverSource::ApplicationData,
+        ),
+    ];
+    for (maybe_root, source) in candidates {
+        let Some(root) = maybe_root else {
+            continue;
+        };
+        let key = NormalizedPath::parse(&root)
+            .map(|p| p.as_str().to_string())
+            .unwrap_or_else(|_| root.to_string_lossy().to_lowercase());
+        if seen.insert(key) {
+            roots.push((root, source));
+        }
+    }
+    roots
+}
+
+fn push_unique_ci(values: &mut Vec<String>, candidate: String) {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if values
+        .iter()
+        .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+    {
+        return;
+    }
+    values.push(trimmed.to_string());
+}
+
+fn add_product_name_variants(product_names: &mut Vec<String>, raw: &str) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    push_unique_ci(product_names, trimmed.to_string());
+    if let Some(stripped) = strip_version_and_arch_suffix(trimmed) {
+        let compact = compact_name(&stripped);
+        if compact.chars().count() >= 4 && compact.chars().any(char::is_alphabetic) {
+            push_unique_ci(product_names, stripped);
+        }
+    }
+}
+
+fn strip_version_and_arch_suffix(name: &str) -> Option<String> {
+    let mut current = name.trim().to_string();
+    loop {
+        let trimmed = current.trim_end();
+        let next = if let Some(open) = trimmed.rfind('(') {
+            if trimmed.ends_with(')') {
+                let inner = trimmed[open + 1..trimmed.len() - 1].trim().to_lowercase();
+                if matches!(
+                    inner.as_str(),
+                    "x64" | "x86" | "64-bit" | "32-bit" | "arm64" | "win64" | "win32"
+                ) {
+                    Some(trimmed[..open].trim_end().to_string())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(updated) = next {
+            current = updated;
+            continue;
+        }
+        let mut parts: Vec<&str> = trimmed.split_whitespace().collect();
+        if parts.len() >= 2
+            && let Some(last) = parts.last()
+            && is_dotted_or_prefixed_version(last)
+        {
+            parts.pop();
+            current = parts.join(" ");
+            continue;
+        }
+        break;
+    }
+    let final_name = current.trim().to_string();
+    (!final_name.is_empty() && !final_name.eq_ignore_ascii_case(name.trim())).then_some(final_name)
+}
+
+fn is_dotted_or_prefixed_version(token: &str) -> bool {
+    let token = token.trim_matches(|ch: char| ch == '(' || ch == ')' || ch == '-');
+    let without_v = token
+        .strip_prefix('v')
+        .or_else(|| token.strip_prefix('V'))
+        .unwrap_or(token);
+    let has_v_prefix = without_v.len() < token.len();
+    let has_dot = without_v.contains('.');
+    if !has_dot && !has_v_prefix {
+        return false;
+    }
+    !without_v.is_empty()
+        && without_v
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_digit())
+        && without_v.chars().all(|ch| ch.is_ascii_digit() || ch == '.')
+}
+
+fn leading_vendor_hint(name: &str) -> Option<String> {
+    let mut parts = name.split_whitespace();
+    let first = parts.next()?.trim_matches(|ch: char| !ch.is_alphanumeric());
+    let _second = parts.next()?;
+    let lower = first.to_lowercase();
+    if first.chars().count() < 3
+        || !first.chars().any(char::is_alphabetic)
+        || is_generic_name_token(&lower)
+        || is_global_scan_ignored_name(first)
+    {
+        return None;
+    }
+    Some(first.to_string())
+}
+
+fn add_publisher_vendor_names(vendor_names: &mut Vec<String>, publisher: &str) {
+    let cleaned = clean_publisher_name(publisher);
+    if cleaned.is_empty() {
+        return;
+    }
+    if cleaned.chars().count() >= 3 && !is_generic_name_token(&cleaned.to_lowercase()) {
+        push_unique_ci(vendor_names, cleaned.clone());
+    }
+    let words: Vec<&str> = cleaned.split_whitespace().collect();
+    if words.len() >= 2
+        && let Some(first) = words.first()
+        && first.chars().count() >= 3
+        && first.chars().any(char::is_alphabetic)
+        && !is_generic_name_token(&first.to_lowercase())
+    {
+        push_unique_ci(vendor_names, (*first).to_string());
+    }
+}
+
+fn clean_publisher_name(publisher: &str) -> String {
+    let mut words: Vec<String> = publisher
+        .split(|ch: char| ch.is_whitespace() || matches!(ch, ',' | ';' | '|'))
+        .map(|part| part.trim_matches(|ch: char| ch == '.' || ch == '-'))
+        .filter(|part| !part.is_empty())
+        .map(str::to_string)
+        .collect();
+    while words.len() > 1 {
+        let last = words
+            .last()
+            .map(|word| word.to_lowercase())
+            .unwrap_or_default();
+        if is_corporate_suffix(&last) {
+            words.pop();
+        } else {
+            break;
+        }
+    }
+    words.join(" ")
+}
+
+fn is_corporate_suffix(token: &str) -> bool {
+    matches!(
+        token,
+        "inc"
+            | "incorporated"
+            | "corp"
+            | "corporation"
+            | "co"
+            | "company"
+            | "ltd"
+            | "limited"
+            | "llc"
+            | "llp"
+            | "gmbh"
+            | "plc"
+            | "ag"
+            | "sa"
+            | "sas"
+            | "srl"
+            | "sro"
+            | "bv"
+            | "nv"
+            | "pty"
+            | "kk"
+            | "ab"
+            | "oy"
+            | "computer"
+            | "computers"
+            | "technologies"
+            | "technology"
+            | "tech"
+            | "software"
+            | "systems"
+            | "electronics"
+            | "electronic"
+            | "semiconductor"
+            | "international"
+            | "group"
+            | "holdings"
+            | "foundation"
+            | "labs"
+            | "lab"
+            | "studio"
+            | "studios"
+            | "interactive"
+            | "entertainment"
+            | "digital"
+            | "memory"
+            | "solutions"
+            | "networks"
+    )
+}
+
+fn is_generic_runner_executable(program: &str) -> bool {
+    let file_name = program.rsplit(['\\', '/']).next().unwrap_or(program);
+    let stem = file_name
+        .strip_suffix(".exe")
+        .or_else(|| file_name.strip_suffix(".EXE"))
+        .unwrap_or(file_name)
+        .to_lowercase();
+    matches!(
+        stem.as_str(),
+        "msiexec"
+            | "rundll32"
+            | "cmd"
+            | "powershell"
+            | "pwsh"
+            | "explorer"
+            | "wscript"
+            | "cscript"
+            | "regsvr32"
+            | "schtasks"
+            | "sc"
+    )
+}
+
+fn infer_install_dir_from_file(file: &Path, locations: &SystemLocations) -> Option<PathBuf> {
+    let mut dir = file.parent()?.to_path_buf();
+    let normalized = NormalizedPath::parse(&dir).ok()?;
+    if !is_allowed_install_descendant(&dir, &normalized, locations) {
+        return None;
+    }
+    if let Some(leaf) = dir.file_name().and_then(|name| name.to_str())
+        && matches!(
+            leaf.to_lowercase().as_str(),
+            "bin" | "uninstall" | "uninst" | "setup" | "installer"
+        )
+        && let Some(parent) = dir.parent()
+        && let Ok(parent_norm) = NormalizedPath::parse(parent)
+        && is_allowed_install_descendant(parent, &parent_norm, locations)
+    {
+        dir = parent.to_path_buf();
+    }
+    Some(dir)
+}
+
+fn is_allowed_install_descendant(
+    dir: &Path,
+    path: &NormalizedPath,
+    locations: &SystemLocations,
+) -> bool {
+    if protected_filesystem_reason(path, LeftoverSource::InstallLocation, locations).is_some() {
+        return false;
+    }
+    let Some(relative) = relative_components_under_install_roots(dir, path, locations) else {
+        return false;
+    };
+    let Some(first) = relative.first() else {
+        return false;
+    };
+    !is_excluded_derived_install_container(first)
+}
+
+fn is_excluded_derived_install_container(first_component: &str) -> bool {
+    matches!(
+        first_component.to_lowercase().as_str(),
+        "common files"
+            | "installshield installation information"
+            | "package cache"
+            | "windowsapps"
+            | "modifiablewindowsapps"
+            | "windows"
+            | "windows nt"
+            | "windows defender"
+            | "microsoft"
+            | "unis"
+            | "temp"
+            | "tmp"
+    )
+}
+
+fn relative_components_under_install_roots(
+    dir: &Path,
+    path: &NormalizedPath,
+    locations: &SystemLocations,
+) -> Option<Vec<String>> {
+    let install_roots = [
+        locations.program_files.clone(),
+        locations.program_files_x86.clone(),
+        locations
+            .local_app_data
+            .as_ref()
+            .map(|dir| dir.join("Programs")),
+    ];
+    for root in install_roots.into_iter().flatten() {
+        let Ok(root_norm) = NormalizedPath::parse(&root) else {
+            continue;
+        };
+        if !root_norm.is_strict_ancestor_of(path) {
+            continue;
+        }
+        let prefix = format!("{}\\", root_norm.as_str().trim_end_matches('\\'));
+        if let Some(rest) = path.as_str().strip_prefix(&prefix) {
+            let count = rest.split('\\').filter(|part| !part.is_empty()).count();
+            if count == 0 {
+                continue;
+            }
+            let normal_parts: Vec<String> = dir
+                .components()
+                .filter_map(|component| match component {
+                    std::path::Component::Normal(part) => part.to_str().map(str::to_string),
+                    _ => None,
+                })
+                .collect();
+            if normal_parts.len() >= count {
+                return Some(normal_parts[normal_parts.len() - count..].to_vec());
+            }
+            return Some(
+                rest.split('\\')
+                    .filter(|part| !part.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+            );
+        }
+    }
+    None
+}
+
+fn extract_clues_from_install_dir(
+    dir: &Path,
+    locations: &SystemLocations,
+    identity: &mut AppScanIdentity,
+    record_derived_root: bool,
+) {
+    let Ok(normalized) = NormalizedPath::parse(dir) else {
+        return;
+    };
+    if normalized.is_filesystem_root()
+        || protected_filesystem_reason(&normalized, LeftoverSource::InstallLocation, locations)
+            .is_some()
+    {
+        return;
+    }
+    if record_derived_root
+        && is_allowed_install_descendant(dir, &normalized, locations)
+        && !identity.derived_install_roots.iter().any(|existing| {
+            NormalizedPath::parse(existing).is_ok_and(|existing_norm| existing_norm == normalized)
+        })
+    {
+        identity.derived_install_roots.push(dir.to_path_buf());
+    }
+
+    if let Some(rel) = relative_components_under_install_roots(dir, &normalized, locations) {
+        if rel.len() == 1 {
+            if is_guessable_folder_name(&rel[0]) && !is_global_scan_ignored_name(&rel[0]) {
+                add_product_name_variants(&mut identity.product_names, &rel[0]);
+            }
+        } else if rel.len() >= 2 {
+            if is_guessable_folder_name(&rel[0]) && !is_excluded_derived_install_container(&rel[0])
+            {
+                push_unique_ci(&mut identity.vendor_names, rel[0].clone());
+            }
+            if is_guessable_folder_name(&rel[1]) && !is_global_scan_ignored_name(&rel[1]) {
+                add_product_name_variants(&mut identity.product_names, &rel[1]);
+            }
+        }
+        return;
+    }
+
+    if let Some(leaf) = dir.file_name().and_then(|name| name.to_str())
+        && is_guessable_folder_name(leaf)
+        && !is_global_scan_ignored_name(leaf)
+    {
+        add_product_name_variants(&mut identity.product_names, leaf);
+    }
+}
+
+fn raw_alnum_tokens(value: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut prev_is_digit: Option<bool> = None;
+
+    for ch in value.chars() {
+        if ch.is_alphanumeric() {
+            let is_digit = ch.is_ascii_digit();
+            if let Some(prev) = prev_is_digit
+                && prev != is_digit
+                && !current.is_empty()
+            {
+                tokens.push(std::mem::take(&mut current));
+            }
+            for lower in ch.to_lowercase() {
+                current.push(lower);
+            }
+            prev_is_digit = Some(is_digit);
+        } else {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+            prev_is_digit = None;
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn canonical_tokens(value: &str) -> Vec<String> {
+    let mut tokens = raw_alnum_tokens(value);
+    let len = tokens.len();
+    if len >= 2
+        && !tokens[len - 2].chars().all(|ch| ch.is_ascii_digit())
+        && let Some(arabic) = roman_to_arabic(&tokens[len - 1])
+    {
+        tokens[len - 1] = arabic.to_string();
+    }
+    tokens
+}
+
+fn roman_to_arabic(token: &str) -> Option<&'static str> {
+    match token {
+        "i" => Some("1"),
+        "ii" => Some("2"),
+        "iii" => Some("3"),
+        "iv" => Some("4"),
+        "v" => Some("5"),
+        "vi" => Some("6"),
+        "vii" => Some("7"),
+        "viii" => Some("8"),
+        "ix" => Some("9"),
+        "x" => Some("10"),
+        _ => None,
+    }
+}
+
+fn arabic_to_roman(token: &str) -> Option<&'static str> {
+    match token {
+        "1" => Some("i"),
+        "2" => Some("ii"),
+        "3" => Some("iii"),
+        "4" => Some("iv"),
+        "5" => Some("v"),
+        "6" => Some("vi"),
+        "7" => Some("vii"),
+        "8" => Some("viii"),
+        "9" => Some("ix"),
+        "10" => Some("x"),
+        _ => None,
+    }
+}
+
+fn numeral_swapped_variants(name: &str) -> Vec<String> {
+    let tokens = raw_alnum_tokens(name);
+    if tokens.len() < 2 {
+        return Vec::new();
+    }
+    let last = &tokens[tokens.len() - 1];
+    if tokens[tokens.len() - 2]
+        .chars()
+        .all(|ch| ch.is_ascii_digit())
+    {
+        return Vec::new();
+    }
+    let swapped = roman_to_arabic(last).or_else(|| arabic_to_roman(last));
+    let Some(swapped) = swapped else {
+        return Vec::new();
+    };
+    let mut variant = tokens[..tokens.len() - 1].to_vec();
+    variant.push(swapped.to_string());
+    vec![variant.join(" ")]
+}
+
+fn matches_canonical_product(
+    cand_tokens: &[String],
+    cand_compact: &str,
+    prod_tokens: &[String],
+) -> bool {
+    if prod_tokens.is_empty() {
+        return false;
+    }
+    let prod_compact: String = prod_tokens.concat();
+    if prod_compact.chars().count() < 3 || !prod_compact.chars().any(char::is_alphabetic) {
+        return false;
+    }
+    if prod_tokens.len() == 1 && is_generic_name_token(&prod_tokens[0]) {
+        return false;
+    }
+    if cand_compact == prod_compact {
+        return true;
+    }
+    if prod_compact.chars().count() >= 4
+        && (prod_tokens.len() >= 2 || !is_generic_name_token(&prod_tokens[0]))
+        && cand_tokens.len() >= prod_tokens.len()
+        && cand_tokens
+            .windows(prod_tokens.len())
+            .any(|window| window == prod_tokens)
+    {
+        return true;
+    }
+    false
+}
+
+fn matches_vendor_scoped_product(
+    cand_tokens: &[String],
+    cand_compact: &str,
+    short_prod_tokens: &[String],
+) -> bool {
+    if short_prod_tokens.is_empty() {
+        return false;
+    }
+    let short_compact: String = short_prod_tokens.concat();
+    if short_compact.chars().count() < 4 || !has_distinctive_base_token(short_prod_tokens) {
+        return false;
+    }
+    matches_canonical_product(cand_tokens, cand_compact, short_prod_tokens)
+}
+
+fn strip_trailing_numeral_token(tokens: &[String]) -> Option<&[String]> {
+    if tokens.len() < 2 {
+        return None;
+    }
+    let last = tokens.last()?;
+    if last.chars().all(|ch| ch.is_ascii_digit()) {
+        Some(&tokens[..tokens.len() - 1])
+    } else {
+        None
+    }
+}
+
+fn has_distinctive_base_token(tokens: &[String]) -> bool {
+    tokens.iter().any(|token| {
+        token.chars().count() >= 3
+            && token.chars().any(char::is_alphabetic)
+            && !is_generic_name_token(token)
+    })
+}
+
+fn is_system_only_container(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.starts_with('$')
+        || trimmed.starts_with('.')
+        || trimmed
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("s-1-"))
+        || is_guid_like(trimmed)
+    {
+        return true;
+    }
+    let compact = compact_name(trimmed);
+    matches!(
+        compact.as_str(),
+        "commonfiles"
+            | "windowsapps"
+            | "modifiablewindowsapps"
+            | "windows"
+            | "windowsnt"
+            | "windowsdefender"
+            | "system"
+            | "system32"
+            | "syswow64"
+            | "temp"
+            | "tmp"
+            | "packagecache"
+            | "packages"
+            | "unis"
+            | "programdata"
+            | "programfiles"
+            | "programfilesx86"
+            | "appdata"
+            | "local"
+            | "roaming"
+            | "wow6432node"
+            | "installshieldinstallationinformation"
+    )
 }
 
 /// Add registry keys and startup values found by read-only discovery to a plan.
@@ -797,7 +2366,107 @@ fn is_global_scan_ignored_name(name: &str) -> bool {
             | "local"
             | "roaming"
             | "wow6432node"
-    )
+            | "cache"
+            | "caches"
+            | "log"
+            | "logs"
+            | "data"
+            | "config"
+            | "configs"
+            | "bin"
+            | "lib"
+            | "libs"
+            | "backup"
+            | "backups"
+            | "driver"
+            | "drivers"
+            | "font"
+            | "fonts"
+            | "icon"
+            | "icons"
+            | "asset"
+            | "assets"
+            | "resource"
+            | "resources"
+            | "dump"
+            | "dumps"
+            | "crash"
+            | "crashes"
+            | "report"
+            | "reports"
+            | "diagnostics"
+            | "telemetry"
+            | "state"
+            | "storage"
+            | "store"
+            | "session"
+            | "sessions"
+            | "cert"
+            | "certs"
+            | "certificates"
+            | "plugin"
+            | "plugins"
+            | "extension"
+            | "extensions"
+            | "theme"
+            | "themes"
+            | "locale"
+            | "locales"
+            | "lang"
+            | "languages"
+            | "module"
+            | "modules"
+            | "runtime"
+            | "runtimes"
+            | "sdk"
+            | "sdks"
+            | "shared"
+            | "profile"
+            | "profiles"
+            | "db"
+            | "database"
+            | "databases"
+            | "updates"
+            | "installers"
+            | "script"
+            | "scripts"
+            | "doc"
+            | "docs"
+            | "help"
+            | "auth"
+            | "token"
+            | "tokens"
+            | "keys"
+            | "ssl"
+            | "proxy"
+            | "sync"
+            | "index"
+            | "search"
+            | "debug"
+            | "release"
+            | "build"
+            | "dist"
+            | "out"
+            | "src"
+            | "include"
+            | "share"
+            | "var"
+            | "etc"
+            | "opt"
+            | "ceip"
+            | "sqmapi"
+            | "assembly"
+            | "assemblies"
+            | "nativeimages"
+            | "gac"
+            | "feedback"
+            | "staging"
+            | "exports"
+            | "imports"
+            | "snapshots"
+            | "workspace"
+            | "workspaces"
+    ) || is_generic_name_token(&compact)
 }
 
 fn is_guid_like(name: &str) -> bool {
@@ -2644,6 +4313,7 @@ mod tests {
                 ownership: OwnershipEvidence::RegisteredUninstallEntry,
             }],
             registry_values: Vec::new(),
+            capture_file_descendants: true,
             capture_registry_descendants: true,
         };
 
@@ -2717,6 +4387,7 @@ mod tests {
                 ownership: OwnershipEvidence::RegisteredUninstallEntry,
             }],
             registry_values: Vec::new(),
+            capture_file_descendants: true,
             capture_registry_descendants: true,
         };
 
@@ -3414,5 +5085,326 @@ mod tests {
                 PathBuf::from(r"C:\ProgramData"),
             ]
         );
+    }
+
+    #[test]
+    fn extracts_identity_clues_from_publisher_display_icon_and_uninstall_string() {
+        let locations = locations();
+        let app = InstalledApp {
+            id: "registry:hklm:32:{CONTOSO-GUID}".to_string(),
+            name: "XY Suite 3".to_string(),
+            version: Some("3.03.36".to_string()),
+            publisher: Some("ContosoTek Computer Inc.".to_string()),
+            install_location: None,
+            display_icon: Some(r#""C:\Program Files (x86)\Contoso\XY Suite III\Suite.exe",0"#.to_string()),
+            uninstall_string: Some(
+                r#""C:\Program Files (x86)\InstallShield Installation Information\{GUID}\setup.exe" /remove"#.to_string(),
+            ),
+            quiet_uninstall_string: None,
+            estimated_size_kb: None,
+            install_date: None,
+            source: AppSource::Registry {
+                hive: RegistryHive::LocalMachine,
+                view: RegistryView::Registry32,
+                key: "{CONTOSO-GUID}".to_string(),
+            },
+            install_scope: InstallScope::Machine,
+            system_component: false,
+            is_update: false,
+        };
+
+        let identity = extract_app_scan_identity(&app, &locations);
+
+        assert!(identity.product_names.iter().any(|n| n == "XY Suite 3"));
+        assert!(identity.product_names.iter().any(|n| n == "XY Suite III"));
+        assert!(identity.vendor_names.iter().any(|n| n == "ContosoTek"));
+        assert!(identity.vendor_names.iter().any(|n| n == "Contoso"));
+        assert_eq!(
+            identity.derived_install_roots,
+            vec![PathBuf::from(
+                r"C:\Program Files (x86)\Contoso\XY Suite III"
+            )]
+        );
+        assert!(
+            identity
+                .derived_install_roots
+                .iter()
+                .all(|dir| !dir.to_string_lossy().contains("InstallShield")),
+            "InstallShield cache directories must never become derived install roots"
+        );
+
+        let plan = build_snapshot_plan(&app, &locations);
+        assert!(plan.paths.iter().any(|root| {
+            root.path == Path::new(r"C:\Program Files (x86)\Contoso\XY Suite III")
+                && root.source == LeftoverSource::InstallLocation
+                && root.ownership == OwnershipEvidence::NameMatch
+        }));
+    }
+
+    #[test]
+    fn normalizes_roman_numerals_and_prevents_short_or_generic_false_positives() {
+        let identity = AppScanIdentity {
+            product_names: vec!["XY Suite 3".to_string()],
+            vendor_names: vec!["ContosoTek".to_string()],
+            ..AppScanIdentity::default()
+        };
+
+        assert!(matches_vendor_name("Contoso", &identity));
+        assert!(matches_vendor_name("ContosoTek", &identity));
+        assert!(!matches_vendor_name("OtherVendor", &identity));
+        assert!(!matches_vendor_name("Common Files", &identity));
+
+        assert!(matches_product_name("XY Suite III", &identity, true));
+        assert!(matches_product_name("XYSuite3", &identity, false));
+        assert!(matches_product_name("XY-Suite-III", &identity, false));
+        assert!(matches_product_name("XY Suite 3 Logs", &identity, true));
+
+        assert!(!matches_product_name("XY", &identity, true));
+        assert!(!matches_product_name("Suite", &identity, true));
+        assert!(!matches_product_name("3", &identity, true));
+        assert!(!matches_product_name("ALL", &identity, true));
+        assert!(!matches_product_name("OtherTool", &identity, true));
+
+        let terms = scan_search_terms_for_identity(&identity, &SnapshotPlan::default());
+        assert!(terms.contains(&"xy suite 3".to_string()));
+        assert!(terms.contains(&"xysuite3".to_string()));
+        assert!(terms.contains(&"xy suite iii".to_string()));
+        assert!(terms.contains(&"xysuiteiii".to_string()));
+        assert!(
+            terms
+                .iter()
+                .all(|t| !matches!(t.as_str(), "xy" | "suite" | "3" | "iii")),
+            "short or generic single tokens must not leak into registry search terms: {terms:?}"
+        );
+    }
+
+    #[test]
+    fn vendor_scoped_matching_strips_vendor_prefix_without_matching_siblings() {
+        let identity = AppScanIdentity {
+            product_names: vec![
+                "Contoso Canvas 2.5 (x64)".to_string(),
+                "Contoso Canvas".to_string(),
+            ],
+            vendor_names: vec!["Contoso".to_string()],
+            ..AppScanIdentity::default()
+        };
+
+        assert!(matches_product_name("Canvas", &identity, true));
+        assert!(matches_product_name("Contoso Canvas", &identity, false));
+        assert!(!matches_product_name("Canvas", &identity, false));
+        assert!(!matches_product_name("Drive", &identity, true));
+
+        let generic_suffix = AppScanIdentity {
+            product_names: vec!["Contoso Studio".to_string()],
+            vendor_names: vec!["Contoso".to_string()],
+            ..AppScanIdentity::default()
+        };
+        assert!(
+            !matches_product_name("Studio", &generic_suffix, true),
+            "generic product suffix alone must not match even inside a vendor container"
+        );
+    }
+
+    #[test]
+    fn software_container_filtering_protects_system_keys_and_allows_microsoft_only_for_vendor() {
+        let third_party = extract_name_scan_identity("Contoso Editor");
+        assert!(is_software_container_ignored("Classes", &third_party));
+        assert!(is_software_container_ignored("Policies", &third_party));
+        assert!(is_software_container_ignored("WOW6432Node", &third_party));
+        assert!(is_software_container_ignored("Microsoft", &third_party));
+        assert!(!is_software_container_ignored("Contoso", &third_party));
+
+        let ms_identity = AppScanIdentity {
+            product_names: vec!["Contoso Tool".to_string()],
+            vendor_names: vec!["Microsoft".to_string()],
+            ..AppScanIdentity::default()
+        };
+        assert!(!is_software_container_ignored("Microsoft", &ms_identity));
+        assert!(is_protected_microsoft_software_child("Windows"));
+        assert!(is_protected_microsoft_software_child("Windows NT"));
+        assert!(!is_protected_microsoft_software_child("Contoso Tool"));
+    }
+
+    #[test]
+    fn global_scan_ignores_generic_folder_nouns_and_short_registry_terms() {
+        let discovered = vec![
+            "cache".to_string(),
+            "Logs".to_string(),
+            "data".to_string(),
+            "bin".to_string(),
+            "Tools".to_string(),
+            "Foo".to_string(),
+            "ContosoLegacy".to_string(),
+        ];
+        let selected = select_global_scan_names(&[], &discovered);
+        assert!(selected.iter().any(|name| name == "ContosoLegacy"));
+        for noisy in ["cache", "Logs", "data", "bin", "Tools"] {
+            assert!(
+                selected
+                    .iter()
+                    .all(|name| !name.eq_ignore_ascii_case(noisy)),
+                "generic folder noun {noisy:?} must be excluded from global scan: {selected:?}"
+            );
+        }
+
+        let terms = scan_global_search_terms(&selected);
+        assert!(terms.contains(&"contosolegacy".to_string()));
+        assert!(
+            terms.iter().all(|term| term != "foo"),
+            "3-character global terms must not trigger broad registry substring matches: {terms:?}"
+        );
+    }
+
+    #[test]
+    fn parses_utf8_and_utf16le_scheduled_task_xml_exec_commands() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2">
+  <Actions Context="Author">
+    <Exec>
+      <Command>"%ProgramFiles%\Contoso\Updater &amp; Helper.exe"</Command>
+      <Arguments>--popup &quot;daily&quot;</Arguments>
+    </Exec>
+  </Actions>
+</Task>"#;
+        let utf8_actions = extract_task_exec_commands(xml.as_bytes());
+        assert_eq!(utf8_actions.len(), 1);
+        assert_eq!(
+            utf8_actions[0].command,
+            r#""%ProgramFiles%\Contoso\Updater & Helper.exe""#
+        );
+        assert_eq!(
+            utf8_actions[0].arguments.as_deref(),
+            Some(r#"--popup "daily""#)
+        );
+
+        let mut utf16le = vec![0xFF, 0xFE];
+        for unit in xml.encode_utf16() {
+            utf16le.extend_from_slice(&unit.to_le_bytes());
+        }
+        let utf16_actions = extract_task_exec_commands(&utf16le);
+        assert_eq!(utf16_actions, utf8_actions);
+
+        let locations = locations();
+        let anchor = NormalizedPath::parse(Path::new(r"C:\Program Files\Contoso")).expect("anchor");
+        assert!(task_action_references_anchors(
+            &utf16_actions[0],
+            &[anchor],
+            &locations
+        ));
+    }
+
+    #[test]
+    fn extends_plan_with_verified_shortcuts_and_tasks_while_skipping_microsoft_tasks() {
+        let locations = locations();
+        let app = app(
+            AppSource::Registry {
+                hive: RegistryHive::LocalMachine,
+                view: RegistryView::Registry64,
+                key: "Contoso".to_string(),
+            },
+            Some(r"C:\Program Files\Contoso"),
+            "Contoso Editor",
+        );
+        let identity = extract_app_scan_identity(&app, &locations);
+        let mut plan = build_snapshot_plan(&app, &locations);
+
+        let shortcuts = vec![
+            DiscoveredShortcut {
+                shortcut_path: PathBuf::from(r"C:\Users\Contoso\Desktop\Launch.lnk"),
+                target_path: Some(PathBuf::from(r"C:\Program Files\Contoso\editor.exe")),
+                arguments: None,
+            },
+            DiscoveredShortcut {
+                shortcut_path: PathBuf::from(r"C:\Users\Contoso\Desktop\Contoso Editor.lnk"),
+                target_path: Some(PathBuf::from(r"D:\Other\launcher.exe")),
+                arguments: None,
+            },
+        ];
+        extend_plan_with_discovered_shortcuts(&mut plan, &shortcuts, &identity, true, &locations);
+
+        let verified_shortcut = plan
+            .paths
+            .iter()
+            .find(|root| root.path == Path::new(r"C:\Users\Contoso\Desktop\Launch.lnk"))
+            .expect("verified shortcut");
+        assert_eq!(
+            verified_shortcut.ownership,
+            OwnershipEvidence::VerifiedAssociation
+        );
+
+        let tasks = vec![
+            DiscoveredScheduledTask {
+                task_path: PathBuf::from(r"C:\Windows\System32\Tasks\ContosoCorp\AutoCheck"),
+                relative_name: r"ContosoCorp\AutoCheck".to_string(),
+                actions: vec![ParsedTaskAction {
+                    command: r"C:\Program Files\Contoso\updater.exe".to_string(),
+                    arguments: None,
+                }],
+            },
+            DiscoveredScheduledTask {
+                task_path: PathBuf::from(r"C:\Windows\System32\Tasks\Microsoft\Windows\Contoso"),
+                relative_name: r"Microsoft\Windows\Contoso".to_string(),
+                actions: vec![ParsedTaskAction {
+                    command: r"C:\Program Files\Contoso\updater.exe".to_string(),
+                    arguments: None,
+                }],
+            },
+        ];
+        extend_plan_with_discovered_tasks(&mut plan, &tasks, &identity, true, &locations);
+
+        let verified_task = plan
+            .paths
+            .iter()
+            .find(|root| root.path == Path::new(r"C:\Windows\System32\Tasks\ContosoCorp\AutoCheck"))
+            .expect("verified task");
+        assert_eq!(
+            verified_task.ownership,
+            OwnershipEvidence::VerifiedAssociation
+        );
+        assert!(!plan.paths.iter().any(|root| {
+            root.source == LeftoverSource::ScheduledTask
+                && root.path.to_string_lossy().contains(r"\Microsoft\")
+        }));
+    }
+
+    #[test]
+    fn observation_identity_and_plan_refuse_system_hosts_and_keep_candidates_needs_review() {
+        let locations = locations();
+        let shortcut = crate::owner::OwnerObservation::shortcut(
+            crate::owner::ShortcutInfo {
+                shortcut_path: PathBuf::from(r"C:\Users\Contoso\Desktop\PopWidget.lnk"),
+                target_path: Some(PathBuf::from(
+                    r"C:\Program Files\AcmeCorp\PopWidget\pop.exe",
+                )),
+                arguments: None,
+                working_dir: None,
+                target_exists: true,
+            },
+            Some(crate::owner::PeVersionInfo {
+                company_name: Some("AcmeCorp".to_string()),
+                product_name: Some("PopWidget".to_string()),
+                file_description: None,
+            }),
+        );
+        let identity = extract_observation_scan_identity(&shortcut, &locations);
+        assert!(identity.product_names.iter().any(|p| p == "PopWidget"));
+        assert!(identity.vendor_names.iter().any(|v| v == "AcmeCorp"));
+        assert!(!identity.anchor_paths.is_empty());
+
+        let (_id, name, plan) = build_observation_scan_plan(&shortcut, &identity, &locations);
+        assert_eq!(name, "PopWidget");
+        assert!(
+            plan.paths
+                .iter()
+                .all(|root| root.ownership == OwnershipEvidence::NameMatch)
+        );
+
+        let system_obs =
+            crate::owner::OwnerObservation::path(r"C:\Windows\System32\rundll32.exe", false);
+        let sys_identity = extract_observation_scan_identity(&system_obs, &locations);
+        assert!(sys_identity.product_names.is_empty());
+        let (_id, _name, sys_plan) =
+            build_observation_scan_plan(&system_obs, &sys_identity, &locations);
+        assert!(sys_plan.is_empty());
     }
 }

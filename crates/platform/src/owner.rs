@@ -1,21 +1,41 @@
-//! Read-only facts for ownership lookup: file or folder observations and
-//! visible top-level windows with their executable paths.
+//! Read-only facts for ownership lookup: file/folder/shortcut observations and
+//! visible top-level windows with class names, PE info, and executable paths.
 
 use std::path::{Path, PathBuf};
 
-use unis_core::OwnerWindow;
+use unis_core::{OwnerWindow, PeVersionInfo, ShortcutInfo};
 
 use crate::PlatformError;
+use crate::pe_info::read_pe_version_info;
+use crate::shortcut::{is_shortcut_file, resolve_shortcut};
 
-/// Result of inspecting a file or folder the user pointed at.
+/// Result of inspecting a file, folder, or `.lnk` shortcut the user pointed at.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PathObservation {
-    pub path: PathBuf,
-    pub directory: bool,
+pub enum PathObservation {
+    FileOrDir {
+        path: PathBuf,
+        directory: bool,
+        pe_info: Option<PeVersionInfo>,
+    },
+    Shortcut {
+        shortcut: ShortcutInfo,
+        pe_info: Option<PeVersionInfo>,
+    },
 }
 
-/// Resolve a typed path, read whether it is a folder, and normalize the
-/// spelling for matching.
+impl PathObservation {
+    /// The canonical path observed directly on disk (shortcut path for `.lnk`,
+    /// file/folder path otherwise).
+    pub fn observed_path(&self) -> &Path {
+        match self {
+            Self::FileOrDir { path, .. } => path,
+            Self::Shortcut { shortcut, .. } => &shortcut.shortcut_path,
+        }
+    }
+}
+
+/// Resolve a typed or dropped path, inspect `.lnk` shortcuts read-only, read PE
+/// version metadata for executables, and normalize the spelling for matching.
 pub fn observe_path(input: &str) -> Result<PathObservation, PlatformError> {
     let trimmed = input.trim().trim_matches('"').trim();
     if trimmed.is_empty() {
@@ -24,13 +44,30 @@ pub fn observe_path(input: &str) -> Result<PathObservation, PlatformError> {
     let path = Path::new(trimmed);
     let metadata = std::fs::metadata(path).map_err(|_| PlatformError::OwnerLookupPath)?;
     let canonical = std::fs::canonicalize(path).map_err(|_| PlatformError::OwnerLookupPath)?;
-    Ok(PathObservation {
-        path: without_verbatim_prefix(canonical),
-        directory: metadata.is_dir(),
+    let clean = without_verbatim_prefix(canonical);
+
+    if metadata.is_file()
+        && is_shortcut_file(&clean)
+        && let Ok(shortcut) = resolve_shortcut(&clean)
+    {
+        let pe_info = shortcut
+            .target_exists
+            .then_some(shortcut.target_path.as_deref())
+            .flatten()
+            .and_then(read_pe_version_info);
+        return Ok(PathObservation::Shortcut { shortcut, pe_info });
+    }
+
+    let directory = metadata.is_dir();
+    let pe_info = (!directory).then(|| read_pe_version_info(&clean)).flatten();
+    Ok(PathObservation::FileOrDir {
+        path: clean,
+        directory,
+        pe_info,
     })
 }
 
-fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+pub(crate) fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
     let Some(text) = path.to_str() else {
         return path;
     };
@@ -50,7 +87,8 @@ fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
     path
 }
 
-/// List visible top-level windows that have a title, sorted by title.
+/// List visible top-level windows (including visible untitled popup/tool windows
+/// with non-trivial bounds), sorted with titled windows first.
 pub fn list_owner_windows() -> Result<Vec<OwnerWindow>, PlatformError> {
     #[cfg(windows)]
     {
@@ -79,7 +117,7 @@ fn windows_list() -> Result<Vec<OwnerWindow>, PlatformError> {
         // which stays valid for the synchronous duration of the enumeration.
         let collector = unsafe { &mut *(lparam.0 as *mut Collector) };
         if collector.windows.len() < MAX_WINDOWS
-            && let Some(window) = describe_window(hwnd)
+            && let Some(window) = describe_window_hwnd(hwnd, false, false)
         {
             collector.windows.push(window);
         }
@@ -100,65 +138,144 @@ fn windows_list() -> Result<Vec<OwnerWindow>, PlatformError> {
     .map_err(|_| PlatformError::OwnerLookupWindows)?;
     collector.windows.sort_by(|left, right| {
         left.title
-            .to_lowercase()
-            .cmp(&right.title.to_lowercase())
+            .is_empty()
+            .cmp(&right.title.is_empty())
+            .then_with(|| left.title.to_lowercase().cmp(&right.title.to_lowercase()))
             .then_with(|| left.process_id.cmp(&right.process_id))
     });
     Ok(collector.windows)
 }
 
 #[cfg(windows)]
-fn describe_window(hwnd: windows::Win32::Foundation::HWND) -> Option<OwnerWindow> {
+pub(crate) fn describe_window_hwnd(
+    hwnd: windows::Win32::Foundation::HWND,
+    allow_tiny_untitled: bool,
+    include_pe_and_parent: bool,
+) -> Option<OwnerWindow> {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+        GetClassNameW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+        GetWindowThreadProcessId, IsWindowVisible,
     };
 
-    // SAFETY: hwnd was supplied by EnumWindows and is valid inside the callback.
+    // SAFETY: hwnd is a valid window handle supplied by the caller.
     if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
         return None;
     }
-    // SAFETY: the call only reads the title length of a valid window handle.
-    let length = unsafe { GetWindowTextLengthW(hwnd) };
-    if length <= 0 {
+    let mut cloaked = 0_u32;
+    // SAFETY: queries the 4-byte `DWMWA_CLOAKED` attribute on `hwnd`.
+    let cloaked_res = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    if cloaked_res.is_ok() && cloaked != 0 {
         return None;
     }
-    let capacity = (length as usize + 1).min(512);
-    let mut buffer = vec![0_u16; capacity];
-    // SAFETY: buffer is valid for `capacity` u16 elements and the handle is valid.
-    let copied = unsafe { GetWindowTextW(hwnd, &mut buffer) };
-    if copied <= 0 {
-        return None;
-    }
-    let title = String::from_utf16_lossy(&buffer[..(copied as usize).min(capacity)])
-        .trim()
-        .to_string();
-    if title.is_empty() {
-        return None;
-    }
+
     let mut process_id = 0_u32;
     // SAFETY: process_id is a valid pointer for the optional output parameter.
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut process_id)) };
     if process_id == 0 || process_id == std::process::id() {
         return None;
     }
+
+    let mut class_buf = [0_u16; 256];
+    // SAFETY: `class_buf` is a valid UTF-16 buffer for `GetClassNameW`.
+    let class_len = unsafe { GetClassNameW(hwnd, &mut class_buf) };
+    let class_name = if class_len > 0 {
+        let text =
+            String::from_utf16_lossy(&class_buf[..(class_len as usize).min(class_buf.len())])
+                .trim()
+                .to_string();
+        (!text.is_empty()).then_some(text)
+    } else {
+        None
+    };
+
+    if matches!(
+        class_name.as_deref(),
+        Some("Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
+    ) {
+        return None;
+    }
+
+    // SAFETY: the call only reads the title length of a valid window handle.
+    let length = unsafe { GetWindowTextLengthW(hwnd) };
+    let title = if length > 0 {
+        let capacity = (length as usize + 1).min(512);
+        let mut buffer = vec![0_u16; capacity];
+        // SAFETY: buffer is valid for `capacity` u16 elements and the handle is valid.
+        let copied = unsafe { GetWindowTextW(hwnd, &mut buffer) };
+        if copied > 0 {
+            String::from_utf16_lossy(&buffer[..(copied as usize).min(capacity)])
+                .trim()
+                .to_string()
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+
+    if title.is_empty() && !allow_tiny_untitled {
+        let mut rect = RECT::default();
+        // SAFETY: queries outer bounds of `hwnd`.
+        if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
+            return None;
+        }
+        let width = rect.right - rect.left;
+        let height = rect.bottom - rect.top;
+        // Include visible untitled popup/ad windows with non-trivial on-screen size,
+        // while filtering out tiny 0x0 or 1x1 hidden message helper windows.
+        if width < 80 || height < 40 {
+            return None;
+        }
+    }
+
+    let (executable, access_limited) = process_executable_checked(process_id);
+    let pe_info = if include_pe_and_parent {
+        executable.as_deref().and_then(read_pe_version_info)
+    } else {
+        None
+    };
+    let parent_process = if include_pe_and_parent {
+        crate::pe_info::query_parent_process(process_id)
+    } else {
+        None
+    };
     Some(OwnerWindow {
         title,
         process_id,
-        executable: process_executable(process_id),
+        executable,
+        class_name,
+        pe_info,
+        parent_process,
+        access_limited,
     })
 }
 
 #[cfg(windows)]
-fn process_executable(process_id: u32) -> Option<PathBuf> {
-    use windows::Win32::Foundation::CloseHandle;
+pub(crate) fn process_executable_checked(process_id: u32) -> (Option<PathBuf>, bool) {
+    use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED};
     use windows::Win32::System::Threading::{
         OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
         QueryFullProcessImageNameW,
     };
 
     // SAFETY: the access mask only requests a read-only image-name query.
-    let process =
-        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id) }.ok()?;
+    let process = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id) }
+    {
+        Ok(handle) => handle,
+        Err(error) => {
+            let limited = crate::windows_error_code(&error) == ERROR_ACCESS_DENIED.0;
+            return (None, limited);
+        }
+    };
     let mut buffer = vec![0_u16; 32_768];
     let mut length = buffer.len() as u32;
     // SAFETY: buffer is valid for `length` u16 elements written by the API.
@@ -172,10 +289,14 @@ fn process_executable(process_id: u32) -> Option<PathBuf> {
     };
     // SAFETY: the handle was opened in this function and is closed exactly once.
     let _ = unsafe { CloseHandle(process) };
-    result.ok()?;
+    if let Err(error) = result {
+        let limited = crate::windows_error_code(&error) == ERROR_ACCESS_DENIED.0;
+        return (None, limited);
+    }
     let length = (length as usize).min(buffer.len());
     let text = String::from_utf16_lossy(&buffer[..length]);
-    (!text.is_empty()).then(|| without_verbatim_prefix(PathBuf::from(text)))
+    let path = (!text.is_empty()).then(|| without_verbatim_prefix(PathBuf::from(text)));
+    (path, false)
 }
 
 #[cfg(test)]
@@ -186,15 +307,32 @@ mod tests {
     fn observes_existing_files_and_folders_without_verbatim_prefixes() {
         let directory = tempfile::tempdir().expect("tempdir");
         let folder = observe_path(&directory.path().to_string_lossy()).expect("folder");
-        assert!(folder.directory);
-        assert!(!folder.path.to_string_lossy().starts_with(r"\\?\"));
+        assert!(matches!(
+            folder,
+            PathObservation::FileOrDir {
+                directory: true,
+                ..
+            }
+        ));
+        assert!(
+            !folder
+                .observed_path()
+                .to_string_lossy()
+                .starts_with(r"\\?\")
+        );
 
         let file_path = directory.path().join("Contoso.txt");
         std::fs::write(&file_path, b"contenu").expect("write");
         let quoted = format!("\"{}\"", file_path.display());
         let file = observe_path(&quoted).expect("file");
-        assert!(!file.directory);
-        assert!(file.path.ends_with("Contoso.txt"));
+        assert!(matches!(
+            file,
+            PathObservation::FileOrDir {
+                directory: false,
+                ..
+            }
+        ));
+        assert!(file.observed_path().ends_with("Contoso.txt"));
     }
 
     #[test]
