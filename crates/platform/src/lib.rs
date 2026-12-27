@@ -11,6 +11,7 @@ pub mod elevation;
 pub mod history;
 pub mod host;
 pub mod icons;
+pub mod integration;
 pub mod locations;
 pub mod msi;
 pub mod occupancy;
@@ -54,6 +55,10 @@ pub use host::{
 pub use icons::{
     FileIconCache, IconCache, IconExtractor, IconImage, WindowsIconExtractor,
     default_icon_cache_dir, icon_cache_dir_with,
+};
+pub use integration::{
+    add_dir_to_path_value, clean_user_integrations, open_registry_key_in_regedit,
+    path_contains_dir, remove_dir_from_path_value, set_explorer_context_menu, set_user_cli_path,
 };
 pub use locations::current_system_locations;
 pub use msi::{MsiProduct, MsiProductSource, WindowsMsiProducts};

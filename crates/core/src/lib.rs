@@ -6,6 +6,7 @@ pub mod appearance;
 pub mod appx;
 pub mod backup;
 pub mod build_info;
+pub mod export;
 pub mod hash;
 pub mod history;
 pub mod icon;
@@ -37,6 +38,7 @@ pub use backup::{
     is_valid_stored_path, normalize_backup_targets, render_registry_key_export,
     render_registry_value_export, validate_backup_target, validate_manifest,
 };
+pub use export::{ExportFormat, export_apps_csv, export_apps_json};
 pub use hash::{Sha256, hex_encode, sha256, sha256_hex};
 pub use history::{
     HISTORY_VERSION, HistoryEntry, HistoryKind, MAX_HISTORY_ENTRIES, OperationHistory,
@@ -44,8 +46,8 @@ pub use history::{
 };
 pub use icon::{IconLocation, expand_environment_variables, parse_icon_location};
 pub use inventory::{
-    AppCategory, AppFilter, compare_apps, parse_install_date, parse_registry_app_id,
-    query_app_indices, sort_app_indices,
+    AppCategory, AppFilter, LARGE_APP_MIN_KB, QuickFilter, compare_apps, parse_install_date,
+    parse_registry_app_id, query_app_indices, registry_key_display_path, sort_app_indices,
 };
 pub use leftover::{
     AppScanIdentity, ClassifiedLeftover, DiscoveredScheduledTask, DiscoveredShortcut,

@@ -8,6 +8,7 @@ pub mod backup;
 pub mod elevation;
 pub mod history;
 pub mod icons;
+pub mod integration;
 pub mod inventory;
 pub mod leftover;
 pub mod occupancy;
@@ -39,6 +40,10 @@ pub use history::{
 };
 pub use icons::{
     AppIcon, app_icon_candidates, app_icon_candidates_with, load_app_icons, load_app_icons_with,
+};
+pub use integration::{
+    default_export_path, export_apps_to_file, open_registry_key_in_regedit,
+    set_explorer_context_menu, set_user_cli_path,
 };
 pub use inventory::{
     installed_apps_from_all_sources, installed_apps_from_entries, installed_apps_from_sources,

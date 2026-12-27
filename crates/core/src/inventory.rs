@@ -70,6 +70,54 @@ impl AppCategory {
     }
 }
 
+/// Quick filter pill narrowing the current installed-app view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QuickFilter {
+    #[default]
+    All,
+    /// Estimated size >= 100 MiB (102,400 KiB).
+    Large,
+    /// Installed on or after `AppFilter::recent_cutoff_yyyymmdd`.
+    Recent,
+    /// Windows Installer (MSI) entries.
+    MsiOnly,
+    /// Non-MSI desktop registry entries.
+    ExeOnly,
+    /// Current-user installations.
+    CurrentUser,
+    /// Machine-wide installations.
+    AllUsers,
+}
+
+/// Minimum size (100 MiB in KiB) for [`QuickFilter::Large`].
+pub const LARGE_APP_MIN_KB: u64 = 100 * 1024;
+
+/// Format the full Windows Registry Editor key path for an installed application, if registry-backed.
+pub fn registry_key_display_path(app: &InstalledApp) -> Option<String> {
+    let (hive, view, key) = match &app.source {
+        crate::AppSource::Registry { hive, view, key } => (*hive, *view, key.as_str()),
+        crate::AppSource::Msi { product_code } => {
+            let hive = match app.install_scope {
+                InstallScope::CurrentUser => RegistryHive::CurrentUser,
+                InstallScope::Machine => RegistryHive::LocalMachine,
+            };
+            (hive, RegistryView::Registry64, product_code.as_str())
+        }
+        crate::AppSource::Appx { .. } => return None,
+    };
+    let root = match hive {
+        RegistryHive::LocalMachine => "HKEY_LOCAL_MACHINE",
+        RegistryHive::CurrentUser => "HKEY_CURRENT_USER",
+    };
+    let branch = match (hive, view) {
+        (RegistryHive::LocalMachine, RegistryView::Registry32) => {
+            r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"
+        }
+        _ => r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+    };
+    Some(format!(r"{root}\{branch}\{key}"))
+}
+
 /// A search and category filter for installed applications.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AppFilter {
@@ -77,6 +125,10 @@ pub struct AppFilter {
     pub query: String,
     /// The category whose entries remain visible.
     pub category: AppCategory,
+    /// Optional quick filter chip active in the toolbar.
+    pub quick: QuickFilter,
+    /// Inclusive `YYYYMMDD` threshold used by [`QuickFilter::Recent`].
+    pub recent_cutoff_yyyymmdd: Option<u32>,
 }
 
 impl AppFilter {
@@ -93,9 +145,30 @@ impl AppFilter {
         }
     }
 
-    /// Whether the application passes both the category and search rules.
+    /// Whether the application passes category, quick-filter, and search rules.
     pub fn matches(&self, app: &InstalledApp) -> bool {
         if !self.category.contains(app) {
+            return false;
+        }
+        let quick_ok = match self.quick {
+            QuickFilter::All => true,
+            QuickFilter::Large => app
+                .estimated_size_kb
+                .is_some_and(|kb| kb >= LARGE_APP_MIN_KB),
+            QuickFilter::Recent => {
+                let parsed = app.install_date.as_deref().and_then(parse_install_date);
+                match (parsed, self.recent_cutoff_yyyymmdd) {
+                    (Some(date), Some(cutoff)) => date >= cutoff,
+                    (Some(_), None) => true,
+                    (None, _) => false,
+                }
+            }
+            QuickFilter::MsiOnly => matches!(app.source, crate::AppSource::Msi { .. }),
+            QuickFilter::ExeOnly => matches!(app.source, crate::AppSource::Registry { .. }),
+            QuickFilter::CurrentUser => app.install_scope == InstallScope::CurrentUser,
+            QuickFilter::AllUsers => app.install_scope == InstallScope::Machine,
+        };
+        if !quick_ok {
             return false;
         }
 
@@ -443,6 +516,7 @@ mod tests {
         let filter = AppFilter {
             query: "contoso editor 2.4".to_string(),
             category: AppCategory::Software,
+            ..AppFilter::default()
         };
         let matched = query_app_indices(&apps, &filter, SortSpec::default());
         assert_eq!(names(&apps, &matched), ["Contoso Editor"]);

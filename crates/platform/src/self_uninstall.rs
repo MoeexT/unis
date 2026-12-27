@@ -147,6 +147,9 @@ pub fn clean_self_data(
     if let Some(root) = &targets.remove_local_root {
         remove_empty_owned_root(root);
     }
+    if targets.sandbox_root.is_none() {
+        crate::integration::clean_user_integrations();
+    }
     Ok(report)
 }
 

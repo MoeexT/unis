@@ -1,6 +1,6 @@
 //! Application actions triggered by the interface.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -10,8 +10,8 @@ use unis_app::{
     LeftoverSnapshotSession, RestorePlan, RestoreReport, UninstallObserver, WindowPickerCopy,
 };
 use unis_core::{
-    BackupSummary, InstalledApp, JobState, LeftoverTarget, OwnerObservation, OwnerWindow,
-    OwnershipLookup, UninstallMode, UninstallPlan, UninstallReceipt, UninstallResult,
+    BackupSummary, ExportFormat, InstalledApp, JobState, LeftoverTarget, OwnerObservation,
+    OwnerWindow, OwnershipLookup, UninstallMode, UninstallPlan, UninstallReceipt, UninstallResult,
 };
 
 const UNINSTALL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -190,6 +190,30 @@ pub trait AppActions: Send + Sync + 'static {
     /// data was cleaned in place.
     fn perform_self_uninstall(&self) -> Result<bool, String> {
         Err("self-uninstall is unavailable".to_string())
+    }
+
+    /// Open Windows Registry Editor directly at `reg_path`.
+    fn open_registry_key(&self, _reg_path: &str) -> Result<(), String> {
+        Err("Registry Editor is unavailable".to_string())
+    }
+
+    /// Enable or disable adding `unis` to the current user's HKCU `PATH`.
+    fn apply_cli_path(&self, _enabled: bool) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Enable or disable the per-user Explorer context menu ("Locate with unis").
+    fn apply_explorer_context_menu(&self, _enabled: bool) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Export installed applications to a file in the default Downloads/sandbox folder.
+    fn export_inventory(
+        &self,
+        _apps: &[InstalledApp],
+        _format: ExportFormat,
+    ) -> Result<PathBuf, String> {
+        Err("inventory export is unavailable".to_string())
     }
 }
 
@@ -388,6 +412,30 @@ impl AppActions for SystemActions {
                 .map(|_| false)
                 .map_err(|error| error.to_string())
         }
+    }
+
+    fn open_registry_key(&self, reg_path: &str) -> Result<(), String> {
+        unis_app::open_registry_key_in_regedit(reg_path).map_err(|error| error.to_string())
+    }
+
+    fn apply_cli_path(&self, enabled: bool) -> Result<(), String> {
+        unis_app::set_user_cli_path(enabled)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    fn apply_explorer_context_menu(&self, enabled: bool) -> Result<(), String> {
+        unis_app::set_explorer_context_menu(enabled).map_err(|error| error.to_string())
+    }
+
+    fn export_inventory(
+        &self,
+        apps: &[InstalledApp],
+        format: ExportFormat,
+    ) -> Result<PathBuf, String> {
+        let dest = unis_app::default_export_path(format).map_err(|error| error.to_string())?;
+        unis_app::export_apps_to_file(apps, format, &dest).map_err(|error| error.to_string())?;
+        Ok(dest)
     }
 }
 

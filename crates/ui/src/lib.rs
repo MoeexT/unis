@@ -2,6 +2,7 @@
 
 pub mod actions;
 pub mod components;
+pub mod context_menu;
 pub mod format;
 pub mod i18n;
 pub mod inventory;

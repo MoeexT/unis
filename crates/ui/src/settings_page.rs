@@ -987,6 +987,7 @@ impl InventoryView {
                         .checked(vis.publisher)
                         .on_click(cx.listener(|this, checked: &bool, _, cx| {
                             this.settings.visible_columns.publisher = *checked;
+                            this.sync_visible_columns(cx);
                             this.note_settings_changed(cx);
                         })),
                 )
@@ -996,6 +997,7 @@ impl InventoryView {
                         .checked(vis.version)
                         .on_click(cx.listener(|this, checked: &bool, _, cx| {
                             this.settings.visible_columns.version = *checked;
+                            this.sync_visible_columns(cx);
                             this.note_settings_changed(cx);
                         })),
                 )
@@ -1005,6 +1007,7 @@ impl InventoryView {
                         .checked(vis.size)
                         .on_click(cx.listener(|this, checked: &bool, _, cx| {
                             this.settings.visible_columns.size = *checked;
+                            this.sync_visible_columns(cx);
                             this.note_settings_changed(cx);
                         })),
                 )
@@ -1014,6 +1017,7 @@ impl InventoryView {
                         .checked(vis.install_date)
                         .on_click(cx.listener(|this, checked: &bool, _, cx| {
                             this.settings.visible_columns.install_date = *checked;
+                            this.sync_visible_columns(cx);
                             this.note_settings_changed(cx);
                         })),
                 )
@@ -1700,8 +1704,7 @@ impl InventoryView {
                     .checked(integration.cli_on_path)
                     .accessibility_label(strings.settings_cli_path.clone())
                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                        this.settings.integration.cli_on_path = *checked;
-                        this.note_settings_changed(cx);
+                        this.toggle_cli_path_integration(*checked, cx);
                     }))
                     .into_any_element(),
                 tokens,
@@ -1725,8 +1728,7 @@ impl InventoryView {
                     .checked(integration.explorer_context_menu)
                     .accessibility_label(strings.settings_explorer_menu.clone())
                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                        this.settings.integration.explorer_context_menu = *checked;
-                        this.note_settings_changed(cx);
+                        this.toggle_explorer_menu_integration(*checked, cx);
                     }))
                     .into_any_element(),
                 tokens,

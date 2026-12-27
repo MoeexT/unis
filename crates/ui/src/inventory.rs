@@ -40,8 +40,9 @@ use unis_core::{
     PUBLISHER_COLUMN_MAX_WIDTH, PUBLISHER_COLUMN_MIN_WIDTH, Palette, RemovalState,
     ResolvedAppearance, SIZE_COLUMN_MAX_WIDTH, SIZE_COLUMN_MIN_WIDTH, SortDirection, SortSpec,
     SystemAppearance, ThemePreference, UiSettings, UninstallMode, UninstallPlan, UninstallReceipt,
-    UninstallResult, VERSION_COLUMN_MAX_WIDTH, VERSION_COLUMN_MIN_WIDTH, WindowMaterialPreference,
-    mica_unavailable_reason, query_app_indices,
+    UninstallResult, VERSION_COLUMN_MAX_WIDTH, VERSION_COLUMN_MIN_WIDTH, VisibleColumns,
+    WindowMaterialPreference, mica_unavailable_reason, query_app_indices,
+    registry_key_display_path,
 };
 
 use crate::actions::{AppActions, ScanActionError, SystemActions, UninstallProgress};
@@ -50,6 +51,7 @@ use crate::components::{
     loading_state_view, notice_panel, notice_presentation, pane_heading, pill, progress_meter,
     state_icon, state_view,
 };
+use crate::context_menu::AppContextMenu;
 use crate::format::{
     format_install_date, format_local_timestamp, format_size_bytes, format_size_kb,
 };
@@ -68,6 +70,7 @@ actions!(
     [
         FocusSearch,
         OpenLocator,
+        ShowShortcuts,
         CloseModal,
         UninstallSelected,
         NextPage,
@@ -272,13 +275,14 @@ pub struct InventoryView {
     search: Entity<InputState>,
     table: Entity<TableState<AppTable>>,
     column_resize: Option<LiveColumnResize>,
-    snapshot: Option<Arc<[InstalledApp]>>,
+    pub(crate) snapshot: Option<Arc<[InstalledApp]>>,
     icons: Arc<BTreeMap<String, Arc<RenderImage>>>,
     page: InventoryPage,
     page_selection: HashMap<InventoryPage, String>,
     page_motion: Option<PageMotion>,
-    filter: AppFilter,
-    selected_id: Option<String>,
+    pub(crate) filter: AppFilter,
+    pub(crate) selected_id: Option<String>,
+    pub(crate) context_menu: Option<AppContextMenu>,
     loading: bool,
     error: Option<String>,
     generation: u64,
@@ -578,6 +582,7 @@ pub(crate) enum Modal {
     SelfUninstallConfirm {
         installed: bool,
     },
+    Shortcuts,
 }
 
 fn modal_motion_key(modal: &Modal) -> &'static str {
@@ -594,6 +599,7 @@ fn modal_motion_key(modal: &Modal) -> &'static str {
         Modal::RestoreConfirm { .. } => "restore-confirm",
         Modal::DeleteBackupConfirm { .. } => "delete-backup-confirm",
         Modal::SelfUninstallConfirm { .. } => "self-uninstall-confirm",
+        Modal::Shortcuts => "shortcuts",
     }
 }
 
@@ -903,6 +909,11 @@ impl InventoryView {
         let table_resize_observation = cx.observe(
             &table,
             |this: &mut Self, table: Entity<TableState<AppTable>>, cx: &mut Context<Self>| {
+                if let Some((app, position)) = table.update(cx, |table, _| {
+                    table.delegate_mut().pending_context_menu.take()
+                }) {
+                    this.open_app_context_menu(app, position, cx);
+                }
                 this.reconcile_live_column_resize(&table, cx);
             },
         );
@@ -951,6 +962,7 @@ impl InventoryView {
             page_motion: None,
             filter: AppFilter::new(),
             selected_id: None,
+            context_menu: None,
             loading: false,
             error: None,
             generation: 0,
@@ -1203,7 +1215,7 @@ impl InventoryView {
         cx.notify();
     }
 
-    fn rebuild_rows(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn rebuild_rows(&mut self, cx: &mut Context<Self>) {
         let filter = self.filter.clone();
         let preferred_id = self.selected_id.clone();
         let motion = theme::motion_spec(theme::effective_motion(cx));
@@ -1409,6 +1421,7 @@ impl InventoryView {
             .map(Locale::from)
             .unwrap_or(self.default_locale);
         let widths_changed = self.settings.column_widths != settings.column_widths;
+        let visible_cols_changed = self.settings.visible_columns != settings.visible_columns;
         let details_layout_changed = self.settings.details_pane_visible
             != settings.details_pane_visible
             || self.settings.details_pane_width != settings.details_pane_width;
@@ -1416,10 +1429,12 @@ impl InventoryView {
         self.update_locale(locale, window, cx);
         self.apply_resolved_appearance(window, cx);
         self.sync_color_pickers(window, cx);
-        if widths_changed {
+        if widths_changed || visible_cols_changed {
             let widths = self.settings.column_widths;
+            let visible = self.settings.visible_columns;
             self.table.update(cx, |table, cx| {
                 table.delegate_mut().set_column_widths(widths);
+                table.delegate_mut().set_visible_columns(visible);
                 table.refresh(cx);
             });
         }
@@ -1427,6 +1442,22 @@ impl InventoryView {
             self.update_column_fit(window, cx);
         }
         cx.notify();
+    }
+
+    pub(crate) fn sync_visible_columns(&mut self, cx: &mut Context<Self>) {
+        let visible = self.settings.visible_columns;
+        self.table.update(cx, |table, cx| {
+            table.delegate_mut().set_visible_columns(visible);
+            table.refresh(cx);
+        });
+    }
+
+    pub(crate) fn visible_apps_snapshot(&self, cx: &App) -> Vec<InstalledApp> {
+        let table = self.table.read(cx);
+        let delegate = table.delegate();
+        (0..delegate.rows.len())
+            .filter_map(|row| delegate.app_at(row).cloned())
+            .collect()
     }
 
     fn update_locale(&mut self, locale: Locale, window: &mut Window, cx: &mut Context<Self>) {
@@ -1787,6 +1818,7 @@ impl InventoryView {
 
     fn clear_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.filter.query.clear();
+        self.filter.quick = unis_core::QuickFilter::All;
         self.search.update(cx, |input, cx| {
             input.set_value("", window, cx);
         });
@@ -2344,6 +2376,15 @@ impl InventoryView {
         self.start_target_scan(target, window, cx);
     }
 
+    pub(crate) fn start_target_leftover_scan(
+        &mut self,
+        target: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_target_scan(target, window, cx);
+    }
+
     fn start_target_scan(&mut self, target: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.tasks.active().is_some() {
             return;
@@ -2714,7 +2755,7 @@ impl InventoryView {
         );
     }
 
-    fn open_uninstall_dialog(
+    pub(crate) fn open_uninstall_dialog(
         &mut self,
         app: InstalledApp,
         window: &mut Window,
@@ -2732,6 +2773,23 @@ impl InventoryView {
         } else {
             UninstallMode::Interactive
         };
+        self.open_uninstall_dialog_with_mode(app, mode, window, cx);
+    }
+
+    pub(crate) fn open_uninstall_dialog_with_mode(
+        &mut self,
+        app: InstalledApp,
+        mode: UninstallMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tasks.active().is_some() {
+            return;
+        }
+        if is_appx(&app) {
+            self.open_appx_in_settings(&app.name, cx);
+            return;
+        }
         let plan = self.actions.plan_uninstall(&app, mode);
         self.modal = Some(Modal::UninstallConfirm {
             app: Box::new(app),
@@ -2801,6 +2859,10 @@ impl InventoryView {
     }
 
     pub(crate) fn dismiss_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.context_menu.take().is_some() {
+            cx.notify();
+            return;
+        }
         let Some(modal) = self.modal.take() else {
             if self.tasks.outcome().is_some() && self.tasks.dismiss_outcome() {
                 self.search.update(cx, |input, cx| {
@@ -4437,6 +4499,12 @@ impl InventoryView {
         } else {
             None
         };
+        let quick_filter_bar = if self.page.category().is_some() {
+            Some(self.render_quick_filter_bar(strings, cx))
+        } else {
+            None
+        };
+        let context_menu = self.render_context_menu_overlay(strings, window, cx);
         let drop_overlay = cx.has_active_drag().then(|| {
             crate::locator::render_external_drop_overlay(
                 self.tasks.active().is_some(),
@@ -4461,6 +4529,9 @@ impl InventoryView {
                 if this.modal.is_none() {
                     this.open_ownership_dialog(window, cx);
                 }
+            }))
+            .on_action(cx.listener(|this, _: &ShowShortcuts, window, cx| {
+                this.open_shortcuts_modal(window, cx);
             }))
             .on_action(cx.listener(|this, _: &CloseModal, window, cx| {
                 this.dismiss_modal(window, cx);
@@ -4514,6 +4585,7 @@ impl InventoryView {
             .child(self.render_title_bar(strings, cx))
             .child(self.render_navigation(strings, cx))
             .when_some(toolbar, |this, toolbar| this.child(toolbar))
+            .when_some(quick_filter_bar, |this, bar| this.child(bar))
             .child(
                 div()
                     .flex_1()
@@ -4526,6 +4598,7 @@ impl InventoryView {
             .when_some(task_bar, |this, bar| this.child(bar))
             .child(self.render_status_bar(strings, cx))
             .when_some(modal, |this, modal| this.child(modal))
+            .when_some(context_menu, |this, menu| this.child(menu))
             .when_some(drop_overlay, |this, overlay| this.child(overlay))
     }
 
@@ -4816,7 +4889,8 @@ impl InventoryView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let tokens = theme::tokens(cx);
-        let searching = !self.filter.query.trim().is_empty();
+        let searching = !self.filter.query.trim().is_empty()
+            || self.filter.quick != unis_core::QuickFilter::All;
         let state = state_view(
             IconName::Search,
             tokens.text_muted,
@@ -5102,6 +5176,9 @@ impl InventoryView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let tokens = theme::tokens(cx);
+        let install_location = app.install_location.clone();
+        let reg_path = registry_key_display_path(app);
+        let has_quick_links = install_location.is_some() || reg_path.is_some();
         let app = app.clone();
         let appx = is_appx(&app);
         let button = if appx {
@@ -5142,10 +5219,44 @@ impl InventoryView {
             .test_support()
             .flex_shrink_0()
             .w_full()
+            .gap(metrics::SPACE_2)
             .px(metrics::SPACE_4)
             .py(metrics::SPACE_3)
             .border_t_1()
             .border_color(tokens.border)
+            .when(has_quick_links, |this| {
+                this.child(
+                    h_flex()
+                        .w_full()
+                        .gap(metrics::SPACE_2)
+                        .when_some(install_location.clone(), |row, folder| {
+                            row.child(
+                                Button::new("details-open-folder")
+                                    .secondary()
+                                    .xsmall()
+                                    .flex_1()
+                                    .icon(IconName::Inspector)
+                                    .label(strings.details_open_folder.clone())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_install_folder(folder.clone(), cx);
+                                    })),
+                            )
+                        })
+                        .when_some(reg_path.clone(), |row, key_path| {
+                            row.child(
+                                Button::new("details-open-regedit")
+                                    .secondary()
+                                    .xsmall()
+                                    .flex_1()
+                                    .icon(IconName::Settings)
+                                    .label(strings.details_open_regedit.clone())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_registry_key(key_path.clone(), cx);
+                                    })),
+                            )
+                        }),
+                )
+            })
             .child(button)
     }
 
@@ -5334,6 +5445,7 @@ impl InventoryView {
                 px(500.),
                 self.render_self_uninstall_confirm(*installed, strings, &tokens, cx),
             ),
+            Modal::Shortcuts => (px(440.), self.render_shortcuts_modal(strings, &tokens, cx)),
         };
         let viewport = self.layout_viewport(window);
         let backdrop_height = f32::from(viewport.height)
@@ -11107,10 +11219,11 @@ fn texture_from_icon(icon: &AppIcon) -> Option<Arc<RenderImage>> {
 pub(crate) struct AppTable {
     locale: Locale,
     column_widths: ColumnWidths,
+    visible_columns: VisibleColumns,
     available_width: Option<Pixels>,
     snapshot: Arc<[InstalledApp]>,
     icons: Arc<BTreeMap<String, Arc<RenderImage>>>,
-    rows: Vec<usize>,
+    pub(crate) rows: Vec<usize>,
     filter: AppFilter,
     sort: SortSpec,
     sort_explicit: bool,
@@ -11119,6 +11232,7 @@ pub(crate) struct AppTable {
     last_visible_ids: Vec<String>,
     current_visible_ids: Vec<String>,
     selected_id: Option<String>,
+    pub(crate) pending_context_menu: Option<(InstalledApp, Point<Pixels>)>,
 }
 
 impl AppTable {
@@ -11126,6 +11240,7 @@ impl AppTable {
         Self {
             locale,
             column_widths: ColumnWidths::default(),
+            visible_columns: VisibleColumns::default(),
             available_width: None,
             snapshot: Arc::from(Vec::new().into_boxed_slice()),
             icons: Arc::new(BTreeMap::new()),
@@ -11138,6 +11253,7 @@ impl AppTable {
             last_visible_ids: Vec::new(),
             current_visible_ids: Vec::new(),
             selected_id: None,
+            pending_context_menu: None,
         }
     }
 
@@ -11147,6 +11263,35 @@ impl AppTable {
 
     fn set_column_widths(&mut self, widths: ColumnWidths) {
         self.column_widths = widths.clamped();
+    }
+
+    fn set_visible_columns(&mut self, visible: VisibleColumns) {
+        self.visible_columns = visible;
+    }
+
+    fn active_column_indices(&self) -> Vec<usize> {
+        let mut cols = Vec::with_capacity(COLUMNS.len());
+        cols.push(0);
+        if self.visible_columns.publisher {
+            cols.push(1);
+        }
+        if self.visible_columns.version {
+            cols.push(2);
+        }
+        if self.visible_columns.size {
+            cols.push(3);
+        }
+        if self.visible_columns.install_date {
+            cols.push(4);
+        }
+        cols
+    }
+
+    fn logical_column(&self, display_col: usize) -> usize {
+        self.active_column_indices()
+            .get(display_col)
+            .copied()
+            .unwrap_or(0)
     }
 
     fn set_available_width(&mut self, width: Option<Pixels>) -> bool {
@@ -11440,13 +11585,14 @@ impl AppTable {
 
     fn cell_text(&self, row: usize, col: usize) -> Option<SharedString> {
         let app = self.app_at(row)?;
-        Some(installed_app_cell_text(app, col, self.locale.strings()).into())
+        let logical_col = self.logical_column(col);
+        Some(installed_app_cell_text(app, logical_col, self.locale.strings()).into())
     }
 }
 
 impl TableDelegate for AppTable {
     fn columns_count(&self, _: &App) -> usize {
-        COLUMNS.len()
+        self.active_column_indices().len()
     }
 
     fn rows_count(&self, _: &App) -> usize {
@@ -11455,7 +11601,8 @@ impl TableDelegate for AppTable {
 
     fn column(&self, col: usize, _: &App) -> Column {
         let strings = self.locale.strings();
-        let key = COLUMNS.get(col).copied().unwrap_or(AppSortKey::Name);
+        let logical = self.logical_column(col);
+        let key = COLUMNS.get(logical).copied().unwrap_or(AppSortKey::Name);
         let sort = self.sort_indicator(key);
         let paddings = Edges {
             top: px(0.),
@@ -11463,7 +11610,7 @@ impl TableDelegate for AppTable {
             left: metrics::TABLE_CELL_PAD_X,
             right: metrics::TABLE_CELL_PAD_X,
         };
-        match col {
+        match logical {
             0 => Column::new("name", strings.col_name.clone())
                 .width(self.column_width(0))
                 .min_width(metrics::COL_NAME_MIN)
@@ -11504,7 +11651,8 @@ impl TableDelegate for AppTable {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) {
-        let Some(key) = COLUMNS.get(col_ix).copied() else {
+        let logical = self.logical_column(col_ix);
+        let Some(key) = COLUMNS.get(logical).copied() else {
             return;
         };
         let motion = theme::motion_spec(theme::effective_motion(cx));
@@ -11538,7 +11686,8 @@ impl TableDelegate for AppTable {
     ) -> impl IntoElement {
         let tokens = theme::tokens(cx);
         let strings = self.locale.strings();
-        let key = COLUMNS.get(col_ix).copied().unwrap_or(AppSortKey::Name);
+        let logical = self.logical_column(col_ix);
+        let key = COLUMNS.get(logical).copied().unwrap_or(AppSortKey::Name);
         let indicator = self.sort_indicator(key);
         let sorted = !matches!(indicator, ColumnSort::Default);
         let icon = match indicator {
@@ -11546,7 +11695,7 @@ impl TableDelegate for AppTable {
             ColumnSort::Descending => IconName::SortDescending,
             ColumnSort::Default => IconName::ChevronsUpDown,
         };
-        let label = match col_ix {
+        let label = match logical {
             0 => strings.col_name.clone(),
             1 => strings.col_publisher.clone(),
             2 => strings.col_version.clone(),
@@ -11554,7 +11703,7 @@ impl TableDelegate for AppTable {
             _ => strings.col_install_date.clone(),
         };
         h_flex()
-            .id(("app-sort-header", col_ix))
+            .id(("app-sort-header", logical))
             .test_support()
             .w_full()
             .h_full()
@@ -11617,9 +11766,10 @@ impl TableDelegate for AppTable {
         let Some(app) = self.app_at(row).cloned() else {
             return div().into_any_element();
         };
+        let logical = self.logical_column(col);
         let tokens = theme::tokens(cx);
         let strings = self.locale.strings();
-        match col {
+        match logical {
             0 => h_flex()
                 .h_full()
                 .items_center()
@@ -11691,6 +11841,16 @@ impl TableDelegate for AppTable {
             .map(row_motion::stable_row_hash)
             .unwrap_or(row_ix as u64);
         let mut row = div().id(("app-row", id));
+        if let Some(app) = self.app_at(row_ix).cloned() {
+            row = row.on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |table, event: &MouseDownEvent, _window, cx| {
+                    table.set_selected_row(row_ix, cx);
+                    table.delegate_mut().pending_context_menu = Some((app.clone(), event.position));
+                    cx.notify();
+                }),
+            );
+        }
         let selected = self
             .app_id_at(row_ix)
             .is_some_and(|app_id| self.selected_id.as_deref() == Some(app_id));
@@ -11748,6 +11908,7 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(focus_search, FocusSearch, Some("UnisInventory")),
         KeyBinding::new(open_locator, OpenLocator, Some("UnisInventory")),
+        KeyBinding::new("f1", ShowShortcuts, Some("UnisInventory")),
         KeyBinding::new("escape", CloseModal, Some("UnisInventory")),
         KeyBinding::new("escape", CloseModal, Some("UnisModal")),
         KeyBinding::new("delete", UninstallSelected, Some("UnisInventory")),
@@ -11803,6 +11964,7 @@ mod tests {
         table.set_filter(AppFilter {
             query: "zeta".to_string(),
             category: AppCategory::SystemComponents,
+            ..AppFilter::default()
         });
         assert_eq!(table.rows.len(), 1);
         assert_eq!(table.app_id_at(0), Some("system"));
@@ -12604,6 +12766,39 @@ mod headless_tests {
             let mut state = self.state.lock();
             state.calls.push("self_uninstall".to_string());
             state.self_uninstall_result.clone()
+        }
+
+        fn open_registry_key(&self, reg_path: &str) -> Result<(), String> {
+            let mut state = self.state.lock();
+            state.calls.push(format!("open_regedit:{reg_path}"));
+            Ok(())
+        }
+
+        fn apply_cli_path(&self, enabled: bool) -> Result<(), String> {
+            let mut state = self.state.lock();
+            state.calls.push(format!("cli_path:{enabled}"));
+            Ok(())
+        }
+
+        fn apply_explorer_context_menu(&self, enabled: bool) -> Result<(), String> {
+            let mut state = self.state.lock();
+            state.calls.push(format!("explorer_menu:{enabled}"));
+            Ok(())
+        }
+
+        fn export_inventory(
+            &self,
+            apps: &[InstalledApp],
+            format: unis_core::ExportFormat,
+        ) -> Result<PathBuf, String> {
+            let mut state = self.state.lock();
+            state
+                .calls
+                .push(format!("export:{}:{}", format.extension(), apps.len()));
+            Ok(PathBuf::from(format!(
+                r"C:\Users\Contoso\Downloads\unis-apps.{}",
+                format.extension()
+            )))
         }
     }
 
@@ -22223,5 +22418,124 @@ mod headless_tests {
         });
         cx.run_until_parked();
         assert!(actions.calls().contains(&"self_uninstall".to_string()));
+    }
+
+    #[gpui_kit::test]
+    fn daily_ux_quick_filters_export_context_menu_columns_and_integration(cx: &mut TestAppContext) {
+        let actions = Arc::new(FakeActions::new());
+        let backend = Arc::new(MemorySettingsBackend::default());
+        let (view, cx) = open_view_with_settings(
+            cx,
+            FakeSource::ok(fixture_apps()),
+            actions.clone(),
+            Locale::En,
+            backend.clone(),
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+
+        // Quick filters narrow rows cleanly and reset via filter-chip-all.
+        cx.update(|window, cx| {
+            window.click("filter-chip-user", cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.table.read(cx).delegate().rows_count(cx), 1);
+        });
+        cx.update(|window, cx| {
+            window.click("filter-chip-all", cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.table.read(cx).delegate().rows_count(cx), 2);
+        });
+
+        // Export CSV and JSON invoke AppActions::export_inventory.
+        cx.update(|window, cx| {
+            window.click("export-csv", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        assert!(actions.calls().iter().any(|c| c == "export:csv:2"));
+
+        cx.update(|window, cx| {
+            window.click("export-json", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        assert!(actions.calls().iter().any(|c| c == "export:json:2"));
+
+        // Details quick actions open folder & registry editor (select Contoso which has an install folder).
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.table
+                    .update(cx, |table, cx| table.set_selected_row(0, cx));
+            });
+            window.render_frame(cx);
+            window.click("details-open-folder", cx);
+            window.click("details-open-regedit", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        assert!(actions.calls().iter().any(|c| c.starts_with("reveal:")));
+        assert!(
+            actions
+                .calls()
+                .iter()
+                .any(|c| c.starts_with("open_regedit:"))
+        );
+
+        // Context menu opens and can add an app to exclusions.
+        cx.update(|window, cx| {
+            let app = fixture_apps().remove(0);
+            view.update(cx, |view, cx| {
+                view.open_app_context_menu(app, point(px(120.), px(180.)), cx);
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("app-context-menu").is_some());
+            window.click("ctx-exclude-app", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            backend.last_saved().map(|s| s.exclusions.app_ids.len()),
+            Some(1)
+        );
+
+        // Shortcuts modal opens from quick-filter bar and closes on close button.
+        cx.update(|window, cx| {
+            window.click("open-shortcuts", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("shortcuts-modal").is_some());
+            window.click("shortcuts-close", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("shortcuts-modal").is_none());
+        });
+
+        // Visible columns toggle updates live table column count.
+        tall_settings_window(cx);
+        cx.update(|window, cx| {
+            window.click("nav-settings", cx);
+            window.render_frame(cx);
+            window.click("settings-col-publisher", cx);
+            window.click("settings-col-install-date", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.table.read(cx).delegate().columns_count(cx), 3);
+        });
+
+        // Windows integration toggles invoke AppActions hooks.
+        cx.update(|window, cx| {
+            window.click("settings-cat-safety", cx);
+            window.render_frame(cx);
+            window.click("settings-cli-path", cx);
+            window.click("settings-explorer-menu", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        assert!(actions.calls().contains(&"cli_path:true".to_string()));
+        assert!(actions.calls().contains(&"explorer_menu:true".to_string()));
     }
 }
