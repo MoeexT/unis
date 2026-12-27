@@ -32,6 +32,33 @@ pub struct UninstallEntry {
     pub windows_installer: bool,
 }
 
+/// Optional rich registry metadata read lazily for details, Modify/Repair, and links.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RegistryExtraMetadata {
+    pub modify_path: Option<String>,
+    pub url_info_about: Option<String>,
+    pub help_link: Option<String>,
+    pub no_modify: bool,
+    pub no_remove: bool,
+}
+
+/// Read `ModifyPath`, `URLInfoAbout`, `HelpLink`, `NoModify`, and `NoRemove` for one Uninstall entry.
+pub fn read_uninstall_extra_metadata(
+    hive: RegistryHive,
+    view: RegistryView,
+    key: &str,
+) -> RegistryExtraMetadata {
+    #[cfg(windows)]
+    {
+        system::read_extra_metadata(hive, view, key).unwrap_or_default()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hive, view, key);
+        RegistryExtraMetadata::default()
+    }
+}
+
 /// Source of uninstall entries.
 ///
 /// Tests inject an in-memory implementation instead of touching the real
@@ -57,7 +84,10 @@ mod system {
     };
     use windows::core::{PCWSTR, PWSTR};
 
-    use super::{UNINSTALL_KEY_PATH, UninstallEntry, UninstallRegistry, WindowsRegistry};
+    use super::{
+        RegistryExtraMetadata, UNINSTALL_KEY_PATH, UninstallEntry, UninstallRegistry,
+        WindowsRegistry,
+    };
     use crate::PlatformError;
     use unis_core::{RegistryHive, RegistryView};
 
@@ -237,6 +267,26 @@ mod system {
                 .is_some_and(|value| value != 0),
             windows_installer: read_dword(subkey.0, "WindowsInstaller")
                 .is_some_and(|value| value != 0),
+        })
+    }
+
+    pub(super) fn read_extra_metadata(
+        hive: RegistryHive,
+        view: RegistryView,
+        key: &str,
+    ) -> Option<RegistryExtraMetadata> {
+        let root = match hive {
+            RegistryHive::LocalMachine => HKEY_LOCAL_MACHINE,
+            RegistryHive::CurrentUser => HKEY_CURRENT_USER,
+        };
+        let parent = open_key(root, UNINSTALL_KEY_PATH, view).ok()??;
+        let subkey = open_key(parent.0, key, view).ok()??;
+        Some(RegistryExtraMetadata {
+            modify_path: read_string(subkey.0, "ModifyPath"),
+            url_info_about: read_string(subkey.0, "URLInfoAbout"),
+            help_link: read_string(subkey.0, "HelpLink"),
+            no_modify: read_dword(subkey.0, "NoModify").is_some_and(|v| v != 0),
+            no_remove: read_dword(subkey.0, "NoRemove").is_some_and(|v| v != 0),
         })
     }
 

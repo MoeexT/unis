@@ -11,6 +11,7 @@ pub mod icons;
 pub mod integration;
 pub mod inventory;
 pub mod leftover;
+pub mod m8;
 pub mod occupancy;
 pub mod owner;
 pub mod receipt;
@@ -67,6 +68,14 @@ pub use leftover::{
     try_capture_leftover_session_with, verify_selected_leftovers_observed,
     verify_selected_leftovers_observed_with,
 };
+pub use m8::{
+    compute_app_footprint, discover_ecosystem_apps, enrich_app, evaluate_appx_removal_with,
+    inspect_locking_process, launch_modify_command, load_custom_rules, plan_force_removal,
+    plan_inferred_silent_uninstall, remove_appx_package_verified,
+    remove_appx_package_verified_with, resolve_custom_rules_path,
+    schedule_delete_on_reboot_checked, terminate_locking_process_checked,
+    uninstaller_executable_path,
+};
 pub use occupancy::{
     check_occupancy, check_occupancy_with, check_selected_occupancy, check_selected_occupancy_with,
 };
@@ -84,11 +93,12 @@ pub use uninstall::{
     execute_uninstall_system, plan_uninstall, resolve_target,
 };
 pub use unis_platform::{
-    InstanceGuard, SingleInstanceOutcome, acquire_single_instance, attach_parent_console,
-    has_redirection_guard, local_utc_offset_seconds, relaunch_without_redirection_guard, unix_now,
+    EcosystemApp, EcosystemKind, ProcessRiskLevel, ProcessSecurityInfo, RestorePlan,
+    RestorePlanItem, RestoreReport, WindowPickOutcome, WindowPickerCopy,
 };
 pub use unis_platform::{
-    RestorePlan, RestorePlanItem, RestoreReport, WindowPickOutcome, WindowPickerCopy,
+    InstanceGuard, SingleInstanceOutcome, acquire_single_instance, attach_parent_console,
+    has_redirection_guard, local_utc_offset_seconds, relaunch_without_redirection_guard, unix_now,
 };
 
 /// Errors surfaced by application use cases.

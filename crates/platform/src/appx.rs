@@ -14,6 +14,11 @@ pub trait AppxPackageSource {
     fn read_appx_packages(&self) -> Result<Vec<AppxPackage>, PlatformError>;
 }
 
+/// Port for removing a verified current-user AppX/MSIX package by exact full name.
+pub trait AppxPackageRemover {
+    fn remove_appx_package(&self, full_name: &str) -> Result<(), PlatformError>;
+}
+
 /// The real Windows package manager for the current user.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WindowsAppxPackages;
@@ -66,8 +71,36 @@ mod system {
     use windows::Management::Deployment::PackageManager;
     use windows::core::{HSTRING, init_mta};
 
-    use super::{AppxPackageSource, WindowsAppxPackages};
+    use super::{AppxPackageRemover, AppxPackageSource, WindowsAppxPackages};
     use crate::PlatformError;
+
+    impl AppxPackageRemover for WindowsAppxPackages {
+        fn remove_appx_package(&self, full_name: &str) -> Result<(), PlatformError> {
+            let trimmed = full_name.trim();
+            if trimmed.is_empty() || trimmed.contains('\0') {
+                return Err(PlatformError::InvalidProgram);
+            }
+            if let Some(sandbox) = std::env::var_os("UNIS_SANDBOX_ROOT").filter(|v| !v.is_empty()) {
+                let dir = std::path::PathBuf::from(sandbox).join("appx");
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = std::fs::write(dir.join("last_removed.txt"), trimmed);
+                return Ok(());
+            }
+            init_mta().map_err(|_| PlatformError::AppxEnumeration)?;
+            let manager = PackageManager::new().map_err(|_| PlatformError::AppxEnumeration)?;
+            let op = manager
+                .RemovePackageAsync(&HSTRING::from(trimmed))
+                .map_err(|_| PlatformError::AppxEnumeration)?;
+            let result = op.join().map_err(|_| PlatformError::AppxEnumeration)?;
+            let err_code = result.ExtendedErrorCode().unwrap_or_default();
+            if err_code.is_err() {
+                return Err(PlatformError::ProcessLaunch {
+                    code: err_code.0 as u32,
+                });
+            }
+            Ok(())
+        }
+    }
 
     impl AppxPackageSource for WindowsAppxPackages {
         fn read_appx_packages(&self) -> Result<Vec<AppxPackage>, PlatformError> {
@@ -143,6 +176,13 @@ mod system {
 #[cfg(not(windows))]
 impl AppxPackageSource for WindowsAppxPackages {
     fn read_appx_packages(&self) -> Result<Vec<AppxPackage>, PlatformError> {
+        Err(PlatformError::Unsupported)
+    }
+}
+
+#[cfg(not(windows))]
+impl AppxPackageRemover for WindowsAppxPackages {
+    fn remove_appx_package(&self, _full_name: &str) -> Result<(), PlatformError> {
         Err(PlatformError::Unsupported)
     }
 }

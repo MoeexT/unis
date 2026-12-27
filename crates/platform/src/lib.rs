@@ -7,7 +7,9 @@ pub mod appearance;
 pub mod appx;
 pub mod backup;
 pub mod discovery;
+pub mod ecosystems;
 pub mod elevation;
+pub mod fingerprint;
 pub mod history;
 pub mod host;
 pub mod icons;
@@ -19,10 +21,12 @@ pub mod owner;
 pub mod pe_info;
 pub mod picker;
 pub mod process;
+pub mod process_control;
 pub mod registry;
 pub mod self_uninstall;
 pub mod settings;
 pub mod shortcut;
+pub mod sizing;
 pub mod snapshot;
 pub mod time;
 pub mod verification;
@@ -37,6 +41,10 @@ pub use discovery::{
     LeftoverDiscoveryObserver, LeftoverLocationDiscovery, NoopLeftoverDiscoveryObserver,
     RegistryDiscoveryProgress, WindowsLeftoverLocationDiscovery,
 };
+pub use ecosystems::{
+    EcosystemApp, EcosystemKind, discover_all_ecosystem_apps, discover_epic_apps,
+    discover_scoop_apps, discover_steam_apps, discover_winget_portable_apps,
+};
 pub use elevation::{
     CleanupElevationBroker, ElevatedRunOutcome, ElevationBroker, OpenedCleanupElevationRequest,
     PendingElevationFiles, WindowsCleanupElevationBroker, WindowsElevationBroker,
@@ -47,6 +55,7 @@ pub use elevation::{
     read_elevation_response, remove_ipc_file, result_path_for, write_cleanup_elevation_response,
     write_elevation_response,
 };
+pub use fingerprint::{fingerprint_installer_file, verify_authenticode_signature};
 pub use history::{FileHistoryStore, HistoryStore, default_history_path, history_path_with};
 pub use host::{
     InstanceGuard, SingleInstanceOutcome, acquire_single_instance, attach_parent_console,
@@ -70,7 +79,14 @@ pub use process::{
     NoopProcessObserver, ProcessObserver, ProcessRunOutcome, ProcessRunner, ProcessSpec,
     TimeoutDecision, WindowsProcessRunner,
 };
-pub use registry::{UninstallEntry, UninstallRegistry, WindowsRegistry};
+pub use process_control::{
+    ProcessRiskLevel, ProcessSecurityInfo, inspect_process_security, schedule_delete_on_reboot,
+    terminate_locking_process,
+};
+pub use registry::{
+    RegistryExtraMetadata, UninstallEntry, UninstallRegistry, WindowsRegistry,
+    read_uninstall_extra_metadata,
+};
 pub use self_uninstall::{
     SelfUninstallReport, SelfUninstallTargets, clean_self_data, default_self_uninstall_targets,
     find_inno_uninstaller, installed_inno_uninstaller, launch_inno_uninstaller,
@@ -78,6 +94,9 @@ pub use self_uninstall::{
 };
 pub use settings::{FileSettingsStore, SettingsStore, default_settings_path, settings_path_with};
 pub use shortcut::{discover_shortcuts_observed, is_shortcut_file, resolve_shortcut};
+pub use sizing::{
+    DirectorySizeResult, SizeLimits, calculate_app_footprint, calculate_directory_size,
+};
 pub use snapshot::{
     NoopSnapshotObserver, SnapshotLimits, SnapshotObserver, SnapshotPhase, SnapshotProgress,
     SnapshotSource, WindowsSnapshotSource,
@@ -201,4 +220,6 @@ pub(crate) fn windows_error_code(error: &windows::core::Error) -> u32 {
     }
 }
 pub use appearance::{current_system_appearance, material_capabilities};
-pub use appx::{AppxPackageSource, WindowsAppxPackages, open_apps_and_features_settings};
+pub use appx::{
+    AppxPackageRemover, AppxPackageSource, WindowsAppxPackages, open_apps_and_features_settings,
+};
