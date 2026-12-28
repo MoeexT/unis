@@ -162,6 +162,8 @@ pub enum PlatformError {
     InvalidElevationResponse,
     #[error("IPC error: {reason}")]
     Ipc { reason: &'static str },
+    #[error("update server returned HTTP {status}")]
+    UpdateHttp { status: u16 },
     #[error("no icon could be extracted from the file")]
     IconNotFound,
     #[error("icon extraction failed (Windows error {code})")]

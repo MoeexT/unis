@@ -13,6 +13,14 @@ use crate::{UpdateChannel, UpdateSettings, build_info, sha256_hex};
 /// Current manifest schema version understood by this client.
 pub const UPDATE_MANIFEST_SCHEMA_VERSION: u32 = 1;
 
+/// Public GitHub acceleration prefixes offered in Settings. Each prefix takes
+/// the complete GitHub URL as its suffix rather than acting as a mirror base.
+pub const UPDATE_ACCELERATION_PRESETS: [&str; 3] = [
+    "https://gh-proxy.com/",
+    "https://gh-proxy.org/",
+    "https://ghfast.top/",
+];
+
 /// Pinned unis release signing Minisign public key (Ed25519).
 /// Replaced with the project's offline release signing key before publishing signed tags.
 pub const OFFICIAL_MINISIGN_PUBLIC_KEY: &str =
@@ -271,6 +279,7 @@ pub enum UpdateVerifyError {
     ReleaseNotesTampered,
     InvalidAssetHash(String),
     InsecureUrl(String),
+    InvalidUpdateRoute,
 }
 
 impl fmt::Display for UpdateVerifyError {
@@ -317,6 +326,9 @@ impl fmt::Display for UpdateVerifyError {
             }
             Self::InvalidAssetHash(name) => write!(f, "invalid SHA-256 digest for asset '{name}'"),
             Self::InsecureUrl(url) => write!(f, "refused non-HTTPS update URL '{url}'"),
+            Self::InvalidUpdateRoute => {
+                write!(f, "invalid update mirror, prefix, or proxy route")
+            }
         }
     }
 }
@@ -372,34 +384,192 @@ pub fn resolve_manifest_urls(
     settings: &UpdateSettings,
 ) -> Result<(String, String), UpdateVerifyError> {
     let filename = channel_manifest_filename(settings.channel);
-    let base = match settings.mirror_or_proxy.as_deref() {
-        Some(custom) if is_mirror_url(custom) => custom.trim_end_matches('/').to_string(),
-        _ => format!(
-            "https://github.com/{}/releases/latest/download",
-            build_info::RELEASES_REPO
-        ),
+    let github_url = format!(
+        "https://github.com/{}/releases/latest/download/{filename}",
+        build_info::RELEASES_REPO
+    );
+    let manifest_url = match settings
+        .mirror_or_proxy
+        .as_deref()
+        .map(normalize_update_route)
+        .transpose()
+        .map_err(|_| UpdateVerifyError::InvalidUpdateRoute)?
+        .flatten()
+    {
+        Some(route) if route.starts_with("proxy:") || route.starts_with("http://") => github_url,
+        Some(route) if route.starts_with("prefix:") => {
+            format!("{}{github_url}", route.trim_start_matches("prefix:"))
+        }
+        Some(route) if acceleration_prefix(&route).is_some() => format!("{route}{github_url}"),
+        Some(route) => format!("{}/{filename}", route.trim_end_matches('/')),
+        None => github_url,
     };
-    validate_https_url(&base)?;
-    let manifest_url = format!("{base}/{filename}");
+    validate_https_url(&manifest_url)?;
     let sig_url = format!("{manifest_url}.minisig");
     Ok((manifest_url, sig_url))
 }
 
-/// Extract an HTTP/HTTPS proxy URL if `mirror_or_proxy` looks like a proxy (`proxy:...` or `http://` proxy).
+/// Extract the configured HTTP/HTTPS proxy URL.
+///
+/// The dedicated `proxy` field is authoritative. Older settings stored the
+/// proxy in `mirror_or_proxy` with a `proxy:` or `http://` form, so those
+/// values remain readable until the settings migration rewrites them.
 pub fn extract_proxy_url(settings: &UpdateSettings) -> Option<String> {
+    if let Some(proxy) = settings.proxy.as_deref() {
+        let normalized = normalize_proxy_setting(proxy).ok().flatten();
+        if normalized.is_some() {
+            return normalized;
+        }
+    }
     let raw = settings.mirror_or_proxy.as_deref()?.trim();
-    if let Some(rest) = raw.strip_prefix("proxy:") {
-        let trimmed = rest.trim();
-        return (!trimmed.is_empty()).then(|| trimmed.to_string());
+    let candidate = raw.strip_prefix("proxy:").unwrap_or(raw);
+    if !raw.starts_with("proxy:") && !raw.starts_with("http://") {
+        return None;
     }
-    if raw.starts_with("http://") {
-        return Some(raw.to_string());
-    }
-    None
+    normalize_proxy_url(candidate)
 }
 
-fn is_mirror_url(raw: &str) -> bool {
-    raw.trim().starts_with("https://")
+/// Validate and canonicalize the standalone proxy setting edited in Settings.
+pub fn normalize_proxy_setting(raw: &str) -> Result<Option<String>, &'static str> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    if raw.len() > 512 || raw.chars().any(char::is_whitespace) {
+        return Err("proxy is too long or contains whitespace");
+    }
+    let candidate = raw.strip_prefix("proxy:").unwrap_or(raw);
+    normalize_proxy_url(candidate)
+        .map(Some)
+        .ok_or("proxy must be an HTTP or HTTPS URL with a host")
+}
+
+/// Validate the download route edited in Settings, excluding proxy URLs.
+///
+/// The route and proxy are independent dimensions: a mirror or acceleration
+/// prefix changes the download URL, while the proxy changes how that URL is
+/// reached. Keeping proxy forms out of this field prevents the UI from
+/// presenting them as mutually exclusive choices.
+pub fn normalize_mirror_route(raw: &str) -> Result<Option<String>, &'static str> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    if raw.len() > 512 || raw.chars().any(char::is_whitespace) {
+        return Err("update route is too long or contains whitespace");
+    }
+    if raw.starts_with("proxy:") || raw.starts_with("http://") {
+        return Err("proxy belongs in the network proxy setting");
+    }
+    if let Some(prefix) = raw.strip_prefix("prefix:") {
+        return normalize_https_prefix(prefix).map(|value| Some(format!("prefix:{value}")));
+    }
+    if let Some(preset) = acceleration_prefix(raw) {
+        return Ok(Some(preset.to_string()));
+    }
+    if raw.starts_with("https://") {
+        return normalize_https_base(raw).map(Some);
+    }
+    Err("update route must be an HTTPS mirror or HTTPS prefix")
+}
+
+/// Normalize a proxy value from the environment for use as a fallback.
+///
+/// Environment proxy variables do not carry the `proxy:` disambiguator used by
+/// unis settings, so only explicit HTTP/HTTPS proxy URLs are accepted here.
+pub fn normalize_environment_proxy(raw: &str) -> Option<String> {
+    let candidate = raw.trim().strip_prefix("proxy:").unwrap_or(raw.trim());
+    normalize_proxy_url(candidate)
+}
+
+/// Validate and canonicalize the editable update route stored in Settings.
+///
+/// - empty -> direct GitHub
+/// - `proxy:https://...`, `proxy:http://...`, or plain `http://...` -> proxy
+/// - a known acceleration preset or `prefix:https://...` -> GitHub URL prefix
+/// - any other `https://...` -> mirror base URL
+pub fn normalize_update_route(raw: &str) -> Result<Option<String>, &'static str> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    if raw.len() > 512 || raw.chars().any(char::is_whitespace) {
+        return Err("update route is too long or contains whitespace");
+    }
+    if let Some(prefix) = raw.strip_prefix("prefix:") {
+        return normalize_https_prefix(prefix).map(|value| Some(format!("prefix:{value}")));
+    }
+    if let Some(proxy) = raw.strip_prefix("proxy:") {
+        return normalize_proxy_url(proxy)
+            .map(|value| Some(format!("proxy:{value}")))
+            .ok_or("proxy must be an HTTP or HTTPS URL with a host");
+    }
+    if let Some(preset) = acceleration_prefix(raw) {
+        return Ok(Some(preset.to_string()));
+    }
+    if raw.starts_with("http://") {
+        return normalize_proxy_url(raw)
+            .map(|value| Some(format!("proxy:{value}")))
+            .ok_or("proxy must be an HTTP or HTTPS URL with a host");
+    }
+    if raw.starts_with("https://") {
+        return normalize_https_base(raw).map(Some);
+    }
+    Err("update route must be an HTTPS mirror, HTTPS prefix, or HTTP/HTTPS proxy")
+}
+
+fn acceleration_prefix(raw: &str) -> Option<&'static str> {
+    let normalized = raw.trim().trim_end_matches('/');
+    UPDATE_ACCELERATION_PRESETS.iter().copied().find(|preset| {
+        preset
+            .trim_end_matches('/')
+            .eq_ignore_ascii_case(normalized)
+    })
+}
+
+fn normalize_https_base(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let rest = trimmed
+        .strip_prefix("https://")
+        .ok_or("mirror must use HTTPS")?;
+    let host = rest.split('/').next().unwrap_or_default();
+    if host.is_empty() || trimmed.contains(['?', '#']) {
+        return Err("HTTPS mirror must contain a host and no query or fragment");
+    }
+    Ok(trimmed.to_string())
+}
+
+fn normalize_https_prefix(raw: &str) -> Result<String, &'static str> {
+    let base = normalize_https_base(raw)?;
+    Ok(format!("{base}/"))
+}
+
+fn normalize_proxy_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))?;
+    let host = rest.split('/').next().unwrap_or_default();
+    if host.is_empty() || trimmed.contains(['?', '#']) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Extract the published stable tag from GitHub's latest-release API response.
+pub fn parse_github_latest_release_tag(raw: &[u8]) -> Option<String> {
+    #[derive(Deserialize)]
+    struct LatestRelease {
+        tag_name: String,
+        #[serde(default)]
+        draft: bool,
+        #[serde(default)]
+        prerelease: bool,
+    }
+
+    let release: LatestRelease = serde_json::from_slice(raw).ok()?;
+    let tag = release.tag_name.trim();
+    (!release.draft && !release.prerelease && !tag.is_empty()).then(|| tag.to_string())
 }
 
 /// Enforce HTTPS on all update endpoints (blocks plain `http://` MITM downgrade).
@@ -745,5 +915,88 @@ mod tests {
             extract_proxy_url(&settings).as_deref(),
             Some("http://127.0.0.1:7890")
         );
+        let (proxied, _) = resolve_manifest_urls(&settings).expect("proxied urls");
+        assert!(proxied.starts_with("https://github.com/"));
+
+        settings.mirror_or_proxy = Some("https://gh-proxy.com/".to_string());
+        let (prefixed, _) = resolve_manifest_urls(&settings).expect("prefixed urls");
+        assert!(
+            prefixed.starts_with("https://gh-proxy.com/https://github.com/"),
+            "an acceleration preset prefixes the complete GitHub URL: {prefixed}"
+        );
+        assert!(extract_proxy_url(&settings).is_none());
+    }
+
+    #[test]
+    fn proxy_and_acceleration_route_compose_independently() {
+        let mut settings = UpdateSettings {
+            mirror_or_proxy: Some("https://ghfast.top/".to_string()),
+            proxy: Some("http://127.0.0.1:7890".to_string()),
+            ..UpdateSettings::default()
+        };
+        let (manifest, _) = resolve_manifest_urls(&settings).expect("accelerated urls");
+        assert!(manifest.starts_with("https://ghfast.top/https://github.com/"));
+        assert_eq!(
+            extract_proxy_url(&settings).as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+
+        settings.proxy = Some("proxy:https://proxy.example:8443/".to_string());
+        assert_eq!(
+            extract_proxy_url(&settings).as_deref(),
+            Some("https://proxy.example:8443")
+        );
+
+        let migrated = UpdateSettings {
+            mirror_or_proxy: Some("proxy:http://127.0.0.1:7890".to_string()),
+            ..UpdateSettings::default()
+        }
+        .normalized();
+        assert_eq!(migrated.mirror_or_proxy, None);
+        assert_eq!(migrated.proxy.as_deref(), Some("http://127.0.0.1:7890"));
+
+        assert_eq!(normalize_proxy_setting("  "), Ok(None));
+        assert_eq!(
+            normalize_proxy_setting("http://127.0.0.1:7890/").unwrap(),
+            Some("http://127.0.0.1:7890".to_string())
+        );
+        assert!(normalize_proxy_setting("ftp://example.test").is_err());
+        assert_eq!(
+            normalize_mirror_route("https://gh-proxy.org").unwrap(),
+            Some("https://gh-proxy.org/".to_string())
+        );
+        assert!(normalize_mirror_route("http://127.0.0.1:7890").is_err());
+    }
+
+    #[test]
+    fn editable_update_routes_are_validated_and_canonicalized() {
+        assert_eq!(normalize_update_route("   "), Ok(None));
+        assert_eq!(
+            normalize_update_route("https://gh-proxy.org").unwrap(),
+            Some("https://gh-proxy.org/".to_string())
+        );
+        assert_eq!(
+            normalize_update_route("prefix:https://accelerator.example").unwrap(),
+            Some("prefix:https://accelerator.example/".to_string())
+        );
+        assert_eq!(
+            normalize_update_route("http://127.0.0.1:7890/").unwrap(),
+            Some("proxy:http://127.0.0.1:7890".to_string())
+        );
+        assert_eq!(
+            normalize_update_route("proxy:https://proxy.example:8443").unwrap(),
+            Some("proxy:https://proxy.example:8443".to_string())
+        );
+        assert_eq!(
+            normalize_update_route("https://mirror.example/unis/").unwrap(),
+            Some("https://mirror.example/unis".to_string())
+        );
+        assert!(normalize_update_route("http://").is_err());
+        assert!(normalize_update_route("ftp://example.test").is_err());
+        assert_eq!(
+            normalize_environment_proxy(" http://127.0.0.1:7890/ "),
+            Some("http://127.0.0.1:7890".to_string())
+        );
+        assert_eq!(normalize_environment_proxy("not a proxy"), None);
     }
 }

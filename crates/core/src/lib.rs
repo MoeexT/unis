@@ -168,9 +168,11 @@ pub use uninstall_plan::{
 };
 pub use updater::{
     Ed25519Verifier, MinisignPublicKey, MinisignSignature, MldsaVerifier,
-    OFFICIAL_MINISIGN_PUBLIC_KEY, PendingUpdateState, SemVer, UPDATE_MANIFEST_SCHEMA_VERSION,
-    UpdateAsset, UpdateAssetKind, UpdateCheckResult, UpdateManifest, UpdateVerifyError,
-    channel_manifest_filename, channel_slug, decode_base64, encode_base64, extract_proxy_url,
+    OFFICIAL_MINISIGN_PUBLIC_KEY, PendingUpdateState, SemVer, UPDATE_ACCELERATION_PRESETS,
+    UPDATE_MANIFEST_SCHEMA_VERSION, UpdateAsset, UpdateAssetKind, UpdateCheckResult,
+    UpdateManifest, UpdateVerifyError, channel_manifest_filename, channel_slug, decode_base64,
+    encode_base64, extract_proxy_url, normalize_environment_proxy, normalize_mirror_route,
+    normalize_proxy_setting, normalize_update_route, parse_github_latest_release_tag,
     resolve_manifest_urls, validate_https_url, verify_signed_update_manifest,
 };
 pub use windows_path::{NormalizedPath, WindowsPathError};

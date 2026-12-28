@@ -190,9 +190,10 @@ fn winhttp_get(
 ) -> Result<Vec<u8>, PlatformError> {
     use windows::Win32::Networking::WinHttp::{
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_NAMED_PROXY, WINHTTP_FLAG_SECURE,
+        WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP,
         WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect,
         WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData,
-        WinHttpReceiveResponse, WinHttpSendRequest,
+        WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
     };
     use windows::core::PCWSTR;
 
@@ -268,6 +269,23 @@ fn winhttp_get(
     }
     let _request_guard = HandleGuard(request);
 
+    let redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+    let redirect_bytes = redirect_policy.to_ne_bytes();
+    // SAFETY: The request handle is valid and the byte slice covers one
+    // `DWORD` option value for the duration of the call.
+    let redirect = unsafe {
+        WinHttpSetOption(
+            Some(request),
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            Some(&redirect_bytes),
+        )
+    };
+    if redirect.is_err() {
+        return Err(PlatformError::Ipc {
+            reason: "WinHttpSetOption redirect policy failed",
+        });
+    }
+
     // SAFETY: Sending the prepared HTTPS GET request with no extra headers or body.
     let sent = unsafe { WinHttpSendRequest(request, None, None, 0, 0, 0) };
     if sent.is_err() {
@@ -297,9 +315,14 @@ fn winhttp_get(
             std::ptr::null_mut(),
         )
     };
-    if status_ok.is_err() || status_code != 200 {
+    if status_ok.is_err() {
         return Err(PlatformError::Ipc {
-            reason: "update server returned non-200 status",
+            reason: "WinHttpQueryHeaders status query failed",
+        });
+    }
+    if status_code != 200 {
+        return Err(PlatformError::UpdateHttp {
+            status: status_code.min(u32::from(u16::MAX)) as u16,
         });
     }
 

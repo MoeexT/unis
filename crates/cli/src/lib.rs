@@ -1247,7 +1247,21 @@ fn run_cli(cli: Cli, backend: &dyn CliBackend, io: &mut CliIo<'_>) -> anyhow::Re
                 };
             }
             if let Some(m) = mirror_or_proxy {
-                settings.mirror_or_proxy = Some(m);
+                match unis_core::normalize_update_route(&m) {
+                    Ok(Some(route)) => {
+                        if let Some(proxy) = route.strip_prefix("proxy:") {
+                            settings.proxy = Some(proxy.to_string());
+                        } else {
+                            settings.mirror_or_proxy = Some(route);
+                        }
+                    }
+                    Ok(None) => {
+                        settings.mirror_or_proxy = None;
+                    }
+                    Err(_) => {
+                        settings.mirror_or_proxy = Some(m);
+                    }
+                }
             }
             let result = backend.check_for_updates(&settings)?;
             if json {

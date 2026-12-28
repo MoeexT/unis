@@ -47,7 +47,7 @@ Entry rules:
    - Portable build runs directly and writes no registry entries (other than settings/logs)
    - CLI `--json` output and exit codes match the contract
 4. **Build**: run `powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1` for x64 (later ARM64) to produce the portable exe and installer under `dist/`: `unis-<version>-x64.exe`, `unis-<version>-x64-setup.exe`, `LICENSE`, and `SHA256SUMS.txt`. Adjust with `-Version`, `-Iscc`, `-OutputDir`, and `-SkipBuild`. `scripts\verify-release.ps1` checks the expected files, every SHA-256 entry, and that the portable executable reports the package version.
-5. **Sign**: decide whether minisign signs update packages and checksum files before release; an Authenticode certificate is optional to reduce SmartScreen and antivirus false positives.
+5. **Sign**: sign every published channel manifest (`latest.json`, `rc.json`, `nightly.json`) with the offline Minisign release key that matches `OFFICIAL_MINISIGN_PUBLIC_KEY` in `crates/core/src/updater.rs`, and upload the detached `<manifest>.minisig` next to it. `build-release.ps1` and `release.yml` currently produce and upload only the unsigned manifest: the in-app updater rejects unsigned manifests by design, so a newer stable release without a valid `.minisig` is reported as an error instead of being offered. Wire manifest signing into the pipeline before relying on in-app updates for a release. An Authenticode certificate is optional to reduce SmartScreen and antivirus false positives.
 6. **Publish**: push a `vX.Y.Z` tag → `.github/workflows/release.yml` verifies the tag matches the `Cargo.toml` version → runs the full checks (fmt, typos, clippy, tests, audit, deny) → installs the pinned Inno Setup 6.7.4 compiler → builds x64 → verifies the artifact checksums and portable `--version` → runs the performance budget check and silent install/upgrade/uninstall smoke → generates release notes from the matching `CHANGELOG.md` section → uploads the package artifact. The publish job then downloads that artifact, verifies it again, and creates the GitHub Release with the portable exe, installer, `LICENSE`, `SHA256SUMS.txt`, release notes, and verification instructions.
 7. **After release**: optionally submit to VirusTotal and link results in the release notes; submit a WinGet manifest when available.
 
@@ -81,7 +81,7 @@ Maintain only stable for now; add nightly/rc once automatic updates land. Run `r
 - [ ] Performance budget check passes (`perf` workflow, or run the perf tool locally then `scripts\check-perf.ps1`)
 - [ ] Disposable environment completes install/uninstall/upgrade smoke
 - [ ] Version matches the tag
-- [ ] Release notes, SHA-256, and (if enabled) signatures are complete
+- [ ] Release notes, SHA-256, and the channel manifest plus detached `.minisig` are complete and signed with the pinned release key
 
 ## License and third-party notices
 

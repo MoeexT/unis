@@ -197,7 +197,10 @@ pub struct IntegrationSettings {
 pub struct UpdateSettings {
     pub auto_check: bool,
     pub channel: UpdateChannel,
+    /// Download URL route: an HTTPS mirror base or a GitHub acceleration prefix.
     pub mirror_or_proxy: Option<String>,
+    /// Optional HTTP/HTTPS proxy used for update requests, independent of the route.
+    pub proxy: Option<String>,
 }
 
 impl Default for UpdateSettings {
@@ -206,6 +209,7 @@ impl Default for UpdateSettings {
             auto_check: true,
             channel: UpdateChannel::Stable,
             mirror_or_proxy: None,
+            proxy: None,
         }
     }
 }
@@ -216,6 +220,18 @@ impl UpdateSettings {
             .mirror_or_proxy
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty() && value.len() <= 512);
+        self.proxy = self
+            .proxy
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty() && value.len() <= 512);
+        if self.proxy.is_none()
+            && let Some(raw) = self.mirror_or_proxy.clone()
+            && let Ok(Some(route)) = crate::updater::normalize_update_route(&raw)
+            && let Some(proxy) = route.strip_prefix("proxy:")
+        {
+            self.proxy = Some(proxy.to_string());
+            self.mirror_or_proxy = None;
+        }
         self
     }
 }
