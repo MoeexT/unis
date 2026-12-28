@@ -170,16 +170,19 @@ mod windows_impl {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::path::Path;
 
-    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, LPARAM, WPARAM};
+    use windows::Win32::Foundation::{
+        ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, GetLastError, LPARAM, WPARAM,
+    };
     use windows::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, KEY_WRITE, REG_EXPAND_SZ,
         REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW,
         RegDeleteTreeW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     };
+    use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,
+        HWND_BROADCAST, SMTO_ABORTIFHUNG, SW_SHOWNORMAL, SendMessageTimeoutW, WM_SETTINGCHANGE,
     };
-    use windows::core::PCWSTR;
+    use windows::core::{PCWSTR, w};
 
     use super::{add_dir_to_path_value, remove_dir_from_path_value};
     use crate::PlatformError;
@@ -450,13 +453,28 @@ mod windows_impl {
         }
         let key = OwnedKey(handle);
         write_reg_string(key.0, Some("LastKey"), reg_path, false)?;
-        std::process::Command::new("regedit.exe")
-            .arg("-m")
-            .spawn()
-            .map(|_| ())
-            .map_err(|error| PlatformError::ProcessLaunch {
-                code: error.raw_os_error().unwrap_or(1) as u32,
-            })
+        // SAFETY: All strings are static NUL-terminated literals and ShellExecuteW
+        // owns no borrowed state after returning. Using the shell lets Windows
+        // request elevation for regedit instead of failing CreateProcess with 740.
+        let result = unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                w!("regedit.exe"),
+                w!("-m"),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (result.0 as isize) <= 32 {
+            // SAFETY: GetLastError reads the thread-local status from the
+            // immediately preceding ShellExecuteW call.
+            let code = unsafe { GetLastError() }.0;
+            return Err(PlatformError::ProcessLaunch {
+                code: if code == 0 { 1 } else { code },
+            });
+        }
+        Ok(())
     }
 }
 
