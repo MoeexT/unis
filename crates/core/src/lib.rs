@@ -38,8 +38,8 @@ pub use appearance::{
     AccentPreference, AccentPreset, AppearanceSettings, BasePalettePreference, BasePalettePreset,
     ColorHex, EffectiveMotion, EffectiveWindowMaterial, MaterialCapabilities,
     MaterialUnavailableReason, MotionPreference, Palette, ResolvedAppearance, ResolvedTheme, Rgb,
-    SystemAppearance, SystemHighContrastColors, SystemTheme, ThemePreference,
-    WindowMaterialPreference, mica_unavailable_reason,
+    SurfacePattern, SystemAppearance, SystemHighContrastColors, SystemTheme, ThemePreference,
+    WindowMaterialPreference, material_unavailable_reason, mica_unavailable_reason,
 };
 pub use appx::{AppxPackage, installed_app_from_appx, installed_apps_from_appx};
 pub use backup::{

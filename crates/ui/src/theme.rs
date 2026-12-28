@@ -7,8 +7,19 @@ use gpui_kit::component::{MotionTokens, ThemeMode};
 use gpui_kit::*;
 use unis_core::{
     ColorHex, EffectiveMotion, EffectiveWindowMaterial, Palette, ResolvedAppearance, Rgb,
-    ThemePreference,
+    SurfacePattern, ThemePreference,
 };
+
+/// Windows 10+ ships Segoe UI for Latin text; DirectWrite falls back to the
+/// installed CJK face for Chinese characters. Naming it explicitly keeps the
+/// interface from inheriting an arbitrary icon-title font chosen in Windows.
+pub const UI_FONT_FAMILY: &str = "Segoe UI";
+
+/// Opacity of tinted page surfaces over a real Mica or Acrylic backdrop. High
+/// enough to keep text contrast well above 4.5:1 over any wallpaper, while
+/// still letting the material and the base tone interact.
+const GLASS_SURFACE_ALPHA: f32 = 0.82;
+const GLASS_BACKGROUND_ALPHA: f32 = 0.72;
 
 /// Semantic colors for unis surfaces, independent of the active GPUI theme.
 #[derive(Debug, Clone, Copy)]
@@ -143,7 +154,7 @@ pub fn tokens(cx: &App) -> Tokens {
                 tokens.border = color(appearance.0.palette.border);
                 tokens.shadow = hsla(0., 0., 0., 0.);
             }
-            if matches!(appearance.0.material, EffectiveWindowMaterial::Mica) {
+            if appearance.0.material.is_translucent() {
                 tokens.chrome = hsla(0., 0., 0., 0.);
             }
             tokens
@@ -195,6 +206,59 @@ fn with_alpha(value: Rgb, alpha: f32) -> Hsla {
     color
 }
 
+fn with_hsla_alpha(mut color: Hsla, alpha: f32) -> Hsla {
+    color.a = alpha;
+    color
+}
+
+/// Fill for the main page surface. Solid windows use an opaque tinted fill;
+/// translucent materials keep a tinted glass layer so the base palette still
+/// affects the window without covering the real backdrop. Gradient mode
+/// blends the background and surface tones across the page.
+pub fn page_background(resolved: &ResolvedAppearance, tokens: &Tokens) -> Background {
+    let gradient = resolved.surface_pattern == SurfacePattern::Gradient && !resolved.high_contrast;
+    if resolved.material.is_translucent() {
+        if gradient {
+            linear_gradient(
+                135.,
+                linear_color_stop(with_hsla_alpha(tokens.surface, GLASS_SURFACE_ALPHA), 0.),
+                linear_color_stop(
+                    with_hsla_alpha(tokens.background, GLASS_BACKGROUND_ALPHA),
+                    1.,
+                ),
+            )
+        } else {
+            solid_background(with_hsla_alpha(tokens.surface, GLASS_SURFACE_ALPHA))
+        }
+    } else if gradient {
+        linear_gradient(
+            135.,
+            linear_color_stop(tokens.background, 0.),
+            linear_color_stop(tokens.surface, 1.),
+        )
+    } else {
+        solid_background(tokens.surface)
+    }
+}
+
+/// Fill for the window root. Translucent materials must stay transparent so
+/// the OS backdrop is visible; solid windows can show the page gradient or
+/// the base background color directly.
+pub fn root_fill(resolved: &ResolvedAppearance, tokens: &Tokens) -> Background {
+    if resolved.material.is_translucent() {
+        return solid_background(hsla(0., 0., 0., 0.));
+    }
+    if resolved.surface_pattern == SurfacePattern::Gradient && !resolved.high_contrast {
+        linear_gradient(
+            135.,
+            linear_color_stop(tokens.background, 0.),
+            linear_color_stop(tokens.surface, 1.),
+        )
+    } else {
+        solid_background(tokens.background)
+    }
+}
+
 /// Apply the complete resolved palette and motion policy to GPUI and the
 /// window surface. This is the only place that translates unis tokens into
 /// framework theme fields.
@@ -218,6 +282,7 @@ pub fn apply_appearance(
     Theme::change(mode, window.as_deref_mut(), cx);
     let palette = resolved.palette;
     Theme::update(cx, |theme| {
+        theme.font_family = UI_FONT_FAMILY.into();
         let background = color(palette.background);
         let surface = color(palette.surface);
         let raised = color(palette.raised);
@@ -266,7 +331,15 @@ pub fn apply_appearance(
         } else {
             accent_subtle
         };
-        let chrome = if matches!(resolved.material, EffectiveWindowMaterial::Mica) {
+        let translucent = resolved.material.is_translucent();
+        let chrome = if translucent {
+            hsla(0., 0., 0., 0.)
+        } else {
+            surface
+        };
+        let gradient =
+            resolved.surface_pattern == SurfacePattern::Gradient && !resolved.high_contrast;
+        let table = if translucent || gradient {
             hsla(0., 0., 0., 0.)
         } else {
             surface
@@ -345,7 +418,7 @@ pub fn apply_appearance(
         theme.popover_foreground = text;
         theme.group_box = surface;
         theme.group_box_foreground = text;
-        theme.table = surface;
+        theme.table = table;
         theme.table_hover = table_hover;
         theme.table_active = table_active;
         theme.table_active_border = color(palette.accent);
@@ -384,7 +457,9 @@ pub fn apply_appearance(
     if let Some(window) = window {
         window.set_background_appearance(match resolved.material {
             EffectiveWindowMaterial::Solid => WindowBackgroundAppearance::Opaque,
+            EffectiveWindowMaterial::Acrylic => WindowBackgroundAppearance::Blurred,
             EffectiveWindowMaterial::Mica => WindowBackgroundAppearance::MicaBackdrop,
+            EffectiveWindowMaterial::MicaAlt => WindowBackgroundAppearance::MicaAltBackdrop,
         });
     }
 }
@@ -437,6 +512,10 @@ pub struct MotionSpec {
     pub row_fade: Duration,
     pub row_offset: Pixels,
     pub row_settle: Duration,
+    pub details_reflow: Duration,
+    pub details_fade: Duration,
+    pub content_fade: Duration,
+    pub content_offset: Pixels,
 }
 
 pub fn motion_spec(level: EffectiveMotion) -> MotionSpec {
@@ -450,6 +529,10 @@ pub fn motion_spec(level: EffectiveMotion) -> MotionSpec {
             row_fade: Duration::from_millis(160),
             row_offset: px(6.),
             row_settle: Duration::from_millis(160),
+            details_reflow: Duration::from_millis(220),
+            details_fade: Duration::from_millis(220),
+            content_fade: Duration::from_millis(120),
+            content_offset: px(6.),
         },
         EffectiveMotion::Reduced => MotionSpec {
             modal_fade: Duration::from_millis(120),
@@ -460,6 +543,10 @@ pub fn motion_spec(level: EffectiveMotion) -> MotionSpec {
             row_fade: Duration::from_millis(110),
             row_offset: px(0.),
             row_settle: Duration::from_millis(110),
+            details_reflow: Duration::ZERO,
+            details_fade: Duration::from_millis(120),
+            content_fade: Duration::from_millis(90),
+            content_offset: px(0.),
         },
         EffectiveMotion::Off => MotionSpec {
             modal_fade: Duration::ZERO,
@@ -470,6 +557,10 @@ pub fn motion_spec(level: EffectiveMotion) -> MotionSpec {
             row_fade: Duration::ZERO,
             row_offset: px(0.),
             row_settle: Duration::ZERO,
+            details_reflow: Duration::ZERO,
+            details_fade: Duration::ZERO,
+            content_fade: Duration::ZERO,
+            content_offset: px(0.),
         },
     }
 }
@@ -685,7 +776,7 @@ where
 
 /// The root is transparent only when a real platform backdrop is active.
 pub fn root_background(resolved: &ResolvedAppearance, tokens: &Tokens) -> Hsla {
-    if matches!(resolved.material, EffectiveWindowMaterial::Mica) {
+    if resolved.material.is_translucent() {
         hsla(0., 0., 0., 0.)
     } else {
         tokens.background
@@ -727,12 +818,12 @@ pub mod metrics {
     pub const RADIUS_LG: Pixels = px(10.);
     pub const RADIUS_PILL: Pixels = px(999.);
 
-    pub const FONT_XS: Pixels = px(11.);
-    pub const FONT_SM: Pixels = px(12.);
-    pub const FONT_MD: Pixels = px(13.);
-    pub const FONT_LG: Pixels = px(15.);
-    pub const FONT_XL: Pixels = px(18.);
-    pub const FONT_2XL: Pixels = px(22.);
+    pub const FONT_XS: Pixels = px(12.);
+    pub const FONT_SM: Pixels = px(13.);
+    pub const FONT_MD: Pixels = px(14.);
+    pub const FONT_LG: Pixels = px(16.);
+    pub const FONT_XL: Pixels = px(20.);
+    pub const FONT_2XL: Pixels = px(24.);
 
     pub const ICON_SM: Pixels = px(14.);
     pub const ICON_MD: Pixels = px(16.);

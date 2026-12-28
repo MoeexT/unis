@@ -91,7 +91,13 @@
   "settings_group_motion": "动效",
   "settings_group_motion_hint": "控制界面过渡、列表和滚动的节奏。",
   "settings_base_palette": "基础色调",
-  "settings_base_palette_hint": "基础色只改变表面的色调；每个选项会按当前主题预览表面效果，正文、边框和状态色会自动保持可读。",
+  "settings_base_palette_hint": "基础色给窗口表面着色；每个选项会按当前主题预览表面效果，正文、边框和状态色会自动保持可读。",
+  "settings_surface_pattern": "表面填充",
+  "settings_surface_pattern_hint": "纯色保持统一底色；渐变让主页面在背景色与表面色之间柔和过渡。",
+  "surface_pattern_solid": "纯色",
+  "surface_pattern_gradient": "渐变",
+  "surface_pattern_current_solid": "当前值：纯色表面。",
+  "surface_pattern_current_gradient": "当前值：渐变表面。",
   "base_palette_neutral": "中性灰",
   "base_palette_cool": "冷蓝灰",
   "base_palette_warm": "暖棕灰",
@@ -109,15 +115,19 @@
   "accent_derived": "使用 {color}，已自动调整以保持可读对比度",
   "accent_applied": "使用 {color}",
   "settings_material": "窗口质感",
-  "settings_material_hint": "只有当前 Windows 版本、透明效果和渲染器都支持时才启用真实 Mica。",
+  "settings_material_hint": "窗口材质与基础色调会叠加：Mica 与亚克力透出系统背景，再覆盖一层当前色调的半透明表面；系统不支持或关闭透明效果时回退到纯色。",
   "material_system": "跟随系统",
   "material_solid": "纯色",
+  "material_acrylic": "亚克力",
   "material_mica": "Mica 材质",
+  "material_mica_alt": "Mica Alt 材质",
+  "material_current_acrylic": "当前值：亚克力模糊背景。",
   "material_current_mica": "当前值：真实 Mica 背景。",
+  "material_current_mica_alt": "当前值：Mica Alt 背景。",
   "material_current_solid": "当前值：清晰的纯色窗口。",
-  "material_reason_unsupported_version": "当前 Windows 版本不支持 Mica。",
-  "material_reason_composition": "桌面合成已关闭，无法使用 Mica。",
-  "material_reason_renderer": "当前渲染器不支持真实 Mica。",
+  "material_reason_unsupported_version": "当前 Windows 版本不支持此材质。",
+  "material_reason_composition": "桌面合成已关闭，无法使用透明材质。",
+  "material_reason_renderer": "当前渲染器不支持此材质。",
   "material_reason_transparency": "Windows 透明效果已关闭，已回退到纯色。",
   "material_reason_high_contrast": "Windows 高对比度已启用，已回退到纯色。",
   "settings_motion": "动效级别",
@@ -431,6 +441,7 @@
   "leftover_reason_registry_scope_not_allowed": "注册表范围不在允许清单内",
   "leftover_reason_invalid_startup_value_name": "启动项名称无效"
   ,"page_history": "历史"
+  ,"page_cleanup": "清理"
   ,"history_title": "操作历史"
   ,"history_intro": "本机卸载、残留清理和恢复操作的时间线，仅保存在这台设备上。"
   ,"history_loading": "正在加载历史…"
@@ -550,19 +561,18 @@
   ,"appx_manage_failed_title": "无法打开 Windows 设置"
   ,"appx_manage_failed_body": "无法打开 Windows 设置来管理 {app}：{detail}"
   ,"settings_search_placeholder": "筛选设置项…"
-  ,"settings_cat_all": "全部设置"
   ,"settings_cat_general": "常规"
   ,"settings_cat_general_hint": "界面语言、启动页面、窗口位置记忆、列表布局与快捷键。"
-  ,"settings_cat_appearance": "外观与动效"
+  ,"settings_cat_appearance": "外观"
   ,"settings_cat_appearance_hint": "主题模式、强调色、基础色调、窗口质感与动效级别。"
   ,"settings_cat_uninstall": "卸载与清理"
   ,"settings_cat_uninstall_hint": "卸载超时、残留扫描默认项、隔离备份、智能提示与忽略列表。"
-  ,"settings_cat_safety": "安全与高级"
+  ,"settings_cat_safety": "安全"
   ,"settings_cat_safety_hint": "高风险操作显式解锁、Windows 集成与便携软件目录。"
-  ,"settings_cat_updates": "更新与诊断"
-  ,"settings_cat_updates_hint": "更新检查、发布通道、本地脱敏日志与渲染回退。"
+  ,"settings_cat_updates": "诊断"
+  ,"settings_cat_updates_hint": "本地脱敏日志、诊断报告与软件渲染回退。"
   ,"settings_cat_about": "关于"
-  ,"settings_cat_about_hint": "版本信息、更新日志、开源许可证与移除 unis。"
+  ,"settings_cat_about_hint": "版本信息、应用更新、更新日志、开源许可证与移除 unis。"
   ,"settings_group_general_startup": "语言与启动"
   ,"settings_group_general_layout": "窗口与列表布局"
   ,"settings_group_general_shortcuts": "快捷键速查"
@@ -639,6 +649,9 @@
   ,"settings_portable_roots": "已登记的绿色 / 便携软件目录"
   ,"settings_portable_roots_hint": "扫描这些目录中的顶层便携程序，同时严格保护父级容器目录本身。"
   ,"settings_portable_empty": "尚未登记便携软件目录。"
+  ,"settings_portable_placeholder": "输入便携软件所在文件夹的完整路径"
+  ,"settings_portable_add": "添加目录"
+  ,"settings_portable_add_failed": "无法登记该目录：{detail}"
   ,"settings_group_updates": "应用更新"
   ,"settings_update_auto": "自动检查更新"
   ,"settings_update_auto_hint": "定期向 GitHub Releases 检查新版本，所有下载均经密码学验签。"
@@ -665,7 +678,9 @@
   ,"settings_about_official": "官方发布：{url}"
   ,"settings_about_trust_note": "请仅从 github.com/MoeexT/unis/releases 下载并核对 SHA-256 校验值。unis 启动时绝不会主动索取管理员权限。"
   ,"settings_about_whats_new": "更新内容（Changelog）"
+  ,"settings_about_whats_new_hint": "查看每个版本的更新说明与变更记录。"
   ,"settings_about_licenses": "开源协议与第三方许可声明"
+  ,"settings_about_licenses_hint": "查看 AGPL-3.0 许可证与第三方组件许可声明。"
   ,"settings_about_remove_group": "移除 unis"
   ,"settings_about_remove_title": "从此电脑移除 unis"
   ,"settings_about_remove_hint": "清理 unis 的设置、缓存、日志与操作历史（或启动卸载程序），隔离区备份会被保留。"
@@ -685,6 +700,9 @@
   ,"shortcuts_switch_tabs": "切换顶部页面"
   ,"shortcuts_cycle_tabs": "下一个 / 上一个页面"
   ,"shortcuts_close": "关闭对话框 / 收起任务栏"
+  ,"shortcuts_subtitle": "常用操作的键盘入口"
+  ,"shortcuts_group_app": "应用操作"
+  ,"shortcuts_group_navigation": "导航与窗口"
   ,"settings_no_matches": "没有匹配的设置项。"
   ,"filter_all": "全部"
   ,"filter_large": "大型 (≥100 MB)"
@@ -760,7 +778,7 @@
   ,"appx_remove_failed_title": "无法移除商店应用"
   ,"force_remove_title": "“{app}”引导强力移除"
   ,"force_remove_body": "请核对以下注册表项与安装目录目标。高风险路径绝不默认勾选，Windows 系统根目录始终无条件拦截。"
-  ,"force_remove_system_locked": "系统组件卸载当前已锁定，请先在“设置 → 安全与高级”中显式解锁。"
+  ,"force_remove_system_locked": "系统组件卸载当前已锁定，请先在“设置 → 安全”中显式解锁。"
   ,"force_remove_scan_action": "审核关联残留…"
   ,"permission_denied_title": "需要管理员权限"
   ,"permission_denied_body": "执行“{operation}”时被 Windows 拒绝访问，请以管理员权限重试或前往 Windows 设置管理。"
@@ -783,23 +801,66 @@
   ,"settings_update_uptodate": "当前 unis {version} 已是 {channel} 通道最新版本。"
   ,"settings_update_available": "发现已验签的新版本：unis {version}"
   ,"settings_update_failed": "检查更新失败：{detail}"
-  ,"settings_update_mirror_title": "自定义镜像或 HTTP 代理"
-  ,"settings_update_mirror_hint": "可选 HTTPS 镜像前缀或 HTTP 代理（格式 proxy:http://...），留空则直连 GitHub。"
-  ,"settings_update_mirror_none": "直连官方（GitHub Releases）"
-  ,"settings_sweep_firewall": "在 404 断链清扫中包含 Windows 防火墙规则"
-  ,"settings_sweep_firewall_hint": "只读检测指向缺失程序的防火墙规则（实际清理需管理员权限）。"
-  ,"settings_sweep_skip_offline": "404 断链清扫跳过离线、可移动与网络驱动器"
-  ,"settings_sweep_skip_offline_hint": "仅将本地固定盘上的缺失路径标记为失效，避免误报未插入的 U 盘或网络盘。"
+  ,"settings_update_mirror_title": "更新线路、镜像或代理"
+  ,"settings_update_mirror_hint": "显式配置优先；未配置时才回退到 HTTP_PROXY / HTTPS_PROXY 环境变量。支持 HTTPS 镜像根地址、GitHub 加速前缀，或 http:// 代理（HTTPS 代理使用 proxy:https://...）。"
+  ,"settings_update_mirror_none": "直连 GitHub Releases"
+  ,"settings_update_route_title": "GitHub 下载加速"
+  ,"settings_update_route_hint": "只改变更新文件的下载地址，不影响其他网络请求。可与下方网络代理同时使用。"
+  ,"settings_update_route_presets": "加速线路"
+  ,"settings_update_route_placeholder": "https://镜像地址 或 prefix:https://..."
+  ,"settings_update_route_invalid": "地址格式无效：请输入 HTTPS 镜像或受支持的加速前缀。代理请填写在下方网络代理中。"
+  ,"settings_update_network_proxy_title": "网络代理"
+  ,"settings_update_network_proxy_hint": "用于更新请求的 HTTP/HTTPS 代理，与下载加速互不冲突，可以同时启用。留空时回退到 HTTP_PROXY / HTTPS_PROXY 环境变量。"
+  ,"settings_update_network_proxy_placeholder": "http://127.0.0.1:7890"
+  ,"settings_update_network_proxy_clear": "清除"
+  ,"settings_update_network_proxy_invalid": "代理地址无效：请输入 http:// 或 https:// 代理地址。"
+  ,"settings_update_proxy_presets": "GitHub 加速线路"
+  ,"settings_update_proxy_placeholder": "https://镜像地址 或 http://127.0.0.1:7890"
+  ,"settings_update_proxy_apply": "应用"
+  ,"settings_update_proxy_invalid": "地址格式无效：请输入 HTTPS 镜像、受支持的加速前缀，或 HTTP / HTTPS 代理。"
   ,"settings_slim_config": "就地缓存瘦身时默认包含配置文件重置"
-  ,"settings_slim_config_hint": "默认关闭（仅清理缓存与日志）；疑似用户数据与存档始终受保护且绝不勾选。"
-  ,"settings_runtime_advisor": "启用共享运行库静态依赖分析顾问"
-  ,"settings_runtime_advisor_hint": "允许按需静态分析 PE 导入表与 .runtimeconfig.json 以检查 VC++ / .NET 运行库引用（绝不自动勾选移除）。"
-  ,"settings_sweep_action": "扫描失效引用 (404)"
-  ,"settings_sweep_summary": "共扫描 {scanned} 条引用：本地固定盘发现 {broken} 条断链，另有 {skipped} 条位于离线/可移动卷已跳过。"
-  ,"settings_runtimes_action": "分析共享运行库"
-  ,"settings_runtimes_summary": "共分析 {total} 个共享运行库：{referenced} 个被已扫描程序引用，{unreferenced} 个未发现静态引用（绝不自动勾选）。"
-  ,"settings_runtimes_empty": "当前已安装列表中未检测到常见共享运行库（VC++ / .NET / Java）。"
+  ,"settings_slim_config_hint": "默认关闭，只清理缓存与日志；疑似用户数据与存档始终受保护，不会被选中。"
   ,"settings_portable_remove": "移除"
+  ,"cleanup_title": "清理"
+  ,"cleanup_intro": "检查系统里指向已不存在文件的引用，并查看共享运行库被哪些程序引用。"
+  ,"cleanup_broken_title": "失效引用"
+  ,"cleanup_broken_hint": "查找当前用户 PATH、右键菜单命令、URL 协议处理器和可选的 Windows 防火墙规则中，指向已不存在文件的条目。"
+  ,"cleanup_broken_scan": "开始扫描"
+  ,"cleanup_broken_rescan": "重新扫描"
+  ,"cleanup_broken_scanning": "正在扫描…"
+  ,"cleanup_broken_firewall": "包含 Windows 防火墙规则"
+  ,"cleanup_broken_firewall_hint": "只读检查防火墙规则指向的程序是否还存在。"
+  ,"cleanup_broken_skip_offline": "跳过离线、可移动与网络驱动器"
+  ,"cleanup_broken_skip_offline_hint": "只把本地固定磁盘上的缺失路径算作失效，避免误报未插入的 U 盘或网络盘。"
+  ,"cleanup_broken_summary": "已检查 {scanned} 条引用，发现 {broken} 条失效引用，跳过 {skipped} 条位于离线或可移动卷上的条目。"
+  ,"cleanup_broken_empty_title": "没有发现失效引用"
+  ,"cleanup_broken_empty_body": "已检查 {scanned} 条引用，本地固定磁盘上没有失效目标。"
+  ,"cleanup_broken_kind_path": "PATH 条目"
+  ,"cleanup_broken_kind_shell": "右键菜单命令"
+  ,"cleanup_broken_kind_url": "URL 协议"
+  ,"cleanup_broken_kind_firewall": "防火墙规则"
+  ,"cleanup_broken_source": "位置：{source}"
+  ,"cleanup_broken_open_registry": "打开注册表位置"
+  ,"cleanup_broken_copy_path": "复制路径"
+  ,"cleanup_broken_skipped_title": "已跳过（离线或可移动卷）"
+  ,"cleanup_broken_readonly_note": "这些条目需要手动清理：打开注册表位置，确认目标确实不再需要后再删除。unis 不会自动修改它们。"
+  ,"cleanup_runtimes_title": "共享运行库"
+  ,"cleanup_runtimes_hint": "静态读取已安装程序目录中的可执行文件导入表和 .runtimeconfig.json，查看 VC++、.NET 与 Java 运行库被哪些程序引用。"
+  ,"cleanup_runtimes_scan": "开始分析"
+  ,"cleanup_runtimes_rescan": "重新分析"
+  ,"cleanup_runtimes_scanning": "正在分析…"
+  ,"cleanup_runtimes_summary": "已分析 {total} 个共享运行库：{referenced} 个被已扫描程序引用，{unreferenced} 个未发现静态引用。"
+  ,"cleanup_runtimes_empty": "当前已安装列表中没有检测到常见共享运行库（VC++ / .NET / Java）。"
+  ,"cleanup_runtimes_waiting": "等待已安装程序列表加载完成…"
+  ,"cleanup_runtimes_status_referenced": "有引用"
+  ,"cleanup_runtimes_status_unreferenced": "未发现静态引用"
+  ,"cleanup_runtimes_referenced_by": "被 {count} 个已扫描程序引用：{apps}"
+  ,"cleanup_runtimes_more": " 等 {count} 个"
+  ,"cleanup_runtimes_shared_dll_ref": "在系统共享 DLL 引用计数中登记为被引用。"
+  ,"cleanup_runtimes_unreferenced_note": "未在已扫描程序的导入表或配置中发现静态引用。通过插件动态加载、脚本或未登记的便携软件仍可能依赖它。"
+  ,"cleanup_runtimes_locate": "在列表中查看"
+  ,"cleanup_runtimes_scope_note": "每个程序只检查安装目录顶层（最多 48 个目录项），子目录和未登记的程序不在统计范围内。"
+  ,"cleanup_list_separator": "、"
   ,"details_slim_cache_action": "清理缓存…"
   ,"details_slim_cache_title": "“{app}”就地缓存瘦身预览"
   ,"details_slim_cache_body": "发现 {count} 项可瘦身的缓存/日志目标（共 {size}），已跳过 {protected} 项疑似用户数据/存档。清理默认先备份到隔离区。"

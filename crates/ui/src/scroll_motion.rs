@@ -12,6 +12,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Instant;
 
+use gpui_kit::base::Scrollbar;
 use gpui_kit::*;
 
 /// Scroll distance per wheel line, as used by Chromium on Windows: a
@@ -324,6 +325,19 @@ pub struct SmoothScroll {
     handle: ScrollHandle,
     child: AnyElement,
     enabled: bool,
+}
+
+/// Draws a vertical scrollbar as an overlay sibling of the scroll container.
+///
+/// Keeping the overlay outside the scrolling content gives the scrollbar the
+/// full viewport height; a scrollbar parented to the scrolled element can
+/// shrink its track as the content moves.
+pub fn vertical_scrollbar_overlay(id: &'static str, handle: &ScrollHandle) -> Stateful<Div> {
+    div().id(id).absolute().inset_0().child(
+        Scrollbar::vertical(handle)
+            .id(format!("{id}-bar"))
+            .viewport_from_layout(),
+    )
 }
 
 impl SmoothScroll {

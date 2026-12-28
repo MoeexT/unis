@@ -2,15 +2,15 @@
 //! parser, `.runtimeconfig.json` analyzer, and `SharedDLLs` reference correlator.
 //!
 //! Explicitly labels unreferenced runtimes as **"no static reference found among scanned apps"**
-//! (acknowledging dynamic-load and unregistered-tool blind spots) and **NEVER** auto-selects
-//! any runtime for removal.
+//! (acknowledging dynamic-load and unregistered-tool blind spots). The advisor is read-only
+//! and never marks a runtime for removal.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
 /// Canonical disclaimer attached to every unreferenced runtime advisory.
-pub const RUNTIME_STATIC_DISCLAIMER: &str = "No static reference found among scanned apps. Dynamically loaded plugins, scripts, or unregistered portable tools may still depend on this runtime — never auto-selected.";
+pub const RUNTIME_STATIC_DISCLAIMER: &str = "No static reference found among scanned apps. Plugins loaded at runtime, scripts, or unregistered portable tools may still depend on this runtime.";
 
 /// Recognized shared runtime family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -252,7 +252,7 @@ pub fn build_runtime_advisories(
                 status,
                 referencing_apps: refs,
                 shared_dll_ref_count: *shared_dll_ref_count,
-                auto_selected: false, // NEVER auto-select runtimes!
+                auto_selected: false,
                 note,
             }
         })
@@ -331,7 +331,7 @@ mod tests {
     }
 
     #[test]
-    fn unreferenced_runtime_carries_disclaimer_and_is_never_auto_selected() {
+    fn unreferenced_runtime_carries_disclaimer_and_stays_unselected() {
         let installed = vec![
             (
                 "vc2022".to_string(),

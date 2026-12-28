@@ -10,8 +10,8 @@ use serde_json::Value;
 use unis_core::{
     AccentPreference, AppLanguage, BasePalettePreference, ColumnWidths, DiagnosticsSettings,
     HighRiskSettings, IntegrationSettings, IntelligenceSettings, LeftoverExclusions,
-    MotionPreference, StartupPage, ThemePreference, UiSettings, UpdateSettings, VisibleColumns,
-    WindowMaterialPreference, WindowPlacement,
+    MotionPreference, StartupPage, SurfacePattern, ThemePreference, UiSettings, UpdateSettings,
+    VisibleColumns, WindowMaterialPreference, WindowPlacement,
 };
 
 use crate::PlatformError;
@@ -197,6 +197,12 @@ fn parse_settings(bytes: &[u8]) -> UiSettings {
         .and_then(|value| serde_json::from_value::<BasePalettePreference>(value.clone()).ok())
     {
         settings.base_palette = base_palette;
+    }
+    if let Some(surface_pattern) = object
+        .get("surface_pattern")
+        .and_then(|value| serde_json::from_value::<SurfacePattern>(value.clone()).ok())
+    {
+        settings.surface_pattern = surface_pattern;
     }
     if let Some(accent) = object
         .get("accent")
@@ -474,6 +480,7 @@ mod tests {
             language: Some(AppLanguage::En),
             theme: ThemePreference::Dark,
             base_palette: BasePalettePreference::Sage,
+            surface_pattern: SurfacePattern::Gradient,
             accent: AccentPreference::Custom(unis_core::ColorHex::from_rgb(0x12, 0x34, 0x56)),
             material: WindowMaterialPreference::Mica,
             motion: MotionPreference::Reduced,
@@ -503,6 +510,51 @@ mod tests {
         assert_eq!(old.accent, AccentPreference::System);
         assert_eq!(old.material, WindowMaterialPreference::System);
         assert_eq!(old.motion, MotionPreference::System);
+        assert_eq!(old.surface_pattern, SurfacePattern::Solid);
+    }
+
+    #[test]
+    fn legacy_proxy_route_migrates_to_the_proxy_field() {
+        let dir = tempdir().expect("temp dir");
+        let path = dir.path().join("settings.json");
+        let store = FileSettingsStore::new(&path);
+        fs::write(
+            &path,
+            br#"{
+                "updates": {
+                    "auto_check": true,
+                    "channel": "stable",
+                    "mirror_or_proxy": "proxy:http://127.0.0.1:7890"
+                }
+            }"#,
+        )
+        .expect("legacy proxy fixture");
+        let loaded = store.load().expect("legacy proxy settings load");
+        assert_eq!(loaded.updates.mirror_or_proxy, None);
+        assert_eq!(
+            loaded.updates.proxy.as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+
+        fs::write(
+            &path,
+            br#"{
+                "updates": {
+                    "mirror_or_proxy": "https://ghfast.top/",
+                    "proxy": "http://127.0.0.1:7890"
+                }
+            }"#,
+        )
+        .expect("combined route and proxy fixture");
+        let combined = store.load().expect("combined settings load");
+        assert_eq!(
+            combined.updates.mirror_or_proxy.as_deref(),
+            Some("https://ghfast.top/")
+        );
+        assert_eq!(
+            combined.updates.proxy.as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
     }
 
     #[test]

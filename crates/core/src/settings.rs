@@ -3,8 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::appearance::{
-    AccentPreference, AppearanceSettings, BasePalettePreference, MotionPreference, ThemePreference,
-    WindowMaterialPreference,
+    AccentPreference, AppearanceSettings, BasePalettePreference, MotionPreference, SurfacePattern,
+    ThemePreference, WindowMaterialPreference,
 };
 
 pub const SETTINGS_SCHEMA_VERSION: u32 = 2;
@@ -268,7 +268,6 @@ pub struct IntelligenceSettings {
     pub sweep_include_firewall_rules: bool,
     pub sweep_skip_offline_drives: bool,
     pub slim_include_config_by_default: bool,
-    pub runtime_advisor_enabled: bool,
 }
 
 impl Default for IntelligenceSettings {
@@ -283,7 +282,6 @@ impl Default for IntelligenceSettings {
             sweep_include_firewall_rules: false,
             sweep_skip_offline_drives: true,
             slim_include_config_by_default: false,
-            runtime_advisor_enabled: true,
         }
     }
 }
@@ -371,6 +369,7 @@ pub struct UiSettings {
     pub language: Option<AppLanguage>,
     pub theme: ThemePreference,
     pub base_palette: BasePalettePreference,
+    pub surface_pattern: SurfacePattern,
     pub accent: AccentPreference,
     pub material: WindowMaterialPreference,
     pub motion: MotionPreference,
@@ -406,6 +405,7 @@ impl Default for UiSettings {
             language: None,
             theme: ThemePreference::default(),
             base_palette: BasePalettePreference::default(),
+            surface_pattern: SurfacePattern::default(),
             accent: AccentPreference::default(),
             material: WindowMaterialPreference::default(),
             motion: MotionPreference::default(),
@@ -465,6 +465,7 @@ impl UiSettings {
         AppearanceSettings {
             theme: self.theme,
             base_palette: self.base_palette,
+            surface_pattern: self.surface_pattern,
             accent: self.accent,
             material: self.material,
             motion: self.motion,
@@ -474,6 +475,7 @@ impl UiSettings {
     pub fn set_appearance(&mut self, appearance: AppearanceSettings) {
         self.theme = appearance.theme;
         self.base_palette = appearance.base_palette;
+        self.surface_pattern = appearance.surface_pattern;
         self.accent = appearance.accent;
         self.material = appearance.material;
         self.motion = appearance.motion;

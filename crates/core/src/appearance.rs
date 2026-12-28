@@ -226,7 +226,18 @@ pub enum WindowMaterialPreference {
     #[default]
     System,
     Solid,
+    Acrylic,
     Mica,
+    MicaAlt,
+}
+
+/// How large page surfaces are filled from the resolved base tone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfacePattern {
+    #[default]
+    Solid,
+    Gradient,
 }
 
 /// Motion preference, independent of long-running task progress.
@@ -246,6 +257,7 @@ pub enum MotionPreference {
 pub struct AppearanceSettings {
     pub theme: ThemePreference,
     pub base_palette: BasePalettePreference,
+    pub surface_pattern: SurfacePattern,
     pub accent: AccentPreference,
     pub material: WindowMaterialPreference,
     pub motion: MotionPreference,
@@ -256,6 +268,7 @@ impl Default for AppearanceSettings {
         Self {
             theme: ThemePreference::System,
             base_palette: BasePalettePreference::Neutral,
+            surface_pattern: SurfacePattern::Solid,
             accent: AccentPreference::System,
             material: WindowMaterialPreference::System,
             motion: MotionPreference::System,
@@ -307,9 +320,23 @@ pub enum MaterialUnavailableReason {
 /// Renderer and OS capabilities reported by the platform layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MaterialCapabilities {
+    /// `None` means Acrylic can be requested on this Windows build.
+    pub acrylic_unavailable: Option<MaterialUnavailableReason>,
     /// `None` means Mica can be requested. Transparency and high contrast are
     /// dynamic user/system states and are evaluated separately during resolve.
     pub mica_unavailable: Option<MaterialUnavailableReason>,
+    /// `None` means the alternate (tabbed) Mica material can be requested.
+    pub mica_alt_unavailable: Option<MaterialUnavailableReason>,
+}
+
+impl MaterialCapabilities {
+    pub const fn unsupported() -> Self {
+        Self {
+            acrylic_unavailable: Some(MaterialUnavailableReason::UnsupportedWindowsVersion),
+            mica_unavailable: Some(MaterialUnavailableReason::UnsupportedWindowsVersion),
+            mica_alt_unavailable: Some(MaterialUnavailableReason::UnsupportedWindowsVersion),
+        }
+    }
 }
 
 /// A snapshot of every OS state that can affect appearance and motion.
@@ -331,9 +358,7 @@ impl Default for SystemAppearance {
             transparency_enabled: false,
             animations_enabled: true,
             high_contrast: None,
-            materials: MaterialCapabilities {
-                mica_unavailable: Some(MaterialUnavailableReason::UnsupportedWindowsVersion),
-            },
+            materials: MaterialCapabilities::unsupported(),
         }
     }
 }
@@ -355,7 +380,15 @@ impl ResolvedTheme {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EffectiveWindowMaterial {
     Solid,
+    Acrylic,
     Mica,
+    MicaAlt,
+}
+
+impl EffectiveWindowMaterial {
+    pub const fn is_translucent(self) -> bool {
+        matches!(self, Self::Acrylic | Self::Mica | Self::MicaAlt)
+    }
 }
 
 /// Effective motion level for transitions started after the change.
@@ -403,6 +436,7 @@ pub struct Palette {
 pub struct ResolvedAppearance {
     pub theme: ResolvedTheme,
     pub palette: Palette,
+    pub surface_pattern: SurfacePattern,
     pub high_contrast: bool,
     pub requested_accent: ColorHex,
     pub resolved_accent: ColorHex,
@@ -410,7 +444,9 @@ pub struct ResolvedAppearance {
     pub motion: EffectiveMotion,
     pub material: EffectiveWindowMaterial,
     pub material_fallback: Option<MaterialUnavailableReason>,
+    pub acrylic_available: bool,
     pub mica_available: bool,
+    pub mica_alt_available: bool,
 }
 
 impl Default for ResolvedAppearance {
@@ -437,8 +473,17 @@ impl AppearanceSettings {
             MotionPreference::Reduced => EffectiveMotion::Reduced,
             MotionPreference::Off => EffectiveMotion::Off,
         };
+        let acrylic_available =
+            material_unavailable_reason(system, WindowMaterialPreference::Acrylic).is_none();
         let mica_available = mica_unavailable_reason(system).is_none();
-        let (material, material_fallback) = resolve_material(self.material, system, mica_available);
+        let mica_alt_available =
+            material_unavailable_reason(system, WindowMaterialPreference::MicaAlt).is_none();
+        let (material, material_fallback) = resolve_material(self.material, system);
+        let surface_pattern = if system.high_contrast.is_some() {
+            SurfacePattern::Solid
+        } else {
+            self.surface_pattern
+        };
         let requested_accent = self.accent.seed(system.accent);
 
         if let Some(colors) = system.high_contrast {
@@ -448,6 +493,7 @@ impl AppearanceSettings {
             return ResolvedAppearance {
                 theme,
                 palette,
+                surface_pattern,
                 high_contrast: true,
                 requested_accent,
                 resolved_accent,
@@ -455,7 +501,9 @@ impl AppearanceSettings {
                 motion,
                 material,
                 material_fallback,
+                acrylic_available,
                 mica_available,
+                mica_alt_available,
             };
         }
 
@@ -514,6 +562,7 @@ impl AppearanceSettings {
         ResolvedAppearance {
             theme,
             palette,
+            surface_pattern,
             high_contrast: false,
             requested_accent,
             resolved_accent,
@@ -521,17 +570,35 @@ impl AppearanceSettings {
             motion,
             material,
             material_fallback,
+            acrylic_available,
             mica_available,
+            mica_alt_available,
         }
     }
 }
 
 /// Explain why the real Mica option is currently unavailable, if it is.
 pub fn mica_unavailable_reason(system: &SystemAppearance) -> Option<MaterialUnavailableReason> {
+    material_unavailable_reason(system, WindowMaterialPreference::Mica)
+}
+
+/// Explain why a specific translucent material is unavailable right now.
+pub fn material_unavailable_reason(
+    system: &SystemAppearance,
+    material: WindowMaterialPreference,
+) -> Option<MaterialUnavailableReason> {
+    let permanently_unavailable = match material {
+        WindowMaterialPreference::Solid => return None,
+        WindowMaterialPreference::Acrylic => system.materials.acrylic_unavailable,
+        WindowMaterialPreference::Mica | WindowMaterialPreference::System => {
+            system.materials.mica_unavailable
+        }
+        WindowMaterialPreference::MicaAlt => system.materials.mica_alt_unavailable,
+    };
     // A permanently unavailable capability is the most useful explanation:
-    // turning transparency back on must not look like it would enable Mica on
-    // a version or renderer that can never render it.
-    if let Some(reason) = system.materials.mica_unavailable {
+    // turning transparency back on must not look like it would enable a
+    // material that this Windows version or renderer can never draw.
+    if let Some(reason) = permanently_unavailable {
         return Some(reason);
     }
     if system.high_contrast.is_some() {
@@ -546,17 +613,26 @@ pub fn mica_unavailable_reason(system: &SystemAppearance) -> Option<MaterialUnav
 fn resolve_material(
     preference: WindowMaterialPreference,
     system: &SystemAppearance,
-    mica_available: bool,
 ) -> (EffectiveWindowMaterial, Option<MaterialUnavailableReason>) {
     if preference == WindowMaterialPreference::Solid {
         return (EffectiveWindowMaterial::Solid, None);
     }
-    match mica_unavailable_reason(system) {
+    let requested = match preference {
+        WindowMaterialPreference::System => WindowMaterialPreference::Mica,
+        other => other,
+    };
+    match material_unavailable_reason(system, requested) {
         Some(reason) => (EffectiveWindowMaterial::Solid, Some(reason)),
-        None if mica_available => (EffectiveWindowMaterial::Mica, None),
         None => (
-            EffectiveWindowMaterial::Solid,
-            Some(MaterialUnavailableReason::UnsupportedWindowsVersion),
+            match requested {
+                WindowMaterialPreference::Acrylic => EffectiveWindowMaterial::Acrylic,
+                WindowMaterialPreference::Mica | WindowMaterialPreference::System => {
+                    EffectiveWindowMaterial::Mica
+                }
+                WindowMaterialPreference::MicaAlt => EffectiveWindowMaterial::MicaAlt,
+                WindowMaterialPreference::Solid => EffectiveWindowMaterial::Solid,
+            },
+            None,
         ),
     }
 }
@@ -605,19 +681,19 @@ fn derive_surfaces(theme: ResolvedTheme, seed: Rgb) -> Palette {
     };
     let dark = theme.is_dark();
     let background = if dark {
-        tint(0.085, 0.10, 0.42)
+        tint(0.090, 0.26, 0.65)
     } else {
-        tint(0.965, 0.065, 0.28)
+        tint(0.945, 0.34, 0.72)
     };
     let surface = if dark {
-        tint(0.120, 0.105, 0.40)
+        tint(0.125, 0.25, 0.60)
     } else {
-        tint(0.992, 0.035, 0.20)
+        tint(0.972, 0.30, 0.62)
     };
     let raised = if dark {
-        tint(0.160, 0.095, 0.34)
+        tint(0.170, 0.22, 0.52)
     } else {
-        tint(0.999, 0.020, 0.12)
+        tint(0.995, 0.16, 0.35)
     };
     let text = ensure_contrast(
         if dark {
@@ -651,14 +727,14 @@ fn derive_surfaces(theme: ResolvedTheme, seed: Rgb) -> Palette {
         MIN_CONTROL_CONTRAST,
     );
     let muted = if dark {
-        tint(0.205, 0.085, 0.35)
+        tint(0.205, 0.22, 0.55)
     } else {
-        tint(0.925, 0.070, 0.30)
+        tint(0.915, 0.32, 0.65)
     };
     let hover = if dark {
-        tint(0.225, 0.090, 0.38)
+        tint(0.240, 0.24, 0.60)
     } else {
-        tint(0.905, 0.080, 0.34)
+        tint(0.885, 0.36, 0.72)
     };
     Palette {
         background,
@@ -768,8 +844,8 @@ fn accessible_fill(seed: Rgb, surface: Rgb, preferred_lightness: f32, min_surfac
         }
         .to_rgb();
         let foreground = preferred_foreground(candidate);
-        if candidate.contrast(surface) + 0.001 >= min_surface
-            && candidate.contrast(foreground) + 0.001 >= MIN_TEXT_CONTRAST
+        if candidate.contrast(surface) >= min_surface + 0.01
+            && candidate.contrast(foreground) >= MIN_TEXT_CONTRAST + 0.01
         {
             let distance = (lightness - preferred_lightness).abs();
             if best.is_none_or(|(best_distance, _)| distance < best_distance) {
@@ -818,7 +894,7 @@ fn ensure_contrast(color: Rgb, backgrounds: &[Rgb], minimum: f32) -> Rgb {
     let passes = |candidate: Rgb| {
         backgrounds
             .iter()
-            .all(|background| candidate.contrast(*background) + 0.001 >= minimum)
+            .all(|background| candidate.contrast(*background) >= minimum + 0.01)
     };
     if passes(color) {
         return color;
@@ -1154,7 +1230,9 @@ mod tests {
         let supported = SystemAppearance {
             transparency_enabled: true,
             materials: MaterialCapabilities {
+                acrylic_unavailable: None,
                 mica_unavailable: None,
+                mica_alt_unavailable: None,
             },
             ..SystemAppearance::default()
         };
@@ -1186,7 +1264,9 @@ mod tests {
 
         let win10 = SystemAppearance {
             materials: MaterialCapabilities {
+                acrylic_unavailable: None,
                 mica_unavailable: Some(MaterialUnavailableReason::UnsupportedWindowsVersion),
+                mica_alt_unavailable: Some(MaterialUnavailableReason::UnsupportedWindowsVersion),
             },
             ..supported
         };
@@ -1207,6 +1287,33 @@ mod tests {
             mica_unavailable_reason(&win10_translucent_off),
             Some(MaterialUnavailableReason::UnsupportedWindowsVersion)
         );
+
+        let acrylic = AppearanceSettings {
+            material: WindowMaterialPreference::Acrylic,
+            ..AppearanceSettings::default()
+        }
+        .resolve(&win10);
+        assert_eq!(acrylic.material, EffectiveWindowMaterial::Acrylic);
+        assert_eq!(acrylic.material_fallback, None);
+
+        let mica_alt = AppearanceSettings {
+            material: WindowMaterialPreference::MicaAlt,
+            ..AppearanceSettings::default()
+        }
+        .resolve(&supported);
+        assert_eq!(mica_alt.material, EffectiveWindowMaterial::MicaAlt);
+        assert!(mica_alt.mica_alt_available);
+
+        let mica_alt_on_win10 = AppearanceSettings {
+            material: WindowMaterialPreference::MicaAlt,
+            ..AppearanceSettings::default()
+        }
+        .resolve(&win10);
+        assert_eq!(mica_alt_on_win10.material, EffectiveWindowMaterial::Solid);
+        assert_eq!(
+            mica_alt_on_win10.material_fallback,
+            Some(MaterialUnavailableReason::UnsupportedWindowsVersion)
+        );
     }
 
     #[test]
@@ -1214,7 +1321,9 @@ mod tests {
         let system = SystemAppearance {
             transparency_enabled: true,
             materials: MaterialCapabilities {
+                acrylic_unavailable: None,
                 mica_unavailable: None,
+                mica_alt_unavailable: None,
             },
             high_contrast: Some(SystemHighContrastColors::default()),
             ..SystemAppearance::default()
@@ -1241,5 +1350,23 @@ mod tests {
             resolved.material_fallback,
             Some(MaterialUnavailableReason::HighContrast)
         );
+    }
+
+    #[test]
+    fn gradient_pattern_resolves_and_high_contrast_forces_solid() {
+        let settings = AppearanceSettings {
+            surface_pattern: SurfacePattern::Gradient,
+            ..AppearanceSettings::default()
+        };
+        let resolved = settings.resolve(&SystemAppearance::default());
+        assert_eq!(resolved.surface_pattern, SurfacePattern::Gradient);
+
+        let high_contrast = SystemAppearance {
+            high_contrast: Some(SystemHighContrastColors::default()),
+            ..SystemAppearance::default()
+        };
+        let resolved = settings.resolve(&high_contrast);
+        assert_eq!(resolved.surface_pattern, SurfacePattern::Solid);
+        assert!(resolved.material == EffectiveWindowMaterial::Solid);
     }
 }

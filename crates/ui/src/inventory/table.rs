@@ -748,6 +748,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-3", ShowSystemComponents, Some("UnisInventory")),
         KeyBinding::new("ctrl-4", ShowUpdates, Some("UnisInventory")),
         KeyBinding::new("ctrl-5", ShowHistory, Some("UnisInventory")),
-        KeyBinding::new("ctrl-6", ShowSettings, Some("UnisInventory")),
+        KeyBinding::new("ctrl-6", ShowCleanup, Some("UnisInventory")),
+        KeyBinding::new("ctrl-7", ShowSettings, Some("UnisInventory")),
     ]);
 }

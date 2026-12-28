@@ -39,9 +39,9 @@ use unis_core::{
     NAME_COLUMN_MIN_WIDTH, OperationHistory, OwnerObservation, OwnerWindow, OwnershipLookup,
     PUBLISHER_COLUMN_MAX_WIDTH, PUBLISHER_COLUMN_MIN_WIDTH, Palette, RemovalState,
     ResolvedAppearance, SIZE_COLUMN_MAX_WIDTH, SIZE_COLUMN_MIN_WIDTH, SortDirection, SortSpec,
-    SystemAppearance, ThemePreference, UiSettings, UninstallMode, UninstallPlan, UninstallReceipt,
-    UninstallResult, VERSION_COLUMN_MAX_WIDTH, VERSION_COLUMN_MIN_WIDTH, VisibleColumns,
-    WindowMaterialPreference, mica_unavailable_reason, query_app_indices,
+    SurfacePattern, SystemAppearance, ThemePreference, UiSettings, UninstallMode, UninstallPlan,
+    UninstallReceipt, UninstallResult, VERSION_COLUMN_MAX_WIDTH, VERSION_COLUMN_MIN_WIDTH,
+    VisibleColumns, WindowMaterialPreference, material_unavailable_reason, query_app_indices,
     registry_key_display_path,
 };
 
@@ -49,7 +49,7 @@ use crate::actions::{AppActions, ScanActionError, SystemActions, UninstallProgre
 use crate::components::{
     ActionTone, action_button, app_icon, disclosure_toggle, fact_line, flag_badge, loading_spinner,
     loading_state_view, notice_panel, notice_presentation, pane_heading, pill, progress_meter,
-    state_icon, state_view,
+    search_input, state_icon, state_view,
 };
 use crate::context_menu::AppContextMenu;
 use crate::format::{
@@ -58,8 +58,8 @@ use crate::format::{
 use crate::i18n::{Locale, Strings};
 use crate::leftover::{LeftoverPreviewView, target_label};
 use crate::row_motion::{self, RowFrame};
-use crate::scroll_motion::SmoothScroll;
-use crate::settings_page::SettingsCategory;
+use crate::scroll_motion::{SmoothScroll, vertical_scrollbar_overlay};
+use crate::settings_page::{SettingsCategory, SettingsCategoryMotion};
 use crate::task::{
     CancelEffect, NoticeTone, ScanRetry, TaskBoard, TaskOutcome, TaskOutcomeAction, TaskStage,
 };
@@ -80,6 +80,7 @@ actions!(
         ShowSystemComponents,
         ShowUpdates,
         ShowHistory,
+        ShowCleanup,
         ShowSettings
     ]
 );
@@ -254,13 +255,22 @@ pub struct InventoryView {
     pub(crate) settings_error: Option<SettingsError>,
     pub(crate) settings_category: SettingsCategory,
     pub(crate) settings_search: Entity<InputState>,
+    pub(crate) portable_root_input: Entity<InputState>,
+    pub(crate) portable_root_error: Option<String>,
+    pub(crate) update_route_input: Entity<InputState>,
+    pub(crate) update_route_error: Option<String>,
+    pub(crate) update_proxy_input: Entity<InputState>,
+    pub(crate) update_proxy_error: Option<String>,
+    pub(crate) settings_motion: Option<SettingsCategoryMotion>,
     pub(crate) about_whats_new_open: bool,
     pub(crate) about_licenses_open: bool,
     pub(crate) diagnostic_preview: Option<unis_app::DiagnosticReport>,
     pub(crate) checking_updates: bool,
     pub(crate) update_status: Option<Result<unis_core::UpdateCheckResult, String>>,
     pub(crate) sweep_report: Option<unis_core::BrokenRefSweepReport>,
+    pub(crate) sweep_scanning: bool,
     pub(crate) runtime_advisories: Option<Vec<unis_core::RuntimeAdvisory>>,
+    pub(crate) runtime_scanning: bool,
     pub(crate) history: HistoryState,
     history_backend: Arc<dyn HistoryBackend>,
     history_generation: u64,
@@ -306,7 +316,10 @@ pub struct InventoryView {
     pub(crate) modal: Option<Modal>,
     modal_motion: Option<ModalMotion>,
     modal_scroll: ScrollHandle,
+    pub(crate) details_scroll: ScrollHandle,
+    details_motion: Option<DetailsPaneMotion>,
     pub(crate) settings_scroll: ScrollHandle,
+    pub(crate) cleanup_scroll: ScrollHandle,
     #[cfg(test)]
     capture_viewport: Option<Size<Pixels>>,
     table_exits: Vec<TableRowExit>,
@@ -318,6 +331,8 @@ pub struct InventoryView {
     _icon_task: Option<Task<()>>,
     pub(crate) _enrichment_task: Option<Task<()>>,
     pub(crate) _flow_task: Option<Task<()>>,
+    pub(crate) _sweep_task: Option<Task<()>>,
+    pub(crate) _runtime_task: Option<Task<()>>,
     _backup_task: Option<Task<()>>,
     _settings_load_task: Option<Task<()>>,
     _settings_save_task: Option<Task<()>>,
@@ -333,16 +348,18 @@ enum InventoryPage {
     SystemComponents,
     Updates,
     History,
+    Cleanup,
     Settings,
 }
 
 impl InventoryPage {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Software,
         Self::StoreApps,
         Self::SystemComponents,
         Self::Updates,
         Self::History,
+        Self::Cleanup,
         Self::Settings,
     ];
 
@@ -352,7 +369,7 @@ impl InventoryPage {
             Self::StoreApps => Some(AppCategory::StoreApps),
             Self::SystemComponents => Some(AppCategory::SystemComponents),
             Self::Updates => Some(AppCategory::Updates),
-            Self::History | Self::Settings => None,
+            Self::History | Self::Cleanup | Self::Settings => None,
         }
     }
 
@@ -388,6 +405,14 @@ impl InventoryPage {
 struct PageMotion {
     started_at: Instant,
     direction: f32,
+}
+
+#[derive(Clone, Copy)]
+struct DetailsPaneMotion {
+    started_at: Instant,
+    from_width: f32,
+    to_width: f32,
+    opening: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -829,6 +854,17 @@ impl InventoryView {
         let settings_search = cx.new(|cx| {
             InputState::new(window, cx).placeholder(strings.settings_search_placeholder.clone())
         });
+        let portable_root_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(strings.settings_portable_placeholder.clone())
+        });
+        let update_route_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(strings.settings_update_route_placeholder.clone())
+        });
+        let update_proxy_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(strings.settings_update_network_proxy_placeholder.clone())
+        });
         let table = cx.new(|cx| {
             let mut delegate = AppTable::new(locale);
             delegate.set_column_widths(settings.column_widths);
@@ -913,16 +949,17 @@ impl InventoryView {
                 | TableEvent::SelectCell(row, _)
                 | TableEvent::DoubleClickedRow(row)
                 | TableEvent::DoubleClickedCell(row, _) => {
-                    this.selected_id = table
+                    let selected = table
                         .read(cx)
                         .delegate()
                         .app_id_at(*row)
                         .map(str::to_string);
+                    this.set_selected_id(selected);
                     this.sync_delegate_selection(cx);
                     cx.notify();
                 }
                 TableEvent::ClearSelection => {
-                    this.selected_id = None;
+                    this.set_selected_id(None);
                     this.sync_delegate_selection(cx);
                     cx.notify();
                 }
@@ -960,13 +997,22 @@ impl InventoryView {
             settings_error: None,
             settings_category: SettingsCategory::default(),
             settings_search,
+            portable_root_input,
+            portable_root_error: None,
+            update_route_input,
+            update_route_error: None,
+            update_proxy_input,
+            update_proxy_error: None,
+            settings_motion: None,
             about_whats_new_open: false,
             about_licenses_open: false,
             diagnostic_preview: None,
             checking_updates: false,
             update_status: None,
             sweep_report: None,
+            sweep_scanning: false,
             runtime_advisories: None,
+            runtime_scanning: false,
             history: HistoryState::default(),
             history_backend,
             history_generation: 0,
@@ -1012,7 +1058,10 @@ impl InventoryView {
             modal: None,
             modal_motion: None,
             modal_scroll: ScrollHandle::new(),
+            details_scroll: ScrollHandle::new(),
+            details_motion: None,
             settings_scroll: ScrollHandle::new(),
+            cleanup_scroll: ScrollHandle::new(),
             #[cfg(test)]
             capture_viewport: None,
             table_exits: Vec::new(),
@@ -1024,6 +1073,8 @@ impl InventoryView {
             _icon_task: None,
             _enrichment_task: None,
             _flow_task: None,
+            _sweep_task: None,
+            _runtime_task: None,
             _backup_task: None,
             _settings_load_task: None,
             _settings_save_task: None,
@@ -1196,6 +1247,7 @@ impl InventoryView {
             )
         };
         self.snapshot = Some(snapshot.clone());
+        self.runtime_advisories = None;
         self.enrichment_cache.clear();
         self.enrichment_in_flight = None;
         self.recompute_intelligence_caches();
@@ -1345,14 +1397,22 @@ impl InventoryView {
             self.table
                 .update(cx, |table, cx| table.set_selected_row(0, cx));
         }
-        self.selected_id = {
+        let selected = {
             let table = self.table.read(cx);
             table
                 .selected_row()
                 .and_then(|row| table.delegate().app_id_at(row))
                 .map(str::to_string)
         };
+        self.set_selected_id(selected);
         self.sync_delegate_selection(cx);
+    }
+
+    fn set_selected_id(&mut self, selected: Option<String>) {
+        if self.selected_id != selected {
+            self.details_scroll.set_offset(point(px(0.), px(0.)));
+        }
+        self.selected_id = selected;
     }
 
     fn sync_delegate_selection(&mut self, cx: &mut Context<Self>) {
@@ -1467,6 +1527,22 @@ impl InventoryView {
             != settings.details_pane_visible
             || self.settings.details_pane_width != settings.details_pane_width;
         self.settings = settings;
+        let update_route = self
+            .settings
+            .updates
+            .mirror_or_proxy
+            .clone()
+            .unwrap_or_default();
+        self.update_route_input.update(cx, |input, cx| {
+            input.set_value(update_route, window, cx);
+        });
+        let update_proxy = self.settings.updates.proxy.clone().unwrap_or_default();
+        self.update_proxy_input.update(cx, |input, cx| {
+            input.set_value(update_proxy, window, cx);
+        });
+        self.portable_root_error = None;
+        self.update_route_error = None;
+        self.update_proxy_error = None;
         self.update_locale(locale, window, cx);
         self.apply_resolved_appearance(window, cx);
         self.sync_color_pickers(window, cx);
@@ -1480,6 +1556,7 @@ impl InventoryView {
             });
         }
         if details_layout_changed {
+            self.details_motion = None;
             self.update_column_fit(window, cx);
         }
         cx.notify();
@@ -1513,6 +1590,21 @@ impl InventoryView {
         let settings_placeholder = locale.strings().settings_search_placeholder.clone();
         self.settings_search.update(cx, |input, cx| {
             input.set_placeholder(settings_placeholder, window, cx);
+        });
+        let portable_placeholder = locale.strings().settings_portable_placeholder.clone();
+        self.portable_root_input.update(cx, |input, cx| {
+            input.set_placeholder(portable_placeholder, window, cx);
+        });
+        let update_route_placeholder = locale.strings().settings_update_route_placeholder.clone();
+        self.update_route_input.update(cx, |input, cx| {
+            input.set_placeholder(update_route_placeholder, window, cx);
+        });
+        let update_proxy_placeholder = locale
+            .strings()
+            .settings_update_network_proxy_placeholder
+            .clone();
+        self.update_proxy_input.update(cx, |input, cx| {
+            input.set_placeholder(update_proxy_placeholder, window, cx);
         });
         self.table.update(cx, |table, cx| {
             table.delegate_mut().set_locale(locale);
@@ -1565,6 +1657,17 @@ impl InventoryView {
     ) {
         let mut appearance = self.settings.appearance();
         appearance.base_palette = base_palette;
+        self.set_appearance_preference(appearance, window, cx);
+    }
+
+    fn set_surface_pattern_preference(
+        &mut self,
+        surface_pattern: SurfacePattern,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut appearance = self.settings.appearance();
+        appearance.surface_pattern = surface_pattern;
         self.set_appearance_preference(appearance, window, cx);
     }
 
@@ -1753,6 +1856,118 @@ impl InventoryView {
         self.note_settings_changed(cx);
     }
 
+    fn details_pane_width_at(&self, now: Instant, motion: EffectiveMotion) -> f32 {
+        let spec = theme::motion_spec(motion);
+        let Some(active) = self.details_motion else {
+            return if self.settings.details_pane_visible {
+                f32::from(self.settings.details_pane_width)
+            } else {
+                0.0
+            };
+        };
+        let total = spec.details_reflow.max(spec.details_fade);
+        if theme::motion_progress(active.started_at, now, total) >= 1.0 {
+            return if self.settings.details_pane_visible {
+                active.to_width
+            } else {
+                0.0
+            };
+        }
+        if spec.details_reflow.is_zero() {
+            return if active.opening {
+                active.to_width
+            } else {
+                active.from_width
+            };
+        }
+        let progress = theme::ease_out_cubic(theme::motion_progress(
+            active.started_at,
+            now,
+            spec.details_reflow,
+        ));
+        active.from_width + (active.to_width - active.from_width) * progress
+    }
+
+    pub(crate) fn set_details_pane_visible(
+        &mut self,
+        visible: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.details_pane_visible == visible {
+            return;
+        }
+        let now = cx.background_executor().now();
+        let motion = theme::effective_motion(cx);
+        let spec = theme::motion_spec(motion);
+        let from_width = self.details_pane_width_at(now, motion);
+        let to_width = if visible {
+            f32::from(self.settings.details_pane_width)
+        } else {
+            0.0
+        };
+        self.settings.details_pane_visible = visible;
+        self.details_motion = if spec.details_reflow.is_zero() && spec.details_fade.is_zero() {
+            None
+        } else {
+            Some(DetailsPaneMotion {
+                started_at: now,
+                from_width,
+                to_width,
+                opening: visible,
+            })
+        };
+        self.update_column_fit(window, cx);
+        self.note_settings_changed(cx);
+    }
+
+    fn details_pane_frame(&mut self, now: Instant, motion: EffectiveMotion) -> Option<(f32, f32)> {
+        let spec = theme::motion_spec(motion);
+        let Some(active) = self.details_motion else {
+            return self
+                .settings
+                .details_pane_visible
+                .then(|| (f32::from(self.settings.details_pane_width), 1.0));
+        };
+        let total = spec.details_reflow.max(spec.details_fade);
+        if theme::motion_progress(active.started_at, now, total) >= 1.0 {
+            self.details_motion = None;
+            return self
+                .settings
+                .details_pane_visible
+                .then(|| (f32::from(self.settings.details_pane_width), 1.0));
+        }
+        let width = if spec.details_reflow.is_zero() {
+            if active.opening {
+                active.to_width
+            } else {
+                active.from_width
+            }
+        } else {
+            let progress = theme::ease_out_cubic(theme::motion_progress(
+                active.started_at,
+                now,
+                spec.details_reflow,
+            ));
+            active.from_width + (active.to_width - active.from_width) * progress
+        };
+        let fade_progress = if spec.details_fade.is_zero() {
+            1.0
+        } else {
+            theme::ease_out_cubic(theme::motion_progress(
+                active.started_at,
+                now,
+                spec.details_fade,
+            ))
+        };
+        let opacity = if active.opening {
+            fade_progress
+        } else {
+            1.0 - fade_progress
+        };
+        Some((width.max(0.0), opacity.clamp(0.0, 1.0)))
+    }
+
     pub(crate) fn update_column_fit(&mut self, window: &Window, cx: &mut Context<Self>) {
         let viewport = f32::from(window.viewport_size().width);
         let details_w = if self.settings.details_pane_visible {
@@ -1877,6 +2092,48 @@ impl InventoryView {
         cx.notify();
     }
 
+    /// Switch to the page that lists `app_id`, select it, and scroll it into view.
+    pub(crate) fn locate_app_by_id(
+        &mut self,
+        app_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(app) = self
+            .snapshot
+            .as_deref()
+            .and_then(|apps| apps.iter().find(|app| app.id == app_id))
+            .cloned()
+        else {
+            return;
+        };
+        let page = if app.system_component {
+            InventoryPage::SystemComponents
+        } else if app.is_update {
+            InventoryPage::Updates
+        } else if matches!(app.source, AppSource::Appx { .. }) {
+            InventoryPage::StoreApps
+        } else {
+            InventoryPage::Software
+        };
+        self.filter.query.clear();
+        self.filter.quick = unis_core::QuickFilter::All;
+        self.search.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+        self.select_page(page, window, cx);
+        self.set_selected_id(Some(app_id.to_string()));
+        self.rebuild_rows(cx);
+        if let Some(row) = self.table.read(cx).delegate().row_of_id(app_id) {
+            self.table.update(cx, |table, cx| {
+                table.set_selected_row(row, cx);
+                table.scroll_to_row(row, cx);
+            });
+            self.sync_delegate_selection(cx);
+        }
+        cx.notify();
+    }
+
     fn select_page(&mut self, page: InventoryPage, window: &mut Window, cx: &mut Context<Self>) {
         self.user_navigated = true;
         if self.page == page {
@@ -1895,19 +2152,32 @@ impl InventoryView {
         let spec = theme::motion_spec(theme::effective_motion(cx));
         let now = cx.background_executor().now();
         self.page = page;
+        self.settings_motion = None;
         self.page_motion = (!spec.page_fade.is_zero()).then_some(PageMotion {
             started_at: now,
             direction,
         });
         if let Some(category) = page.category() {
             self.filter.category = category;
-            self.selected_id = preferred;
+            if category == AppCategory::StoreApps
+                && matches!(
+                    self.filter.quick,
+                    unis_core::QuickFilter::MsiOnly | unis_core::QuickFilter::ExeOnly
+                )
+            {
+                self.filter.quick = unis_core::QuickFilter::All;
+            }
+            self.set_selected_id(preferred);
             self.rebuild_rows(cx);
         }
         // The search field and table unmount on the settings page; hand focus
         // to the page root so shortcuts keep working without stealing focus
         // from the tab that was just clicked.
-        if matches!(page, InventoryPage::Settings | InventoryPage::History) && content_focused {
+        if matches!(
+            page,
+            InventoryPage::Settings | InventoryPage::History | InventoryPage::Cleanup
+        ) && content_focused
+        {
             self.page_focus.focus(window, cx);
         }
         cx.notify();
@@ -4371,24 +4641,18 @@ impl InventoryView {
                     .w(metrics::SEARCH_WIDTH)
                     .min_w(metrics::SEARCH_MIN_WIDTH)
                     .flex_shrink(1.)
-                    .child(
-                        Input::new(&self.search)
-                            .small()
-                            .cleanable(true)
-                            .aria_label(strings.search_label.clone())
-                            .prefix(
-                                Icon::new(IconName::Search)
-                                    .with_size(metrics::ICON_SM)
-                                    .text_color(tokens.text_muted),
-                            ),
-                    ),
+                    .child(search_input(
+                        &self.search,
+                        strings.search_label.clone(),
+                        &tokens,
+                    )),
             )
             .child(div().flex_1())
             .child(
                 Button::new("scan-uninstalled")
                     .secondary()
                     .small()
-                    .icon(IconName::Sparkles)
+                    .icon(IconName::ScanSearch)
                     .label(strings.scan_uninstalled.clone())
                     .tooltip(strings.scan_uninstalled_tooltip.clone())
                     .accessibility_label(strings.scan_uninstalled_tooltip.clone())
@@ -4472,6 +4736,12 @@ impl InventoryView {
                 "nav-history",
                 IconName::Clock,
                 strings.page_history.clone(),
+            ),
+            (
+                InventoryPage::Cleanup,
+                "nav-cleanup",
+                IconName::BrushCleaning,
+                strings.page_cleanup.clone(),
             ),
             (
                 InventoryPage::Settings,
@@ -4646,13 +4916,18 @@ impl InventoryView {
                     this.select_page(InventoryPage::History, window, cx);
                 }
             }))
+            .on_action(cx.listener(|this, _: &ShowCleanup, window, cx| {
+                if this.modal.is_none() {
+                    this.select_page(InventoryPage::Cleanup, window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &ShowSettings, window, cx| {
                 if this.modal.is_none() {
                     this.select_page(InventoryPage::Settings, window, cx);
                 }
             }))
             .size_full()
-            .bg(theme::root_background(&self.resolved_appearance, &tokens))
+            .bg(theme::root_fill(&self.resolved_appearance, &tokens))
             .text_color(tokens.text)
             .child(self.render_title_bar(strings, cx))
             .child(self.render_navigation(strings, cx))
@@ -4683,8 +4958,9 @@ impl InventoryView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let content = match self.page {
-            InventoryPage::Settings => self.render_settings_page(strings, cx),
+            InventoryPage::Settings => self.render_settings_page(strings, window, cx),
             InventoryPage::History => self.render_history_page(strings, cx),
+            InventoryPage::Cleanup => self.render_cleanup_page(strings, cx),
             _ => self.render_content(strings, window, cx),
         };
         let spec = theme::motion_spec(theme::effective_motion(cx));
@@ -4728,15 +5004,20 @@ impl InventoryView {
             return self.render_empty_state(strings, cx).into_any_element();
         }
 
-        h_flex()
+        let now = cx.background_executor().now();
+        let details_frame = self.details_pane_frame(now, theme::effective_motion(cx));
+        if self.details_motion.is_some() {
+            theme::request_render_frame(window, cx.entity().entity_id());
+        }
+        let mut content = h_flex()
             .flex_1()
             .min_h_0()
             .w_full()
-            .child(self.render_list_area(strings, window, cx))
-            .when(self.settings.details_pane_visible, |this| {
-                this.child(self.render_details(strings, cx))
-            })
-            .into_any_element()
+            .child(self.render_list_area(strings, window, cx));
+        if let Some((width, opacity)) = details_frame {
+            content = content.child(self.render_details(width, opacity, strings, cx));
+        }
+        content.into_any_element()
     }
 
     fn default_cleanup_mode(&self) -> CleanupMode {
@@ -4849,7 +5130,7 @@ impl InventoryView {
                         )
                     }),
             )
-            .bg(tokens.surface)
+            .bg(theme::page_background(&self.resolved_appearance, &tokens))
     }
 
     fn render_loading_state(
@@ -4994,7 +5275,13 @@ impl InventoryView {
         })
     }
 
-    fn render_details(&mut self, strings: &'static Strings, cx: &mut Context<Self>) -> AnyElement {
+    fn render_details(
+        &mut self,
+        width: f32,
+        opacity: f32,
+        strings: &'static Strings,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let tokens = theme::tokens(cx);
         let selected = {
             let table = self.table.read(cx);
@@ -5020,12 +5307,15 @@ impl InventoryView {
         v_flex()
             .id("details-pane")
             .test_support()
-            .w(px(f32::from(self.settings.details_pane_width)))
+            .w(px(width.max(0.0)))
             .flex_shrink_0()
+            .min_w_0()
             .h_full()
+            .overflow_hidden()
+            .opacity(opacity.clamp(0.0, 1.0))
             .border_l_1()
             .border_color(tokens.border)
-            .bg(tokens.surface)
+            .bg(theme::page_background(&self.resolved_appearance, &tokens))
             .child(
                 h_flex()
                     .flex_shrink_0()
@@ -5062,6 +5352,8 @@ impl InventoryView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let tokens = theme::tokens(cx);
+        let scroll_handle = self.details_scroll.clone();
+        let smooth = matches!(self.resolved_appearance.motion, EffectiveMotion::Full);
         let mono_font = cx.theme().mono_font_family.clone();
         let unknown = || strings.unknown.clone();
 
@@ -5132,120 +5424,135 @@ impl InventoryView {
             .flex_1()
             .min_h_0()
             .w_full()
-            .child(
-                v_flex()
-                    .id("app-details-scroll-area")
+            .child(SmoothScroll::new(
+                "app-details-smooth-scroll",
+                self.details_scroll.clone(),
+                div()
+                    .relative()
                     .flex_1()
                     .min_h_0()
+                    .h_full()
                     .w_full()
-                    .overflow_y_scrollbar()
-                    .p(metrics::SPACE_4)
-                    .gap(metrics::SPACE_4)
                     .child(
-                        h_flex()
-                            .items_start()
-                            .gap(metrics::SPACE_3)
-                            .child(app_icon(
-                                &app.name,
-                                self.icons.get(&app.id),
-                                metrics::AVATAR_LG,
-                                cx,
-                            ))
+                        v_flex()
+                            .id("app-details-scroll-area")
+                            .test_support()
+                            .size_full()
+                            .track_scroll(&scroll_handle)
+                            .overflow_y_scroll()
+                            .p(metrics::SPACE_4)
+                            .gap(metrics::SPACE_4)
+                            .child(
+                                h_flex()
+                                    .items_start()
+                                    .gap(metrics::SPACE_3)
+                                    .child(app_icon(
+                                        &app.name,
+                                        self.icons.get(&app.id),
+                                        metrics::AVATAR_LG,
+                                        cx,
+                                    ))
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap(metrics::SPACE_1)
+                                            .child(
+                                                div()
+                                                    .text_size(metrics::FONT_XL)
+                                                    .font_semibold()
+                                                    .line_clamp(3)
+                                                    .child(app.name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(metrics::FONT_SM)
+                                                    .text_color(tokens.text_muted)
+                                                    .child(publisher),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_wrap()
+                                    .gap(metrics::SPACE_1)
+                                    .when(app.system_component, |this| {
+                                        this.child(flag_badge(
+                                            strings.badge_system_component.clone(),
+                                            tokens.warning,
+                                            tokens.muted,
+                                        ))
+                                    })
+                                    .when(app.is_update, |this| {
+                                        this.child(flag_badge(
+                                            strings.badge_update.clone(),
+                                            tokens.warning,
+                                            tokens.muted,
+                                        ))
+                                    })
+                                    .child(pill(scope, tokens.muted, tokens.text))
+                                    .child(pill(source, tokens.accent_subtle, tokens.accent)),
+                            )
+                            .child(div().h(px(1.)).w_full().bg(tokens.border))
                             .child(
                                 v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap(metrics::SPACE_1)
-                                    .child(
-                                        div()
-                                            .text_size(metrics::FONT_XL)
-                                            .font_semibold()
-                                            .line_clamp(3)
-                                            .child(app.name.clone()),
+                                    .w_full()
+                                    .gap(metrics::SPACE_2)
+                                    .child(detail_fact(
+                                        strings.detail_version.clone(),
+                                        version,
+                                        &tokens,
+                                    ))
+                                    .child(detail_fact(strings.detail_size.clone(), size, &tokens))
+                                    .child(detail_fact(
+                                        strings.detail_install_date.clone(),
+                                        install_date,
+                                        &tokens,
+                                    )),
+                            )
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .gap(metrics::SPACE_3)
+                                    .when_some(
+                                        self.render_details_intelligence(app, strings, &tokens, cx),
+                                        |this, intel| this.child(intel),
                                     )
-                                    .child(
-                                        div()
-                                            .text_size(metrics::FONT_SM)
-                                            .text_color(tokens.text_muted)
-                                            .child(publisher),
-                                    ),
+                                    .child(detail_code_field(
+                                        strings.detail_install_location.clone(),
+                                        "copy-install-location",
+                                        install_location,
+                                        strings.unknown.clone(),
+                                        strings,
+                                        &tokens,
+                                        &mono_font,
+                                    ))
+                                    .child(detail_code_field(
+                                        strings.detail_uninstall_command.clone(),
+                                        "copy-uninstall-command",
+                                        uninstall,
+                                        uninstall_fallback,
+                                        strings,
+                                        &tokens,
+                                        &mono_font,
+                                    ))
+                                    .child(detail_code_field(
+                                        strings.detail_quiet_uninstall_command.clone(),
+                                        "copy-quiet-uninstall-command",
+                                        quiet_uninstall,
+                                        quiet_fallback,
+                                        strings,
+                                        &tokens,
+                                        &mono_font,
+                                    )),
                             ),
                     )
                     .child(
-                        h_flex()
-                            .flex_wrap()
-                            .gap(metrics::SPACE_1)
-                            .when(app.system_component, |this| {
-                                this.child(flag_badge(
-                                    strings.badge_system_component.clone(),
-                                    tokens.warning,
-                                    tokens.muted,
-                                ))
-                            })
-                            .when(app.is_update, |this| {
-                                this.child(flag_badge(
-                                    strings.badge_update.clone(),
-                                    tokens.warning,
-                                    tokens.muted,
-                                ))
-                            })
-                            .child(pill(scope, tokens.muted, tokens.text))
-                            .child(pill(source, tokens.accent_subtle, tokens.accent)),
-                    )
-                    .child(div().h(px(1.)).w_full().bg(tokens.border))
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .gap(metrics::SPACE_2)
-                            .child(detail_fact(
-                                strings.detail_version.clone(),
-                                version,
-                                &tokens,
-                            ))
-                            .child(detail_fact(strings.detail_size.clone(), size, &tokens))
-                            .child(detail_fact(
-                                strings.detail_install_date.clone(),
-                                install_date,
-                                &tokens,
-                            )),
-                    )
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .gap(metrics::SPACE_3)
-                            .when_some(
-                                self.render_details_intelligence(app, strings, &tokens, cx),
-                                |this, intel| this.child(intel),
-                            )
-                            .child(detail_code_field(
-                                strings.detail_install_location.clone(),
-                                "copy-install-location",
-                                install_location,
-                                strings.unknown.clone(),
-                                strings,
-                                &tokens,
-                                &mono_font,
-                            ))
-                            .child(detail_code_field(
-                                strings.detail_uninstall_command.clone(),
-                                "copy-uninstall-command",
-                                uninstall,
-                                uninstall_fallback,
-                                strings,
-                                &tokens,
-                                &mono_font,
-                            ))
-                            .child(detail_code_field(
-                                strings.detail_quiet_uninstall_command.clone(),
-                                "copy-quiet-uninstall-command",
-                                quiet_uninstall,
-                                quiet_fallback,
-                                strings,
-                                &tokens,
-                                &mono_font,
-                            )),
+                        vertical_scrollbar_overlay("app-details-scrollbar-overlay", &scroll_handle)
+                            .test_support(),
                     ),
-            )
+                smooth,
+            ))
     }
 
     fn render_details_actions(
@@ -5540,7 +5847,7 @@ impl InventoryView {
                 px(500.),
                 self.render_self_uninstall_confirm(*installed, strings, &tokens, cx),
             ),
-            Modal::Shortcuts => (px(440.), self.render_shortcuts_modal(strings, &tokens, cx)),
+            Modal::Shortcuts => (px(620.), self.render_shortcuts_modal(strings, &tokens, cx)),
             Modal::AppxRemoveConfirm {
                 app,
                 full_name,
@@ -5661,7 +5968,7 @@ impl InventoryView {
             .justify_center()
             .border_b_1()
             .border_color(tokens.border)
-            .bg(tokens.surface)
+            .bg(theme::page_background(&self.resolved_appearance, &tokens))
             .child(
                 v_flex()
                     .w_full()
@@ -5725,7 +6032,7 @@ impl InventoryView {
             .test_support()
             .size_full()
             .min_h_0()
-            .bg(tokens.surface);
+            .bg(theme::page_background(&self.resolved_appearance, &tokens));
         if !self.history.loaded {
             let content: AnyElement = if let Some(error) = self.history.error.clone() {
                 v_flex()
@@ -6273,8 +6580,13 @@ impl InventoryView {
             let palette =
                 settings_base_preview_palette(self.system_appearance, appearance, preference);
             let seed = theme::color(preference.seed().rgb());
-            let preview = settings_base_preview(palette, seed, metrics::SETTINGS_BASE_TILE_WIDTH)
-                .into_any_element();
+            let preview = settings_base_preview(
+                palette,
+                seed,
+                appearance.surface_pattern,
+                metrics::SETTINGS_BASE_TILE_WIDTH,
+            )
+            .into_any_element();
             tiles = tiles.child(settings_preview_tile(
                 id,
                 preview_id,
@@ -6302,6 +6614,7 @@ impl InventoryView {
         let custom_preview = settings_base_preview(
             custom_palette,
             theme::color(custom_seed.rgb()),
+            appearance.surface_pattern,
             metrics::SETTINGS_BASE_TILE_WIDTH,
         )
         .into_any_element();
@@ -6322,10 +6635,59 @@ impl InventoryView {
                 this.set_base_palette_preference(BasePalettePreference::Custom(color), window, cx);
             }),
         ));
+        let pattern_chips = h_flex()
+            .flex_wrap()
+            .gap(metrics::SPACE_2)
+            .child(settings_choice_chip(
+                "settings-surface-solid",
+                strings.surface_pattern_solid.clone(),
+                option_accessibility_label(&strings.surface_pattern_solid, high_contrast_reason),
+                appearance.surface_pattern == SurfacePattern::Solid,
+                high_contrast,
+                tokens,
+                settings_choice_handler(cx, |this, window, cx| {
+                    this.set_surface_pattern_preference(SurfacePattern::Solid, window, cx);
+                }),
+            ))
+            .child(settings_choice_chip(
+                "settings-surface-gradient",
+                strings.surface_pattern_gradient.clone(),
+                option_accessibility_label(&strings.surface_pattern_gradient, high_contrast_reason),
+                appearance.surface_pattern == SurfacePattern::Gradient,
+                high_contrast,
+                tokens,
+                settings_choice_handler(cx, |this, window, cx| {
+                    this.set_surface_pattern_preference(SurfacePattern::Gradient, window, cx);
+                }),
+            ));
+        let pattern_current = if appearance.surface_pattern == SurfacePattern::Gradient {
+            strings.surface_pattern_current_gradient.clone()
+        } else {
+            strings.surface_pattern_current_solid.clone()
+        };
         let controls = v_flex()
             .w_full()
             .gap(metrics::SPACE_3)
             .child(tiles)
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap(metrics::SPACE_1)
+                    .child(
+                        div()
+                            .text_size(metrics::FONT_XS)
+                            .font_medium()
+                            .text_color(tokens.text_muted)
+                            .child(strings.settings_surface_pattern.clone()),
+                    )
+                    .child(pattern_chips)
+                    .child(
+                        div()
+                            .text_size(metrics::FONT_XS)
+                            .text_color(tokens.text_muted)
+                            .child(pattern_current),
+                    ),
+            )
             .when(custom_selected && !high_contrast, |this| {
                 this.child(
                     ColorPicker::new(&self.base_picker)
@@ -6503,15 +6865,35 @@ impl InventoryView {
         let resolved = self.resolved_appearance;
         let high_contrast = resolved.high_contrast;
         let high_contrast_reason = high_contrast.then_some(strings.settings_high_contrast.as_str());
-        let material_reason = mica_unavailable_reason(&self.system_appearance);
-        let material_reason_text = material_reason
+        let acrylic_reason =
+            material_unavailable_reason(&self.system_appearance, WindowMaterialPreference::Acrylic);
+        let mica_reason =
+            material_unavailable_reason(&self.system_appearance, WindowMaterialPreference::Mica);
+        let mica_alt_reason =
+            material_unavailable_reason(&self.system_appearance, WindowMaterialPreference::MicaAlt);
+        let acrylic_reason_text = acrylic_reason
             .map(|reason| material_reason_label(reason, strings))
             .unwrap_or_default();
-        let mica_disabled = high_contrast || material_reason.is_some();
-        let mica_reason_for_reader = if high_contrast {
+        let mica_reason_text = mica_reason
+            .map(|reason| material_reason_label(reason, strings))
+            .unwrap_or_default();
+        let mica_alt_reason_text = mica_alt_reason
+            .map(|reason| material_reason_label(reason, strings))
+            .unwrap_or_default();
+        let acrylic_reader = if high_contrast {
             high_contrast_reason
         } else {
-            material_reason.map(|_| material_reason_text.as_str())
+            acrylic_reason.map(|_| acrylic_reason_text.as_str())
+        };
+        let mica_reader = if high_contrast {
+            high_contrast_reason
+        } else {
+            mica_reason.map(|_| mica_reason_text.as_str())
+        };
+        let mica_alt_reader = if high_contrast {
+            high_contrast_reason
+        } else {
+            mica_alt_reason.map(|_| mica_alt_reason_text.as_str())
         };
         let controls = h_flex()
             .flex_wrap()
@@ -6539,24 +6921,47 @@ impl InventoryView {
                 }),
             ))
             .child(settings_choice_chip(
+                "settings-material-acrylic",
+                strings.material_acrylic.clone(),
+                option_accessibility_label(&strings.material_acrylic, acrylic_reader),
+                appearance.material == WindowMaterialPreference::Acrylic,
+                high_contrast || acrylic_reason.is_some(),
+                tokens,
+                settings_choice_handler(cx, |this, window, cx| {
+                    this.set_material_preference(WindowMaterialPreference::Acrylic, window, cx);
+                }),
+            ))
+            .child(settings_choice_chip(
                 "settings-material-mica",
                 strings.material_mica.clone(),
-                option_accessibility_label(&strings.material_mica, mica_reason_for_reader),
+                option_accessibility_label(&strings.material_mica, mica_reader),
                 appearance.material == WindowMaterialPreference::Mica,
-                mica_disabled,
+                high_contrast || mica_reason.is_some(),
                 tokens,
                 settings_choice_handler(cx, |this, window, cx| {
                     this.set_material_preference(WindowMaterialPreference::Mica, window, cx);
                 }),
             ))
+            .child(settings_choice_chip(
+                "settings-material-mica-alt",
+                strings.material_mica_alt.clone(),
+                option_accessibility_label(&strings.material_mica_alt, mica_alt_reader),
+                appearance.material == WindowMaterialPreference::MicaAlt,
+                high_contrast || mica_alt_reason.is_some(),
+                tokens,
+                settings_choice_handler(cx, |this, window, cx| {
+                    this.set_material_preference(WindowMaterialPreference::MicaAlt, window, cx);
+                }),
+            ))
             .into_any_element();
-        let mut material_current = if resolved.material == EffectiveWindowMaterial::Mica {
-            strings.material_current_mica.clone()
-        } else {
-            strings.material_current_solid.clone()
+        let mut material_current = match resolved.material {
+            EffectiveWindowMaterial::Acrylic => strings.material_current_acrylic.clone(),
+            EffectiveWindowMaterial::Mica => strings.material_current_mica.clone(),
+            EffectiveWindowMaterial::MicaAlt => strings.material_current_mica_alt.clone(),
+            EffectiveWindowMaterial::Solid => strings.material_current_solid.clone(),
         };
         if resolved.material_fallback.is_some()
-            && let Some(reason) = material_reason
+            && let Some(reason) = resolved.material_fallback
         {
             material_current.push(' ');
             material_current.push_str(&material_reason_label(reason, strings));
@@ -6570,14 +6975,24 @@ impl InventoryView {
             controls,
             tokens,
         ));
-        if let Some(reason) = mica_reason_for_reader {
+        let mut unavailable = Vec::new();
+        if let Some(reason) = acrylic_reader {
+            unavailable.push((strings.material_acrylic.clone(), reason));
+        }
+        if let Some(reason) = mica_reader {
+            unavailable.push((strings.material_mica.clone(), reason));
+        }
+        if let Some(reason) = mica_alt_reader {
+            unavailable.push((strings.material_mica_alt.clone(), reason));
+        }
+        for (label, reason) in unavailable {
             block = block.child(
                 div()
                     .id("settings-material-unavailable")
                     .test_support()
                     .text_size(metrics::FONT_XS)
                     .text_color(tokens.text_muted)
-                    .child(reason.to_string()),
+                    .child(format!("{label}: {reason}")),
             );
         }
         block.into_any_element()
@@ -6881,7 +7296,7 @@ impl InventoryView {
             .into_any_element();
         modal_frame(
             strings.scan_dialog_title.clone(),
-            IconName::Sparkles,
+            IconName::ScanSearch,
             tokens.accent,
             tokens,
             true,
@@ -7578,7 +7993,7 @@ impl InventoryView {
             } else {
                 Strings::fill(&strings.leftover_heading, &[("app", app_name)])
             },
-            IconName::Sparkles,
+            IconName::ScanSearch,
             tokens.accent,
             tokens,
             true,
@@ -8659,7 +9074,7 @@ impl InventoryView {
             .border_color(tokens.border)
             .bg(tokens.surface)
             .child(
-                Icon::new(IconName::Sparkles)
+                Icon::new(IconName::ScanSearch)
                     .with_size(metrics::ICON_SM)
                     .text_color(tokens.accent),
             )
@@ -9102,7 +9517,7 @@ impl InventoryView {
                         strings.task_outcome_review.clone(),
                         ActionTone::Primary,
                     )
-                    .icon(IconName::Sparkles)
+                    .icon(IconName::ScanSearch)
                     .on_click(cx.listener(|this, _, window, cx| this.resume_review(window, cx))),
                 ),
                 TaskOutcomeAction::ContinueCleanup => actions.child(
@@ -9221,6 +9636,8 @@ impl InventoryView {
         });
         let left = if self.page == InventoryPage::Settings {
             strings.settings.clone()
+        } else if self.page == InventoryPage::Cleanup {
+            strings.page_cleanup.clone()
         } else if self.loading && self.snapshot.is_none() {
             strings.status_loading.clone()
         } else {
@@ -10915,7 +11332,12 @@ fn settings_preview_window(palette: Palette, width: Pixels) -> impl IntoElement 
         )
 }
 
-fn settings_base_preview(palette: Palette, seed: Hsla, width: Pixels) -> impl IntoElement {
+fn settings_base_preview(
+    palette: Palette,
+    seed: Hsla,
+    pattern: SurfacePattern,
+    width: Pixels,
+) -> impl IntoElement {
     let frame = theme::color(palette.background);
     let paper = theme::color(palette.surface);
     let raised = theme::color(palette.raised);
@@ -10929,12 +11351,21 @@ fn settings_base_preview(palette: Palette, seed: Hsla, width: Pixels) -> impl In
             .rounded(metrics::RADIUS_PILL)
             .bg(color)
     };
+    let background = if pattern == SurfacePattern::Gradient {
+        linear_gradient(
+            135.,
+            linear_color_stop(frame, 0.),
+            linear_color_stop(paper, 1.),
+        )
+    } else {
+        solid_background(frame)
+    };
     h_flex()
         .w(width)
         .h_full()
         .flex_shrink_0()
         .flex_col()
-        .bg(frame)
+        .bg(background)
         .child(
             h_flex()
                 .h(metrics::SPACE_4)

@@ -17,12 +17,23 @@ pub fn material_capabilities() -> MaterialCapabilities {
     platform::material_capabilities()
 }
 
-/// Pure Mica capability decision used by the Windows query and unit tests.
-pub fn mica_capability(
+/// Pure material capability decision used by the Windows query and unit tests.
+///
+/// Acrylic uses the window-composition accent policy introduced in Windows 10
+/// 1809 (build 17763). Mica and Mica Alt use DWM system backdrops available on
+/// Windows 11 22H2 (build 22621) and later.
+pub fn material_capabilities_for(
     windows_build: u32,
     composition_enabled: bool,
     renderer_supports_mica: bool,
 ) -> MaterialCapabilities {
+    let acrylic_unavailable = if windows_build < 17_763 {
+        Some(MaterialUnavailableReason::UnsupportedWindowsVersion)
+    } else if !composition_enabled {
+        Some(MaterialUnavailableReason::CompositionDisabled)
+    } else {
+        None
+    };
     let mica_unavailable = if windows_build < 22_621 {
         Some(MaterialUnavailableReason::UnsupportedWindowsVersion)
     } else if !composition_enabled {
@@ -32,7 +43,20 @@ pub fn mica_capability(
     } else {
         None
     };
-    MaterialCapabilities { mica_unavailable }
+    MaterialCapabilities {
+        acrylic_unavailable,
+        mica_unavailable,
+        mica_alt_unavailable: mica_unavailable,
+    }
+}
+
+/// Backwards-compatible alias for callers that only inspect Mica.
+pub fn mica_capability(
+    windows_build: u32,
+    composition_enabled: bool,
+    renderer_supports_mica: bool,
+) -> MaterialCapabilities {
+    material_capabilities_for(windows_build, composition_enabled, renderer_supports_mica)
 }
 
 /// Convert a Win32 `COLORREF` (`0x00BBGGRR`) into sRGB.
@@ -78,7 +102,7 @@ mod platform {
     };
     use windows::core::{BOOL, PCWSTR};
 
-    use super::{accent_from_dwm, mica_capability, rgb_from_colorref};
+    use super::{accent_from_dwm, material_capabilities_for, rgb_from_colorref};
 
     const PERSONALIZE_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
     const CURRENT_VERSION_KEY: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
@@ -134,7 +158,7 @@ mod platform {
         .unwrap_or(false);
         // unis ships GPUI's Windows renderer, which maps the background
         // appearance to DWMWA_SYSTEMBACKDROP_TYPE on build 22621+.
-        mica_capability(build, composition_enabled, true)
+        material_capabilities_for(build, composition_enabled, true)
     }
 
     fn dwm_accent() -> Option<ColorHex> {
@@ -276,9 +300,7 @@ mod platform {
     }
 
     pub(super) fn material_capabilities() -> MaterialCapabilities {
-        MaterialCapabilities {
-            mica_unavailable: Some(MaterialUnavailableReason::UnsupportedWindowsVersion),
-        }
+        MaterialCapabilities::unsupported()
     }
 }
 
@@ -299,18 +321,32 @@ mod tests {
 
     #[test]
     fn mica_requires_windows_11_composition_and_renderer_support() {
-        assert_eq!(mica_capability(22_621, true, true).mica_unavailable, None);
+        let supported = material_capabilities_for(22_621, true, true);
+        assert_eq!(supported.mica_unavailable, None);
+        assert_eq!(supported.mica_alt_unavailable, None);
+        assert_eq!(supported.acrylic_unavailable, None);
         assert_eq!(
-            mica_capability(19_045, true, true).mica_unavailable,
+            material_capabilities_for(19_045, true, true).mica_unavailable,
+            Some(MaterialUnavailableReason::UnsupportedWindowsVersion)
+        );
+        let win10 = material_capabilities_for(19_045, true, true);
+        assert_eq!(win10.acrylic_unavailable, None);
+        assert_eq!(
+            win10.mica_alt_unavailable,
             Some(MaterialUnavailableReason::UnsupportedWindowsVersion)
         );
         assert_eq!(
-            mica_capability(22_621, false, true).mica_unavailable,
+            material_capabilities_for(22_621, false, true).mica_unavailable,
             Some(MaterialUnavailableReason::CompositionDisabled)
         );
         assert_eq!(
-            mica_capability(22_621, true, false).mica_unavailable,
+            material_capabilities_for(22_621, true, false).mica_unavailable,
             Some(MaterialUnavailableReason::RendererUnsupported)
+        );
+        let old = material_capabilities_for(17_762, true, true);
+        assert_eq!(
+            old.acrylic_unavailable,
+            Some(MaterialUnavailableReason::UnsupportedWindowsVersion)
         );
     }
 

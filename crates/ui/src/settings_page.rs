@@ -1,5 +1,7 @@
 //! Settings page with left category rail, search filtering, clear L1/L2/L3 hierarchy, and About.
 
+use std::time::Instant;
+
 use gpui_kit::assets::IconName;
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
@@ -7,10 +9,8 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex,
-    input::Input,
     kbd::Kbd,
     radio::Radio,
-    scroll::ScrollableElement as _,
     switch::Switch,
     v_flex,
 };
@@ -18,13 +18,16 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use unis_core::{
     AppLanguage, DETAILS_PANE_DEFAULT_WIDTH, DiagnosticLogLevel, EffectiveMotion,
-    LeftoverExclusions, StartupPage, UpdateChannel, build_info,
+    LeftoverExclusions, StartupPage, UPDATE_ACCELERATION_PRESETS, UpdateChannel, build_info,
+    normalize_mirror_route, normalize_proxy_setting,
 };
 
-use crate::components::{ActionTone, action_button, disclosure_toggle, notice_panel, state_view};
+use crate::components::{
+    ActionTone, action_button, icon_input, notice_panel, search_input, state_view,
+};
 use crate::i18n::{Locale, Strings};
 use crate::inventory::{InventoryView, Modal, SettingsErrorKind};
-use crate::scroll_motion::SmoothScroll;
+use crate::scroll_motion::{SmoothScroll, vertical_scrollbar_overlay};
 use crate::task::NoticeTone;
 use crate::theme::{self, metrics};
 
@@ -44,9 +47,16 @@ pub(crate) enum SettingsCategory {
     Appearance,
     Uninstall,
     Safety,
-    Updates,
+    Diagnostics,
     About,
-    All,
+}
+
+/// One-shot motion for switching settings sub-pages. Direction is `1.0` when
+/// moving down the rail and `-1.0` when moving back up.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SettingsCategoryMotion {
+    pub started_at: Instant,
+    pub direction: f32,
 }
 
 impl SettingsCategory {
@@ -55,7 +65,7 @@ impl SettingsCategory {
         Self::Appearance,
         Self::Uninstall,
         Self::Safety,
-        Self::Updates,
+        Self::Diagnostics,
         Self::About,
     ];
 
@@ -65,9 +75,8 @@ impl SettingsCategory {
             Self::Appearance => "settings-cat-appearance",
             Self::Uninstall => "settings-cat-uninstall",
             Self::Safety => "settings-cat-safety",
-            Self::Updates => "settings-cat-updates",
+            Self::Diagnostics => "settings-cat-diagnostics",
             Self::About => "settings-cat-about",
-            Self::All => "settings-cat-all",
         }
     }
 
@@ -77,9 +86,8 @@ impl SettingsCategory {
             Self::Appearance => IconName::Sparkles,
             Self::Uninstall => IconName::Broom,
             Self::Safety => IconName::TriangleAlert,
-            Self::Updates => IconName::RefreshCw,
+            Self::Diagnostics => IconName::Stethoscope,
             Self::About => IconName::Info,
-            Self::All => IconName::Package,
         }
     }
 
@@ -89,9 +97,8 @@ impl SettingsCategory {
             Self::Appearance => &strings.settings_cat_appearance,
             Self::Uninstall => &strings.settings_cat_uninstall,
             Self::Safety => &strings.settings_cat_safety,
-            Self::Updates => &strings.settings_cat_updates,
+            Self::Diagnostics => &strings.settings_cat_updates,
             Self::About => &strings.settings_cat_about,
-            Self::All => &strings.settings_cat_all,
         }
     }
 
@@ -101,9 +108,8 @@ impl SettingsCategory {
             Self::Appearance => &strings.settings_cat_appearance_hint,
             Self::Uninstall => &strings.settings_cat_uninstall_hint,
             Self::Safety => &strings.settings_cat_safety_hint,
-            Self::Updates => &strings.settings_cat_updates_hint,
+            Self::Diagnostics => &strings.settings_cat_updates_hint,
             Self::About => &strings.settings_cat_about_hint,
-            Self::All => &strings.settings_intro,
         }
     }
 }
@@ -325,6 +331,73 @@ fn chip_button(
         .into_any_element()
 }
 
+/// Full-width disclosure row used by About for release notes and license notices.
+fn about_disclosure_row(
+    id: &'static str,
+    icon: IconName,
+    title: String,
+    hint: String,
+    expanded: bool,
+    tokens: &theme::Tokens,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    h_flex()
+        .id(id)
+        .test_support()
+        .cursor_pointer()
+        .w_full()
+        .items_center()
+        .gap(metrics::SPACE_3)
+        .px(metrics::SPACE_4)
+        .py(metrics::SPACE_3)
+        .hover(|this| this.bg(tokens.hover))
+        .on_click(on_click)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(32.))
+                .flex_shrink_0()
+                .rounded(metrics::RADIUS_MD)
+                .bg(tokens.accent_subtle)
+                .child(
+                    Icon::new(icon)
+                        .with_size(metrics::ICON_MD)
+                        .text_color(tokens.accent),
+                ),
+        )
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_size(metrics::FONT_SM)
+                        .font_medium()
+                        .text_color(tokens.text)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(metrics::FONT_XS)
+                        .text_color(tokens.text_muted)
+                        .child(hint),
+                ),
+        )
+        .child(
+            Icon::new(if expanded {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            })
+            .with_size(metrics::ICON_SM)
+            .text_color(tokens.text_muted),
+        )
+        .into_any_element()
+}
+
 impl InventoryView {
     pub(crate) fn select_settings_category(
         &mut self,
@@ -334,14 +407,32 @@ impl InventoryView {
         if self.settings_category == category {
             return;
         }
+        let previous_index = SettingsCategory::PRIMARY
+            .iter()
+            .position(|candidate| *candidate == self.settings_category)
+            .unwrap_or(0);
+        let next_index = SettingsCategory::PRIMARY
+            .iter()
+            .position(|candidate| *candidate == category)
+            .unwrap_or(previous_index);
         self.settings_category = category;
         self.settings_scroll.set_offset(point(px(0.), px(0.)));
+        let spec = theme::motion_spec(theme::effective_motion(cx));
+        self.settings_motion = (!spec.content_fade.is_zero()).then_some(SettingsCategoryMotion {
+            started_at: cx.background_executor().now(),
+            direction: if next_index >= previous_index {
+                1.0
+            } else {
+                -1.0
+            },
+        });
         cx.notify();
     }
 
     pub(crate) fn render_settings_page(
-        &self,
+        &mut self,
         strings: &'static Strings,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let tokens = theme::tokens(cx);
@@ -350,6 +441,8 @@ impl InventoryView {
         let searching = !query.is_empty();
 
         let mut body = v_flex()
+            .id("settings-content-column")
+            .test_support()
             .w_full()
             .max_w(metrics::SETTINGS_CONTENT_WIDTH)
             .gap(metrics::SPACE_6);
@@ -384,12 +477,11 @@ impl InventoryView {
             );
         }
 
-        let categories: Vec<SettingsCategory> =
-            if searching || self.settings_category == SettingsCategory::All {
-                SettingsCategory::PRIMARY.to_vec()
-            } else {
-                vec![self.settings_category]
-            };
+        let categories: Vec<SettingsCategory> = if searching {
+            SettingsCategory::PRIMARY.to_vec()
+        } else {
+            vec![self.settings_category]
+        };
 
         let mut rendered_sections = 0usize;
         for category in categories {
@@ -418,11 +510,36 @@ impl InventoryView {
             );
         }
 
+        let spec = theme::motion_spec(theme::effective_motion(cx));
+        let now = cx.background_executor().now();
+        let mut content_opacity = 1.0;
+        let mut content_offset = px(0.);
+        if let Some(motion) = self.settings_motion {
+            let progress = theme::motion_progress(motion.started_at, now, spec.content_fade);
+            if progress >= 1.0 || spec.content_fade.is_zero() {
+                self.settings_motion = None;
+            } else {
+                theme::request_render_frame(window, cx.entity().entity_id());
+                let eased = theme::ease_out_cubic(progress);
+                content_opacity = theme::entrance_opacity(eased);
+                content_offset = spec.content_offset * (1.0 - eased) * motion.direction;
+            }
+        }
+        let content = v_flex()
+            .id("settings-content-motion")
+            .test_support()
+            .w_full()
+            .items_center()
+            .opacity(content_opacity)
+            .relative()
+            .left(content_offset)
+            .child(body.into_any_element());
         let scroll_handle = self.settings_scroll.clone();
         let smooth = matches!(self.resolved_appearance.motion, EffectiveMotion::Full);
         let scroll_body = v_flex()
             .id("settings-scroll-body")
             .test_support()
+            .relative()
             .flex_1()
             .min_w_0()
             .min_h_0()
@@ -433,16 +550,20 @@ impl InventoryView {
                 self.settings_scroll.clone(),
                 v_flex()
                     .id("settings-scroll-area")
+                    .test_support()
                     .size_full()
                     .track_scroll(&scroll_handle)
                     .overflow_y_scroll()
-                    .vertical_scrollbar(&scroll_handle)
                     .items_center()
                     .px(metrics::SPACE_5)
                     .py(metrics::SPACE_5)
-                    .child(body.into_any_element()),
+                    .child(content),
                 smooth,
-            ));
+            ))
+            .child(
+                vertical_scrollbar_overlay("settings-scrollbar-overlay", &scroll_handle)
+                    .test_support(),
+            );
 
         let header = h_flex()
             .flex_shrink_0()
@@ -452,7 +573,7 @@ impl InventoryView {
             .gap(metrics::SPACE_4)
             .border_b_1()
             .border_color(tokens.border)
-            .bg(tokens.surface)
+            .bg(theme::page_background(&self.resolved_appearance, &tokens))
             .px(metrics::SPACE_5)
             .py(metrics::SPACE_3)
             .child(
@@ -479,7 +600,11 @@ impl InventoryView {
                     .test_support()
                     .w(px(220.))
                     .flex_shrink_0()
-                    .child(Input::new(&self.settings_search).small().cleanable(true)),
+                    .child(search_input(
+                        &self.settings_search,
+                        strings.settings_search_placeholder.clone(),
+                        &tokens,
+                    )),
             );
 
         let rail = self.render_settings_rail(searching, strings, &tokens, cx);
@@ -511,7 +636,7 @@ impl InventoryView {
             .test_support()
             .size_full()
             .min_h_0()
-            .bg(tokens.surface)
+            .bg(theme::page_background(&self.resolved_appearance, &tokens))
             .child(header)
             .child(content_row)
             .child(footer)
@@ -542,22 +667,6 @@ impl InventoryView {
             let active = !searching && self.settings_category == category;
             rail = rail.child(self.render_rail_item(category, active, strings, tokens, cx));
         }
-
-        rail = rail
-            .child(
-                div()
-                    .w_full()
-                    .h(metrics::DIVIDER)
-                    .my(metrics::SPACE_2)
-                    .bg(tokens.border),
-            )
-            .child(self.render_rail_item(
-                SettingsCategory::All,
-                !searching && self.settings_category == SettingsCategory::All,
-                strings,
-                tokens,
-                cx,
-            ));
 
         rail.into_any_element()
     }
@@ -632,9 +741,10 @@ impl InventoryView {
                 self.render_uninstall_category(query, strings, tokens, cx)
             }
             SettingsCategory::Safety => self.render_safety_category(query, strings, tokens, cx),
-            SettingsCategory::Updates => self.render_updates_category(query, strings, tokens, cx),
+            SettingsCategory::Diagnostics => {
+                self.render_diagnostics_category(query, strings, tokens, cx)
+            }
             SettingsCategory::About => self.render_about_category(query, strings, tokens, cx),
-            SettingsCategory::All => Vec::new(),
         };
         if content.is_empty() {
             return None;
@@ -868,7 +978,7 @@ impl InventoryView {
                 ("Ctrl+F", &strings.shortcuts_search),
                 ("Ctrl+L", &strings.shortcuts_locator),
                 ("Delete", &strings.shortcuts_uninstall),
-                ("Ctrl+1–6", &strings.shortcuts_switch_tabs),
+                ("Ctrl+1–7", &strings.shortcuts_switch_tabs),
                 ("Ctrl+Tab", &strings.shortcuts_cycle_tabs),
                 ("Esc", &strings.shortcuts_close),
             ];
@@ -918,9 +1028,7 @@ impl InventoryView {
                     .checked(self.settings.details_pane_visible)
                     .accessibility_label(strings.settings_details_visible.clone())
                     .on_click(cx.listener(|this, checked: &bool, window, cx| {
-                        this.settings.details_pane_visible = *checked;
-                        this.update_column_fit(window, cx);
-                        this.note_settings_changed(cx);
+                        this.set_details_pane_visible(*checked, window, cx);
                     }))
                     .into_any_element(),
                 tokens,
@@ -1092,6 +1200,7 @@ impl InventoryView {
                 &strings.settings_theme,
                 &strings.settings_accent,
                 &strings.settings_base_palette,
+                &strings.settings_surface_pattern,
                 &strings.settings_material,
                 &strings.settings_motion,
                 &strings.settings_group_theme_colors,
@@ -1103,6 +1212,9 @@ impl InventoryView {
                 "color",
                 "accent",
                 "palette",
+                "gradient",
+                "solid",
+                "acrylic",
                 "mica",
                 "material",
                 "motion",
@@ -1465,57 +1577,6 @@ impl InventoryView {
         if matches_query(
             query,
             &[
-                &strings.settings_sweep_firewall,
-                &strings.settings_sweep_firewall_hint,
-                "firewall",
-                "404",
-                "sweep",
-                "broken",
-            ],
-        ) {
-            intel_rows.push(l3_row(
-                strings.settings_sweep_firewall.clone(),
-                strings.settings_sweep_firewall_hint.clone(),
-                Switch::new("settings-sweep-firewall")
-                    .checked(intel.sweep_include_firewall_rules)
-                    .accessibility_label(strings.settings_sweep_firewall.clone())
-                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                        this.settings.intelligence.sweep_include_firewall_rules = *checked;
-                        this.note_settings_changed(cx);
-                    }))
-                    .into_any_element(),
-                tokens,
-            ));
-        }
-        if matches_query(
-            query,
-            &[
-                &strings.settings_sweep_skip_offline,
-                &strings.settings_sweep_skip_offline_hint,
-                "offline",
-                "removable",
-                "usb",
-                "404",
-                "sweep",
-            ],
-        ) {
-            intel_rows.push(l3_row(
-                strings.settings_sweep_skip_offline.clone(),
-                strings.settings_sweep_skip_offline_hint.clone(),
-                Switch::new("settings-sweep-skip-offline")
-                    .checked(intel.sweep_skip_offline_drives)
-                    .accessibility_label(strings.settings_sweep_skip_offline.clone())
-                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                        this.settings.intelligence.sweep_skip_offline_drives = *checked;
-                        this.note_settings_changed(cx);
-                    }))
-                    .into_any_element(),
-                tokens,
-            ));
-        }
-        if matches_query(
-            query,
-            &[
                 &strings.settings_slim_config,
                 &strings.settings_slim_config_hint,
                 "slim",
@@ -1537,164 +1598,6 @@ impl InventoryView {
                     .into_any_element(),
                 tokens,
             ));
-        }
-        if matches_query(
-            query,
-            &[
-                &strings.settings_runtime_advisor,
-                &strings.settings_runtime_advisor_hint,
-                "runtime",
-                "vc++",
-                "dotnet",
-                "advisor",
-            ],
-        ) {
-            intel_rows.push(l3_row(
-                strings.settings_runtime_advisor.clone(),
-                strings.settings_runtime_advisor_hint.clone(),
-                Switch::new("settings-runtime-advisor")
-                    .checked(intel.runtime_advisor_enabled)
-                    .accessibility_label(strings.settings_runtime_advisor.clone())
-                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                        this.settings.intelligence.runtime_advisor_enabled = *checked;
-                        this.note_settings_changed(cx);
-                    }))
-                    .into_any_element(),
-                tokens,
-            ));
-        }
-
-        // On-demand M12 tools: 404 Broken-Reference Sweeper & Shared Runtime Advisor
-        if matches_query(
-            query,
-            &[
-                &strings.settings_sweep_action,
-                &strings.settings_runtimes_action,
-                "sweep",
-                "404",
-                "runtime",
-                "advisor",
-            ],
-        ) {
-            let mut tools_block = v_flex()
-                .w_full()
-                .px(metrics::SPACE_4)
-                .py(metrics::SPACE_3)
-                .gap(metrics::SPACE_2)
-                .child(
-                    h_flex()
-                        .flex_wrap()
-                        .gap(metrics::SPACE_2)
-                        .child(
-                            action_button(
-                                "settings-run-sweep",
-                                strings.settings_sweep_action.clone(),
-                                ActionTone::Secondary,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let actions = this.actions.clone();
-                                let include_fw =
-                                    this.settings.intelligence.sweep_include_firewall_rules;
-                                let skip_offline =
-                                    this.settings.intelligence.sweep_skip_offline_drives;
-                                let bg = cx.background_executor().spawn(async move {
-                                    actions.scan_broken_refs(include_fw, skip_offline)
-                                });
-                                this._flow_task = Some(cx.spawn(async move |this, cx| {
-                                    let report = bg.await;
-                                    let _ = this.update(cx, |view, cx| {
-                                        view.sweep_report = Some(report);
-                                        cx.notify();
-                                    });
-                                }));
-                            })),
-                        )
-                        .when(intel.runtime_advisor_enabled, |this| {
-                            this.child(
-                                action_button(
-                                    "settings-run-runtimes",
-                                    strings.settings_runtimes_action.clone(),
-                                    ActionTone::Secondary,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        let actions = this.actions.clone();
-                                        let apps: Vec<_> =
-                                            this.snapshot.as_deref().unwrap_or(&[]).to_vec();
-                                        let bg = cx.background_executor().spawn(async move {
-                                            actions.analyze_shared_runtimes(&apps)
-                                        });
-                                        this._flow_task = Some(cx.spawn(async move |this, cx| {
-                                            let advisories = bg.await;
-                                            let _ = this.update(cx, |view, cx| {
-                                                view.runtime_advisories = Some(advisories);
-                                                cx.notify();
-                                            });
-                                        }));
-                                    },
-                                )),
-                            )
-                        }),
-                );
-
-            if let Some(report) = &self.sweep_report {
-                tools_block = tools_block.child(
-                    div()
-                        .id("settings-sweep-result")
-                        .test_support()
-                        .w_full()
-                        .child(notice_panel(
-                            NoticeTone::Info,
-                            strings.settings_sweep_action.clone(),
-                            Strings::fill(
-                                &strings.settings_sweep_summary,
-                                &[
-                                    ("scanned", &report.scanned_count.to_string()),
-                                    ("broken", &report.broken.len().to_string()),
-                                    (
-                                        "skipped",
-                                        &report.skipped_offline_or_removable.len().to_string(),
-                                    ),
-                                ],
-                            ),
-                            tokens,
-                        )),
-                );
-            }
-
-            if let Some(advisories) = &self.runtime_advisories {
-                let body = if advisories.is_empty() {
-                    strings.settings_runtimes_empty.clone()
-                } else {
-                    let referenced = advisories
-                        .iter()
-                        .filter(|a| a.status == unis_core::RuntimeAdvisoryStatus::ReferencedByApps)
-                        .count();
-                    let unreferenced = advisories.len().saturating_sub(referenced);
-                    Strings::fill(
-                        &strings.settings_runtimes_summary,
-                        &[
-                            ("total", &advisories.len().to_string()),
-                            ("referenced", &referenced.to_string()),
-                            ("unreferenced", &unreferenced.to_string()),
-                        ],
-                    )
-                };
-                tools_block = tools_block.child(
-                    div()
-                        .id("settings-runtimes-result")
-                        .test_support()
-                        .w_full()
-                        .child(notice_panel(
-                            NoticeTone::Info,
-                            strings.settings_runtimes_action.clone(),
-                            body,
-                            tokens,
-                        )),
-                );
-            }
-
-            intel_rows.push(tools_block.into_any_element());
         }
         if let Some(card) = l2_card_group(
             strings.settings_group_intelligence.clone(),
@@ -1996,7 +1899,61 @@ impl InventoryView {
                 "folder",
             ],
         ) {
-            let mut list = v_flex().w_full().gap(metrics::SPACE_2);
+            let mut list = v_flex().w_full().gap(metrics::SPACE_2).child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(metrics::SPACE_2)
+                    .child(
+                        div()
+                            .id("settings-portable-input")
+                            .test_support()
+                            .flex_1()
+                            .min_w_0()
+                            .child(icon_input(
+                                &self.portable_root_input,
+                                strings.settings_portable_roots.clone(),
+                                IconName::FolderOpen,
+                                tokens,
+                            )),
+                    )
+                    .child(
+                        action_button(
+                            "settings-portable-add",
+                            strings.settings_portable_add.clone(),
+                            ActionTone::Secondary,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let raw = this.portable_root_input.read(cx).value().to_string();
+                            match unis_app::register_portable_root(&mut this.settings, &raw) {
+                                Ok(_) => {
+                                    this.portable_root_error = None;
+                                    this.portable_root_input.update(cx, |input, cx| {
+                                        input.set_value("", window, cx);
+                                    });
+                                    this.note_settings_changed(cx);
+                                }
+                                Err(detail) => {
+                                    this.portable_root_error = Some(detail);
+                                    cx.notify();
+                                }
+                            }
+                        })),
+                    ),
+            );
+            if let Some(error) = &self.portable_root_error {
+                list = list.child(
+                    div()
+                        .id("settings-portable-error")
+                        .test_support()
+                        .text_size(metrics::FONT_XS)
+                        .text_color(tokens.danger)
+                        .child(Strings::fill(
+                            &strings.settings_portable_add_failed,
+                            &[("detail", error.as_str())],
+                        )),
+                );
+            }
             if self.settings.portable_roots.is_empty() {
                 list = list.child(
                     div()
@@ -2030,6 +1987,7 @@ impl InventoryView {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if idx < this.settings.portable_roots.len() {
                                             this.settings.portable_roots.remove(idx);
+                                            this.portable_root_error = None;
                                             this.note_settings_changed(cx);
                                         }
                                     })),
@@ -2055,16 +2013,13 @@ impl InventoryView {
         groups
     }
 
-    fn render_updates_category(
+    fn render_update_settings(
         &self,
         query: &str,
         strings: &'static Strings,
         tokens: &theme::Tokens,
         cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
-        let mut groups = Vec::new();
-
-        // Updates
+    ) -> Option<AnyElement> {
         let mut upd_rows = Vec::new();
         if matches_query(
             query,
@@ -2141,28 +2096,239 @@ impl InventoryView {
         if matches_query(
             query,
             &[
-                &strings.settings_update_mirror_title,
-                &strings.settings_update_mirror_hint,
+                &strings.settings_update_route_title,
+                &strings.settings_update_route_hint,
+                &strings.settings_update_route_presets,
+                &strings.settings_update_mirror_none,
                 "mirror",
-                "proxy",
-                "http",
+                "route",
+                "acceleration",
+                "github",
             ],
         ) {
-            let value_label = self
+            let current_route = self
                 .settings
                 .updates
                 .mirror_or_proxy
-                .clone()
-                .unwrap_or_else(|| strings.settings_update_mirror_none.clone());
-            upd_rows.push(l3_row(
-                strings.settings_update_mirror_title.clone(),
-                strings.settings_update_mirror_hint.clone(),
-                div()
-                    .text_size(metrics::FONT_XS)
-                    .font_family("Consolas")
-                    .text_color(tokens.text_muted)
-                    .child(value_label)
-                    .into_any_element(),
+                .as_deref()
+                .and_then(|value| normalize_mirror_route(value).ok())
+                .flatten();
+            let mut presets = h_flex()
+                .flex_wrap()
+                .gap(metrics::SPACE_2)
+                .child(chip_button(
+                    "settings-update-route-direct",
+                    strings.settings_update_mirror_none.clone(),
+                    current_route.is_none(),
+                    tokens,
+                    cx.listener(|this, _, window, cx| {
+                        this.settings.updates.mirror_or_proxy = None;
+                        this.update_route_error = None;
+                        this.update_route_input.update(cx, |input, cx| {
+                            input.set_value("", window, cx);
+                        });
+                        this.note_settings_changed(cx);
+                    }),
+                ));
+            let acceleration_routes = [
+                (
+                    "settings-update-route-gh-proxy-com",
+                    UPDATE_ACCELERATION_PRESETS[0],
+                ),
+                (
+                    "settings-update-route-gh-proxy-org",
+                    UPDATE_ACCELERATION_PRESETS[1],
+                ),
+                (
+                    "settings-update-route-ghfast",
+                    UPDATE_ACCELERATION_PRESETS[2],
+                ),
+            ];
+            for (id, preset) in acceleration_routes {
+                let label = preset
+                    .trim_start_matches("https://")
+                    .trim_end_matches('/')
+                    .to_string();
+                presets = presets.child(chip_button(
+                    id,
+                    label,
+                    current_route.as_deref() == Some(preset),
+                    tokens,
+                    cx.listener(move |this, _, window, cx| {
+                        this.settings.updates.mirror_or_proxy = Some(preset.to_string());
+                        this.update_route_error = None;
+                        this.update_route_input.update(cx, |input, cx| {
+                            input.set_value(preset, window, cx);
+                        });
+                        this.note_settings_changed(cx);
+                    }),
+                ));
+            }
+
+            let custom_route = h_flex()
+                .w_full()
+                .items_center()
+                .gap(metrics::SPACE_2)
+                .child(
+                    div()
+                        .id("settings-update-route-input")
+                        .test_support()
+                        .flex_1()
+                        .min_w_0()
+                        .child(icon_input(
+                            &self.update_route_input,
+                            strings.settings_update_route_title.clone(),
+                            IconName::Globe,
+                            tokens,
+                        )),
+                )
+                .child(
+                    action_button(
+                        "settings-update-route-apply",
+                        strings.settings_update_proxy_apply.clone(),
+                        ActionTone::Secondary,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let raw = this.update_route_input.read(cx).value().to_string();
+                        match normalize_mirror_route(&raw) {
+                            Ok(route) => {
+                                let display = route.clone().unwrap_or_default();
+                                this.settings.updates.mirror_or_proxy = route;
+                                this.update_route_error = None;
+                                this.update_route_input.update(cx, |input, cx| {
+                                    input.set_value(display, window, cx);
+                                });
+                                this.note_settings_changed(cx);
+                            }
+                            Err(_) => {
+                                this.update_route_error =
+                                    Some(strings.settings_update_route_invalid.clone());
+                                cx.notify();
+                            }
+                        }
+                    })),
+                );
+
+            let mut route_controls = v_flex()
+                .w_full()
+                .gap(metrics::SPACE_3)
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap(metrics::SPACE_1)
+                        .child(
+                            div()
+                                .text_size(metrics::FONT_XS)
+                                .font_medium()
+                                .text_color(tokens.text_muted)
+                                .child(strings.settings_update_route_presets.clone()),
+                        )
+                        .child(presets),
+                )
+                .child(custom_route);
+            if let Some(error) = &self.update_route_error {
+                route_controls = route_controls.child(
+                    div()
+                        .id("settings-update-route-error")
+                        .test_support()
+                        .text_size(metrics::FONT_XS)
+                        .text_color(tokens.danger)
+                        .child(error.clone()),
+                );
+            }
+
+            upd_rows.push(l3_stacked_row(
+                strings.settings_update_route_title.clone(),
+                strings.settings_update_route_hint.clone(),
+                route_controls.into_any_element(),
+                tokens,
+            ));
+        }
+        if matches_query(
+            query,
+            &[
+                &strings.settings_update_network_proxy_title,
+                &strings.settings_update_network_proxy_hint,
+                &strings.settings_update_network_proxy_clear,
+                "proxy",
+                "http_proxy",
+                "https_proxy",
+                "http",
+            ],
+        ) {
+            let proxy_input = h_flex()
+                .w_full()
+                .items_center()
+                .gap(metrics::SPACE_2)
+                .child(
+                    div()
+                        .id("settings-update-proxy-input")
+                        .test_support()
+                        .flex_1()
+                        .min_w_0()
+                        .child(icon_input(
+                            &self.update_proxy_input,
+                            strings.settings_update_network_proxy_title.clone(),
+                            IconName::Globe,
+                            tokens,
+                        )),
+                )
+                .child(
+                    action_button(
+                        "settings-update-proxy-apply",
+                        strings.settings_update_proxy_apply.clone(),
+                        ActionTone::Secondary,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let raw = this.update_proxy_input.read(cx).value().to_string();
+                        match normalize_proxy_setting(&raw) {
+                            Ok(proxy) => {
+                                let display = proxy.clone().unwrap_or_default();
+                                this.settings.updates.proxy = proxy;
+                                this.update_proxy_error = None;
+                                this.update_proxy_input.update(cx, |input, cx| {
+                                    input.set_value(display, window, cx);
+                                });
+                                this.note_settings_changed(cx);
+                            }
+                            Err(_) => {
+                                this.update_proxy_error =
+                                    Some(strings.settings_update_network_proxy_invalid.clone());
+                                cx.notify();
+                            }
+                        }
+                    })),
+                )
+                .child(
+                    action_button(
+                        "settings-update-proxy-clear",
+                        strings.settings_update_network_proxy_clear.clone(),
+                        ActionTone::Quiet,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.settings.updates.proxy = None;
+                        this.update_proxy_error = None;
+                        this.update_proxy_input.update(cx, |input, cx| {
+                            input.set_value("", window, cx);
+                        });
+                        this.note_settings_changed(cx);
+                    })),
+                );
+            let mut proxy_controls = v_flex().w_full().gap(metrics::SPACE_2).child(proxy_input);
+            if let Some(error) = &self.update_proxy_error {
+                proxy_controls = proxy_controls.child(
+                    div()
+                        .id("settings-update-proxy-error")
+                        .test_support()
+                        .text_size(metrics::FONT_XS)
+                        .text_color(tokens.danger)
+                        .child(error.clone()),
+                );
+            }
+            upd_rows.push(l3_stacked_row(
+                strings.settings_update_network_proxy_title.clone(),
+                strings.settings_update_network_proxy_hint.clone(),
+                proxy_controls.into_any_element(),
                 tokens,
             ));
         }
@@ -2255,12 +2421,17 @@ impl InventoryView {
             }
             upd_rows.push(check_block.into_any_element());
         }
-        if let Some(card) = l2_card_group(strings.settings_group_updates.clone(), upd_rows, tokens)
-        {
-            groups.push(card);
-        }
+        l2_card_group(strings.settings_group_updates.clone(), upd_rows, tokens)
+    }
 
-        // Diagnostics & logging
+    fn render_diagnostics_category(
+        &self,
+        query: &str,
+        strings: &'static Strings,
+        tokens: &theme::Tokens,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let mut groups = Vec::new();
         let mut diag_rows = Vec::new();
         if matches_query(
             query,
@@ -2529,7 +2700,7 @@ impl InventoryView {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let mut groups = Vec::new();
-        if !matches_query(
+        let about_matches = matches_query(
             query,
             &[
                 &strings.settings_cat_about,
@@ -2545,8 +2716,12 @@ impl InventoryView {
                 "remove",
                 "self-uninstall",
             ],
-        ) {
-            return groups;
+        );
+        if !about_matches {
+            return self
+                .render_update_settings(query, strings, tokens, cx)
+                .into_iter()
+                .collect();
         }
 
         // Hero card
@@ -2645,39 +2820,53 @@ impl InventoryView {
                 .into_any_element(),
         );
 
+        if let Some(card) = self.render_update_settings(query, strings, tokens, cx) {
+            groups.push(card);
+        }
+
         // Collapsible release notes & licenses
         let mut info_rows = Vec::new();
         info_rows.push(
             v_flex()
                 .w_full()
-                .px(metrics::SPACE_4)
-                .py(metrics::SPACE_3)
-                .gap(metrics::SPACE_2)
-                .child(disclosure_toggle(
+                .child(about_disclosure_row(
                     "settings-about-whats-new",
+                    IconName::ScrollText,
                     strings.settings_about_whats_new.clone(),
+                    strings.settings_about_whats_new_hint.clone(),
                     self.about_whats_new_open,
+                    tokens,
                     cx.listener(|this, _, _, cx| {
                         this.about_whats_new_open = !this.about_whats_new_open;
                         cx.notify();
                     }),
                 ))
                 .when(self.about_whats_new_open, |this| {
-                    this.child(
+                    this.child(theme::with_entrance(
                         div()
-                            .id("settings-about-changelog-body")
-                            .test_support()
                             .w_full()
-                            .max_h(px(220.))
-                            .overflow_y_scroll()
-                            .rounded(metrics::RADIUS_MD)
-                            .bg(tokens.muted)
-                            .p(metrics::SPACE_3)
-                            .text_size(metrics::FONT_XS)
-                            .font_family("Consolas")
-                            .text_color(tokens.text)
-                            .child(CHANGELOG_MD.trim().to_string()),
-                    )
+                            .px(metrics::SPACE_4)
+                            .pb(metrics::SPACE_4)
+                            .child(
+                                div()
+                                    .id("settings-about-changelog-body")
+                                    .test_support()
+                                    .w_full()
+                                    .max_h(px(220.))
+                                    .overflow_y_scroll()
+                                    .rounded(metrics::RADIUS_MD)
+                                    .bg(tokens.muted)
+                                    .p(metrics::SPACE_3)
+                                    .text_size(metrics::FONT_XS)
+                                    .font_family("Consolas")
+                                    .text_color(tokens.text)
+                                    .child(CHANGELOG_MD.trim().to_string()),
+                            ),
+                        "settings-about-changelog-entrance",
+                        cx,
+                        theme::MOTION_FAST,
+                        px(4.),
+                    ))
                 })
                 .into_any_element(),
         );
@@ -2685,13 +2874,13 @@ impl InventoryView {
         info_rows.push(
             v_flex()
                 .w_full()
-                .px(metrics::SPACE_4)
-                .py(metrics::SPACE_3)
-                .gap(metrics::SPACE_2)
-                .child(disclosure_toggle(
+                .child(about_disclosure_row(
                     "settings-about-licenses",
+                    IconName::Scale,
                     strings.settings_about_licenses.clone(),
+                    strings.settings_about_licenses_hint.clone(),
                     self.about_licenses_open,
+                    tokens,
                     cx.listener(|this, _, _, cx| {
                         this.about_licenses_open = !this.about_licenses_open;
                         cx.notify();
@@ -2703,21 +2892,31 @@ impl InventoryView {
                         THIRD_PARTY_LICENSES_MD.trim(),
                         LICENSE_TEXT.lines().take(32).collect::<Vec<_>>().join("\n")
                     );
-                    this.child(
+                    this.child(theme::with_entrance(
                         div()
-                            .id("settings-about-licenses-body")
-                            .test_support()
                             .w_full()
-                            .max_h(px(220.))
-                            .overflow_y_scroll()
-                            .rounded(metrics::RADIUS_MD)
-                            .bg(tokens.muted)
-                            .p(metrics::SPACE_3)
-                            .text_size(metrics::FONT_XS)
-                            .font_family("Consolas")
-                            .text_color(tokens.text)
-                            .child(combined),
-                    )
+                            .px(metrics::SPACE_4)
+                            .pb(metrics::SPACE_4)
+                            .child(
+                                div()
+                                    .id("settings-about-licenses-body")
+                                    .test_support()
+                                    .w_full()
+                                    .max_h(px(220.))
+                                    .overflow_y_scroll()
+                                    .rounded(metrics::RADIUS_MD)
+                                    .bg(tokens.muted)
+                                    .p(metrics::SPACE_3)
+                                    .text_size(metrics::FONT_XS)
+                                    .font_family("Consolas")
+                                    .text_color(tokens.text)
+                                    .child(combined),
+                            ),
+                        "settings-about-licenses-entrance",
+                        cx,
+                        theme::MOTION_FAST,
+                        px(4.),
+                    ))
                 })
                 .into_any_element(),
         );

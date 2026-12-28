@@ -91,7 +91,13 @@
   "settings_group_motion": "Motion",
   "settings_group_motion_hint": "Control the pace of transitions, lists, and scrolling.",
   "settings_base_palette": "Base tone",
-  "settings_base_palette_hint": "The base color tints surfaces only; each option previews its surfaces in the current theme while text, borders, and status colors stay readable automatically.",
+  "settings_base_palette_hint": "The base color tints window surfaces; each option previews its surfaces in the current theme while text, borders, and status colors stay readable automatically.",
+  "settings_surface_pattern": "Surface fill",
+  "settings_surface_pattern_hint": "Solid keeps one tinted base; Gradient blends the background and surface tones across the main page.",
+  "surface_pattern_solid": "Solid",
+  "surface_pattern_gradient": "Gradient",
+  "surface_pattern_current_solid": "Current: solid surfaces.",
+  "surface_pattern_current_gradient": "Current: gradient surfaces.",
   "base_palette_neutral": "Neutral gray",
   "base_palette_cool": "Cool slate",
   "base_palette_warm": "Warm stone",
@@ -109,15 +115,19 @@
   "accent_derived": "Using {color}, adjusted for readable contrast",
   "accent_applied": "Using {color}",
   "settings_material": "Window material",
-  "settings_material_hint": "Real Mica is enabled only when the current Windows version, transparency setting, and renderer support it.",
+  "settings_material_hint": "Window material layers with the base tone: Mica and Acrylic reveal the system backdrop under a translucent tinted surface. Unsupported systems or disabled transparency fall back to solid.",
   "material_system": "Follow system",
   "material_solid": "Solid",
+  "material_acrylic": "Acrylic",
   "material_mica": "Mica material",
+  "material_mica_alt": "Mica Alt material",
+  "material_current_acrylic": "Current: Acrylic blur backdrop.",
   "material_current_mica": "Current: real Mica backdrop.",
+  "material_current_mica_alt": "Current: Mica Alt backdrop.",
   "material_current_solid": "Current: clear solid window.",
-  "material_reason_unsupported_version": "This Windows version doesn't support Mica.",
-  "material_reason_composition": "Desktop composition is off, so Mica is unavailable.",
-  "material_reason_renderer": "The current renderer doesn't support real Mica.",
+  "material_reason_unsupported_version": "This Windows version doesn't support this material.",
+  "material_reason_composition": "Desktop composition is off, so translucent materials are unavailable.",
+  "material_reason_renderer": "The current renderer doesn't support this material.",
   "material_reason_transparency": "Windows transparency effects are off; using solid instead.",
   "material_reason_high_contrast": "Windows high contrast is on; using solid instead.",
   "settings_motion": "Motion level",
@@ -431,6 +441,7 @@
   "leftover_reason_registry_scope_not_allowed": "Registry scope not allowed",
   "leftover_reason_invalid_startup_value_name": "Invalid startup value name"
   ,"page_history": "History"
+  ,"page_cleanup": "Cleanup"
   ,"history_title": "Operation history"
   ,"history_intro": "A local timeline of uninstalls, leftover cleanups, and restores on this PC. Nothing leaves this device."
   ,"history_loading": "Loading history…"
@@ -550,19 +561,18 @@
   ,"appx_manage_failed_title": "Could not open Windows Settings"
   ,"appx_manage_failed_body": "Windows Settings could not be opened to manage {app}: {detail}"
   ,"settings_search_placeholder": "Filter settings…"
-  ,"settings_cat_all": "All settings"
   ,"settings_cat_general": "General"
   ,"settings_cat_general_hint": "Language, startup page, window memory, list layout, and shortcuts."
-  ,"settings_cat_appearance": "Appearance & motion"
+  ,"settings_cat_appearance": "Appearance"
   ,"settings_cat_appearance_hint": "Theme, accent color, surface tone, window material, and motion pace."
   ,"settings_cat_uninstall": "Uninstall & cleanup"
   ,"settings_cat_uninstall_hint": "Uninstall timing, leftover scanning defaults, backups, smart hints, and exclusions."
-  ,"settings_cat_safety": "Safety & advanced"
+  ,"settings_cat_safety": "Safety"
   ,"settings_cat_safety_hint": "High-risk opt-in overrides, Windows integrations, and portable app folders."
-  ,"settings_cat_updates": "Updates & diagnostics"
-  ,"settings_cat_updates_hint": "Update checks, release channel, local diagnostic logs, and rendering fallback."
+  ,"settings_cat_updates": "Diagnostics"
+  ,"settings_cat_updates_hint": "Scrubbed local logs, diagnostic reports, and software-rendering fallback."
   ,"settings_cat_about": "About"
-  ,"settings_cat_about_hint": "Version details, changelog, open-source licenses, and removing unis."
+  ,"settings_cat_about_hint": "Version details, app updates, changelog, open-source licenses, and removing unis."
   ,"settings_group_general_startup": "Language & startup"
   ,"settings_group_general_layout": "Window & list layout"
   ,"settings_group_general_shortcuts": "Keyboard shortcuts"
@@ -639,6 +649,9 @@
   ,"settings_portable_roots": "Registered portable-tool folders"
   ,"settings_portable_roots_hint": "Scan top-level portable tools inside these folders while keeping parent containers protected."
   ,"settings_portable_empty": "No portable directories registered."
+  ,"settings_portable_placeholder": "Enter the full path of a portable-apps folder"
+  ,"settings_portable_add": "Add folder"
+  ,"settings_portable_add_failed": "Could not register this folder: {detail}"
   ,"settings_group_updates": "Application updates"
   ,"settings_update_auto": "Check for updates automatically"
   ,"settings_update_auto_hint": "Check GitHub Releases periodically; downloads are verified with cryptographic signatures."
@@ -665,7 +678,9 @@
   ,"settings_about_official": "Official releases: {url}"
   ,"settings_about_trust_note": "Download unis only from github.com/MoeexT/unis/releases and verify SHA-256 checksums. unis never requests administrator rights at startup."
   ,"settings_about_whats_new": "What's new (Changelog)"
+  ,"settings_about_whats_new_hint": "Review release notes and changes for each version."
   ,"settings_about_licenses": "License & third-party notices"
+  ,"settings_about_licenses_hint": "Read the AGPL-3.0 license and third-party component notices."
   ,"settings_about_remove_group": "Remove unis"
   ,"settings_about_remove_title": "Remove unis from this PC"
   ,"settings_about_remove_hint": "Removes settings, cache, logs, and history (or launches the uninstaller). Quarantine backups are preserved."
@@ -685,6 +700,9 @@
   ,"shortcuts_switch_tabs": "Switch top tabs"
   ,"shortcuts_cycle_tabs": "Next / previous tab"
   ,"shortcuts_close": "Close dialog / hide task"
+  ,"shortcuts_subtitle": "Keyboard access for everyday actions"
+  ,"shortcuts_group_app": "App actions"
+  ,"shortcuts_group_navigation": "Navigation & window"
   ,"settings_no_matches": "No settings match your filter."
   ,"filter_all": "All"
   ,"filter_large": "Large (≥100 MB)"
@@ -760,7 +778,7 @@
   ,"appx_remove_failed_title": "Could not remove package"
   ,"force_remove_title": "Guided force removal for {app}"
   ,"force_remove_body": "Review the uninstall entry and folder targets below. High-risk targets are never pre-selected; hard-protected Windows roots remain unconditionally blocked."
-  ,"force_remove_system_locked": "System component removal is locked. Enable it in Settings → Safety & advanced first."
+  ,"force_remove_system_locked": "System component removal is locked. Enable it in Settings → Safety first."
   ,"force_remove_scan_action": "Review leftovers…"
   ,"permission_denied_title": "Administrator permission required"
   ,"permission_denied_body": "Windows denied access during {operation}. Retry with administrator rights or manage this item in Windows Settings."
@@ -783,23 +801,66 @@
   ,"settings_update_uptodate": "unis {version} is up to date on the {channel} channel."
   ,"settings_update_available": "Update available: unis {version} (verified signature)"
   ,"settings_update_failed": "Update check failed: {detail}"
-  ,"settings_update_mirror_title": "Custom mirror or HTTP proxy"
-  ,"settings_update_mirror_hint": "Optional HTTPS mirror base URL or proxy (proxy:http://...) used for update checks."
-  ,"settings_update_mirror_none": "Direct (GitHub Releases)"
-  ,"settings_sweep_firewall": "Include Windows Firewall rules in 404 sweep"
-  ,"settings_sweep_firewall_hint": "Inspect Firewall rules pointing at missing executables (read-only; sweeping requires elevation)."
-  ,"settings_sweep_skip_offline": "Skip offline, removable, and network drives in 404 sweep"
-  ,"settings_sweep_skip_offline_hint": "Only flag missing targets on fixed local volumes so unplugged USB or network drives are never falsely swept."
+  ,"settings_update_mirror_title": "Update route, mirror, or proxy"
+  ,"settings_update_mirror_hint": "An explicit route takes priority. HTTP_PROXY / HTTPS_PROXY is used only as a fallback. Enter an HTTPS mirror base, a GitHub acceleration prefix, or an http:// proxy (use proxy:https://... for an HTTPS proxy)."
+  ,"settings_update_mirror_none": "Direct to GitHub Releases"
+  ,"settings_update_route_title": "GitHub download acceleration"
+  ,"settings_update_route_hint": "Changes only where update files are downloaded. It works together with the network proxy below."
+  ,"settings_update_route_presets": "Acceleration routes"
+  ,"settings_update_route_placeholder": "https://mirror.example or prefix:https://..."
+  ,"settings_update_route_invalid": "Invalid address. Enter an HTTPS mirror or a supported acceleration prefix. Put proxies in the network proxy field below."
+  ,"settings_update_network_proxy_title": "Network proxy"
+  ,"settings_update_network_proxy_hint": "HTTP/HTTPS proxy for update requests. It composes with the download route and can be used at the same time. Leave empty to fall back to HTTP_PROXY / HTTPS_PROXY."
+  ,"settings_update_network_proxy_placeholder": "http://127.0.0.1:7890"
+  ,"settings_update_network_proxy_clear": "Clear"
+  ,"settings_update_network_proxy_invalid": "Invalid proxy address. Enter an http:// or https:// proxy URL."
+  ,"settings_update_proxy_presets": "GitHub acceleration routes"
+  ,"settings_update_proxy_placeholder": "https://mirror.example  or  http://127.0.0.1:7890"
+  ,"settings_update_proxy_apply": "Apply"
+  ,"settings_update_proxy_invalid": "Invalid address. Enter an HTTPS mirror, a supported acceleration prefix, or an HTTP / HTTPS proxy."
   ,"settings_slim_config": "Include configuration files in cache slimming"
-  ,"settings_slim_config_hint": "Off by default (caches and logs only). Suspected user data and saves are never selected."
-  ,"settings_runtime_advisor": "Enable shared runtime static advisor"
-  ,"settings_runtime_advisor_hint": "Allow on-demand PE import and .runtimeconfig.json analysis for VC++ / .NET runtimes (never auto-selected)."
-  ,"settings_sweep_action": "Scan broken references (404)"
-  ,"settings_sweep_summary": "Scanned {scanned} reference(s): {broken} broken on fixed drives, {skipped} skipped on removable/offline volumes."
-  ,"settings_runtimes_action": "Analyze shared runtimes"
-  ,"settings_runtimes_summary": "Analyzed {total} shared runtime(s): {referenced} referenced by scanned apps, {unreferenced} with no static reference found (never auto-selected)."
-  ,"settings_runtimes_empty": "No shared runtime packages (VC++ / .NET / Java) were detected in the current inventory."
+  ,"settings_slim_config_hint": "Off by default (caches and logs only). Suspected user data and saves are always protected and left unselected."
   ,"settings_portable_remove": "Remove"
+  ,"cleanup_title": "Cleanup"
+  ,"cleanup_intro": "Inspect references that point to files no longer on this PC, and see which apps reference shared runtimes."
+  ,"cleanup_broken_title": "Broken references"
+  ,"cleanup_broken_hint": "Find entries in your user PATH, context-menu commands, URL protocol handlers, and optionally Windows Firewall rules that point to files that no longer exist."
+  ,"cleanup_broken_scan": "Scan"
+  ,"cleanup_broken_rescan": "Scan again"
+  ,"cleanup_broken_scanning": "Scanning…"
+  ,"cleanup_broken_firewall": "Include Windows Firewall rules"
+  ,"cleanup_broken_firewall_hint": "Checks read-only whether the programs referenced by firewall rules still exist."
+  ,"cleanup_broken_skip_offline": "Skip offline, removable, and network drives"
+  ,"cleanup_broken_skip_offline_hint": "Only treat missing paths on fixed local drives as broken so unplugged USB or network drives are not reported."
+  ,"cleanup_broken_summary": "Checked {scanned} references: {broken} broken, {skipped} skipped on offline or removable volumes."
+  ,"cleanup_broken_empty_title": "No broken references found"
+  ,"cleanup_broken_empty_body": "Checked {scanned} references; nothing is missing on fixed local drives."
+  ,"cleanup_broken_kind_path": "PATH entry"
+  ,"cleanup_broken_kind_shell": "Context-menu command"
+  ,"cleanup_broken_kind_url": "URL protocol"
+  ,"cleanup_broken_kind_firewall": "Firewall rule"
+  ,"cleanup_broken_source": "Location: {source}"
+  ,"cleanup_broken_open_registry": "Open registry location"
+  ,"cleanup_broken_copy_path": "Copy path"
+  ,"cleanup_broken_skipped_title": "Skipped (offline or removable)"
+  ,"cleanup_broken_readonly_note": "These entries are cleaned up manually: open the registry location, confirm the target is no longer needed, then delete it. unis does not change them automatically."
+  ,"cleanup_runtimes_title": "Shared runtimes"
+  ,"cleanup_runtimes_hint": "Statically reads executable import tables and .runtimeconfig.json in installed app folders to show which apps reference VC++, .NET, and Java runtimes."
+  ,"cleanup_runtimes_scan": "Analyze"
+  ,"cleanup_runtimes_rescan": "Analyze again"
+  ,"cleanup_runtimes_scanning": "Analyzing…"
+  ,"cleanup_runtimes_summary": "Analyzed {total} shared runtimes: {referenced} referenced by scanned apps, {unreferenced} with no static reference found."
+  ,"cleanup_runtimes_empty": "No common shared runtimes (VC++ / .NET / Java) were detected in the installed apps."
+  ,"cleanup_runtimes_waiting": "Waiting for the installed-app list to finish loading…"
+  ,"cleanup_runtimes_status_referenced": "Referenced"
+  ,"cleanup_runtimes_status_unreferenced": "No static reference found"
+  ,"cleanup_runtimes_referenced_by": "Referenced by {count} scanned app(s): {apps}"
+  ,"cleanup_runtimes_more": " and {count} more"
+  ,"cleanup_runtimes_shared_dll_ref": "Registered as referenced in the system SharedDLLs reference count."
+  ,"cleanup_runtimes_unreferenced_note": "No static reference was found in the import tables or configs of the scanned apps. Plugins loaded at runtime, scripts, or unregistered portable tools may still depend on it."
+  ,"cleanup_runtimes_locate": "Show in list"
+  ,"cleanup_runtimes_scope_note": "Only the top level of each app's install folder is checked (up to 48 entries); subfolders and unregistered tools are not included."
+  ,"cleanup_list_separator": ", "
   ,"details_slim_cache_action": "Slim cache…"
   ,"details_slim_cache_title": "Cache slimming preview for {app}"
   ,"details_slim_cache_body": "Found {count} eligible cache/log target(s) ({size}); {protected} suspected user-data/save path(s) were skipped. Quarantine backup stays on by default."

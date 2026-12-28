@@ -11,7 +11,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 use unis_core::{
-    AppSource, ExportFormat, InstalledApp, QuickFilter, UninstallMode, registry_key_display_path,
+    AppCategory, AppSource, ExportFormat, InstalledApp, QuickFilter, UninstallMode,
+    registry_key_display_path,
 };
 
 use crate::components::{ActionTone, action_button};
@@ -133,6 +134,70 @@ pub(crate) fn recent_30_day_cutoff_yyyymmdd() -> u32 {
     year * 10_000 + (m as u32) * 100 + (d as u32)
 }
 
+fn shortcut_group(
+    title: String,
+    items: Vec<(&'static str, String)>,
+    tokens: &theme::Tokens,
+) -> AnyElement {
+    let mut rows = v_flex().w_full();
+    for (idx, (keys, label)) in items.into_iter().enumerate() {
+        if idx > 0 {
+            rows = rows.child(
+                div()
+                    .h(metrics::DIVIDER)
+                    .mx(metrics::SPACE_4)
+                    .bg(tokens.border),
+            );
+        }
+        rows = rows.child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(metrics::SPACE_3)
+                .px(metrics::SPACE_4)
+                .py(metrics::SPACE_3)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(metrics::FONT_SM)
+                        .text_color(tokens.text)
+                        .child(label),
+                )
+                .child(Kbd::label(keys)),
+        );
+    }
+
+    v_flex()
+        .flex_1()
+        .min_w_0()
+        .rounded(metrics::RADIUS_LG)
+        .border_1()
+        .border_color(tokens.border)
+        .bg(tokens.raised)
+        .overflow_hidden()
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .border_b_1()
+                .border_color(tokens.border)
+                .bg(tokens.muted)
+                .px(metrics::SPACE_4)
+                .py(metrics::SPACE_2)
+                .child(
+                    div()
+                        .text_size(metrics::FONT_XS)
+                        .font_semibold()
+                        .text_color(tokens.text_muted)
+                        .child(title),
+                ),
+        )
+        .child(rows)
+        .into_any_element()
+}
+
 impl InventoryView {
     pub(crate) fn open_app_context_menu(
         &mut self,
@@ -167,9 +232,8 @@ impl InventoryView {
     }
 
     pub(crate) fn toggle_details_pane(&mut self, window: &Window, cx: &mut Context<Self>) {
-        self.settings.details_pane_visible = !self.settings.details_pane_visible;
-        self.update_column_fit(window, cx);
-        self.note_settings_changed(cx);
+        let visible = !self.settings.details_pane_visible;
+        self.set_details_pane_visible(visible, window, cx);
     }
 
     pub(crate) fn open_shortcuts_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -372,6 +436,11 @@ impl InventoryView {
 
         let mut left = h_flex().items_center().gap(metrics::SPACE_1).min_w_0();
         for (id, quick, label) in chips {
+            if self.filter.category == AppCategory::StoreApps
+                && matches!(quick, QuickFilter::MsiOnly | QuickFilter::ExeOnly)
+            {
+                continue;
+            }
             left = left.child(filter_chip(
                 id,
                 label.clone(),
@@ -535,7 +604,7 @@ impl InventoryView {
             let scan_name = app.name.clone();
             list = list.child(menu_item(
                 "ctx-scan-leftovers",
-                IconName::Sparkles,
+                IconName::ScanSearch,
                 strings.ctx_scan_leftovers.clone(),
                 false,
                 &tokens,
@@ -673,42 +742,17 @@ impl InventoryView {
         tokens: &theme::Tokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let items = [
-            ("Ctrl+F", &strings.shortcuts_search),
-            ("Ctrl+L", &strings.shortcuts_locator),
-            ("Delete", &strings.shortcuts_uninstall),
-            ("Ctrl+1–6", &strings.shortcuts_switch_tabs),
-            ("Ctrl+Tab", &strings.shortcuts_cycle_tabs),
-            ("F1", &strings.shortcuts_help),
-            ("Esc", &strings.shortcuts_close),
+        let app_items = vec![
+            ("Ctrl+F", strings.shortcuts_search.clone()),
+            ("Ctrl+L", strings.shortcuts_locator.clone()),
+            ("Delete", strings.shortcuts_uninstall.clone()),
         ];
-        let mut rows = v_flex()
-            .w_full()
-            .rounded(metrics::RADIUS_MD)
-            .border_1()
-            .border_color(tokens.border)
-            .bg(tokens.muted)
-            .overflow_hidden();
-        for (idx, (keys, label)) in items.into_iter().enumerate() {
-            if idx > 0 {
-                rows = rows.child(div().w_full().h(metrics::DIVIDER).bg(tokens.border));
-            }
-            rows = rows.child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .px(metrics::SPACE_3)
-                    .py(metrics::SPACE_2)
-                    .child(
-                        div()
-                            .text_size(metrics::FONT_SM)
-                            .text_color(tokens.text)
-                            .child(label.clone()),
-                    )
-                    .child(Kbd::label(keys)),
-            );
-        }
+        let navigation_items = vec![
+            ("Ctrl+1–7", strings.shortcuts_switch_tabs.clone()),
+            ("Ctrl+Tab", strings.shortcuts_cycle_tabs.clone()),
+            ("F1", strings.shortcuts_help.clone()),
+            ("Esc", strings.shortcuts_close.clone()),
+        ];
 
         v_flex()
             .id("shortcuts-modal")
@@ -716,13 +760,60 @@ impl InventoryView {
             .w_full()
             .gap(metrics::SPACE_4)
             .child(
-                div()
-                    .text_size(metrics::FONT_LG)
-                    .font_semibold()
-                    .text_color(tokens.text)
-                    .child(strings.shortcuts_title.clone()),
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(metrics::SPACE_3)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(38.))
+                            .rounded(metrics::RADIUS_LG)
+                            .bg(tokens.accent_subtle)
+                            .child(
+                                Icon::new(IconName::Keyboard)
+                                    .with_size(metrics::ICON_MD)
+                                    .text_color(tokens.accent),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(metrics::FONT_XL)
+                                    .font_semibold()
+                                    .text_color(tokens.text)
+                                    .child(strings.shortcuts_title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(metrics::FONT_SM)
+                                    .text_color(tokens.text_muted)
+                                    .child(strings.shortcuts_subtitle.clone()),
+                            ),
+                    ),
             )
-            .child(rows)
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_start()
+                    .gap(metrics::SPACE_4)
+                    .child(shortcut_group(
+                        strings.shortcuts_group_app.clone(),
+                        app_items,
+                        tokens,
+                    ))
+                    .child(shortcut_group(
+                        strings.shortcuts_group_navigation.clone(),
+                        navigation_items,
+                        tokens,
+                    )),
+            )
             .child(
                 h_flex().w_full().justify_end().child(
                     action_button(

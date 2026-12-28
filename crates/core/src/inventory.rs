@@ -504,6 +504,25 @@ mod tests {
     }
 
     #[test]
+    fn system_components_and_updates_are_independent_of_installer_source() {
+        let mut component = app("msi-component", "MSI Component");
+        component.system_component = true;
+        component.source = AppSource::Msi {
+            product_code: "{11111111-1111-1111-1111-111111111111}".to_string(),
+        };
+        let mut update = app("msi-update", "MSI Update");
+        update.is_update = true;
+        update.source = AppSource::Msi {
+            product_code: "{22222222-2222-2222-2222-222222222222}".to_string(),
+        };
+
+        assert!(AppCategory::SystemComponents.contains(&component));
+        assert!(AppCategory::Updates.contains(&update));
+        assert!(!AppCategory::Software.contains(&component));
+        assert!(!AppCategory::Software.contains(&update));
+    }
+
+    #[test]
     fn search_requires_every_term_and_checks_multiple_fields() {
         let mut first = app("first", "Contoso Editor");
         first.publisher = Some("Contoso Labs".to_string());

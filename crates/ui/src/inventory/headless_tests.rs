@@ -20,16 +20,18 @@ use unis_app::{
 };
 use unis_core::{
     AccentPreference, AccentPreset, AppLanguage, AppSource, AppearanceSettings, BackupEntry,
-    BackupManifest, BackupPayload, BackupSummary, BasePalettePreference, ClassifiedLeftover,
-    ColorHex, ColumnWidths, EffectiveMotion, EffectiveWindowMaterial, ExitOutcome, HistoryKind,
-    InstallScope, InstalledApp, LeftoverCandidate, LeftoverClass, LeftoverReason, LeftoverReport,
-    LeftoverSource, LeftoverTarget, MaterialCapabilities, MaterialUnavailableReason,
-    MotionPreference, OperationHistory, OwnerMatch, OwnerObservation, OwnerWindow,
-    OwnershipEvidence, OwnershipLookup, PathFacts, PlannedUninstallCommand, RegistryHive,
-    RegistryKeyRef, RegistryView, RemovalState, ResolvedTheme, SystemAppearance,
-    SystemHighContrastColors, SystemTheme, ThemePreference, UiSettings, UninstallMode,
-    UninstallPlan, UninstallReceipt, UninstallResult, UninstallSnapshot, UninstallVerification,
-    WindowMaterialPreference, mica_unavailable_reason,
+    BackupManifest, BackupPayload, BackupSummary, BasePalettePreference, BrokenRefCandidate,
+    BrokenRefKind, BrokenRefSweepReport, ClassifiedLeftover, ColorHex, ColumnWidths,
+    EffectiveMotion, EffectiveWindowMaterial, ExitOutcome, HistoryKind, InstallScope, InstalledApp,
+    LeftoverCandidate, LeftoverClass, LeftoverReason, LeftoverReport, LeftoverSource,
+    LeftoverTarget, MaterialCapabilities, MaterialUnavailableReason, MotionPreference,
+    OperationHistory, OwnerMatch, OwnerObservation, OwnerWindow, OwnershipEvidence,
+    OwnershipLookup, PathFacts, PlannedUninstallCommand, RegistryHive, RegistryKeyRef,
+    RegistryView, RemovalState, ResolvedTheme, RuntimeAdvisory, RuntimeAdvisoryStatus,
+    RuntimeFamily, SurfacePattern, SystemAppearance, SystemHighContrastColors, SystemTheme,
+    ThemePreference, UiSettings, UninstallMode, UninstallPlan, UninstallReceipt, UninstallResult,
+    UninstallSnapshot, UninstallVerification, VolumeDisposition, WindowMaterialPreference,
+    mica_unavailable_reason,
 };
 
 use crate::actions::{AppActions, ScanActionError, UninstallProgress};
@@ -653,6 +655,26 @@ impl AppActions for FakeActions {
             irreversible_changes: vec![unis_core::IrreversibleChange::VendorUninstaller],
         })
     }
+
+    fn scan_broken_refs(
+        &self,
+        include_firewall: bool,
+        skip_offline_drives: bool,
+    ) -> BrokenRefSweepReport {
+        let mut state = self.state.lock();
+        state.calls.push(format!(
+            "scan_broken_refs:{include_firewall}:{skip_offline_drives}"
+        ));
+        fake_broken_ref_report()
+    }
+
+    fn analyze_shared_runtimes(&self, apps: &[InstalledApp]) -> Vec<RuntimeAdvisory> {
+        let mut state = self.state.lock();
+        state
+            .calls
+            .push(format!("analyze_shared_runtimes:{}", apps.len()));
+        fake_runtime_advisories()
+    }
 }
 
 fn report_fake_scan_progress(
@@ -906,6 +928,77 @@ fn fixture_apps() -> Vec<InstalledApp> {
     update.is_update = true;
 
     vec![contoso, fabrikam, system, update]
+}
+
+fn fake_broken_ref_report() -> BrokenRefSweepReport {
+    let broken = |id: &str,
+                  kind: BrokenRefKind,
+                  source_location: &str,
+                  raw_value: &str,
+                  target_path: &str| BrokenRefCandidate {
+        id: id.to_string(),
+        kind,
+        source_location: source_location.to_string(),
+        raw_value: raw_value.to_string(),
+        target_path: target_path.to_string(),
+        volume: VolumeDisposition::FixedLocal,
+        actionable: true,
+        note: String::new(),
+    };
+    BrokenRefSweepReport {
+        scanned_count: 12,
+        broken: vec![
+            broken(
+                "path:3",
+                BrokenRefKind::UserPathEntry,
+                r"HKCU\Environment\Path",
+                r"C:\Tools\Gone",
+                r"C:\Tools\Gone",
+            ),
+            broken(
+                "shell:contoso",
+                BrokenRefKind::ShellContextVerb,
+                r"HKCU\Software\Classes\*\shell\Contoso\command",
+                r#""C:\Program Files\Contoso\gone.exe" "%1""#,
+                r"C:\Program Files\Contoso\gone.exe",
+            ),
+        ],
+        skipped_offline_or_removable: vec![BrokenRefCandidate {
+            id: "path:usb".to_string(),
+            kind: BrokenRefKind::UserPathEntry,
+            source_location: r"HKCU\Environment\Path".to_string(),
+            raw_value: r"E:\PortableTools".to_string(),
+            target_path: r"E:\PortableTools".to_string(),
+            volume: VolumeDisposition::RemovableOrOffline,
+            actionable: false,
+            note: String::new(),
+        }],
+    }
+}
+
+fn fake_runtime_advisories() -> Vec<RuntimeAdvisory> {
+    vec![
+        RuntimeAdvisory {
+            app_id: "contoso".to_string(),
+            runtime_name: "Microsoft Visual C++ 2015-2022 Redistributable (x64)".to_string(),
+            family: RuntimeFamily::VcRedist2015To2022,
+            status: RuntimeAdvisoryStatus::ReferencedByApps,
+            referencing_apps: vec!["Contoso Editor".to_string(), "Fabrikam Viewer".to_string()],
+            shared_dll_ref_count: None,
+            auto_selected: false,
+            note: String::new(),
+        },
+        RuntimeAdvisory {
+            app_id: "missing-runtime".to_string(),
+            runtime_name: "Microsoft Visual C++ 2013 Redistributable (x64)".to_string(),
+            family: RuntimeFamily::VcRedist2013,
+            status: RuntimeAdvisoryStatus::NoStaticReferenceFound,
+            referencing_apps: Vec::new(),
+            shared_dll_ref_count: None,
+            auto_selected: false,
+            note: String::new(),
+        },
+    ]
 }
 
 fn open_view(
@@ -1190,7 +1283,9 @@ fn supported_mica_system() -> SystemAppearance {
         animations_enabled: true,
         high_contrast: None,
         materials: MaterialCapabilities {
+            acrylic_unavailable: None,
             mica_unavailable: None,
+            mica_alt_unavailable: None,
         },
     }
 }
@@ -1385,7 +1480,9 @@ async fn render_all_appearance_screenshots(
         animations_enabled: false,
         high_contrast: None,
         materials: MaterialCapabilities {
+            acrylic_unavailable: None,
             mica_unavailable: Some(MaterialUnavailableReason::UnsupportedWindowsVersion),
+            mica_alt_unavailable: Some(MaterialUnavailableReason::UnsupportedWindowsVersion),
         },
     });
     wait(cx, 350).await;
@@ -2196,11 +2293,15 @@ fn keyboard_switches_top_pages_while_search_is_focused(cx: &mut TestAppContext) 
     });
     cx.simulate_keystrokes("ctrl-6");
     view.read_with(cx, |view, _| {
+        assert_eq!(view.page, super::InventoryPage::Cleanup);
+    });
+    cx.simulate_keystrokes("ctrl-7");
+    view.read_with(cx, |view, _| {
         assert_eq!(view.page, super::InventoryPage::Settings);
     });
     cx.simulate_keystrokes("ctrl-shift-tab");
     view.read_with(cx, |view, _| {
-        assert_eq!(view.page, super::InventoryPage::History);
+        assert_eq!(view.page, super::InventoryPage::Cleanup);
     });
     cx.simulate_keystrokes("ctrl-2");
     view.read_with(cx, |view, _| {
@@ -2323,7 +2424,7 @@ fn settings_page_updates_persists_and_resets_preferences(cx: &mut TestAppContext
             "settings-cat-appearance",
             "settings-cat-uninstall",
             "settings-cat-safety",
-            "settings-cat-updates",
+            "settings-cat-diagnostics",
             "settings-cat-about",
             "settings-language-zh",
             "settings-language-en",
@@ -2768,6 +2869,74 @@ fn short_settings_page_scrolls_to_reach_the_column_reset(cx: &mut TestAppContext
             Some(px(f32::from(fitted.name)))
         );
         assert!(fitted.name < unis_core::NAME_COLUMN_DEFAULT_WIDTH);
+    });
+}
+
+#[gpui_kit::test]
+fn settings_scrollbar_stays_at_the_page_edge_while_content_is_centered(cx: &mut TestAppContext) {
+    let (view, cx) = open_view_with_settings(
+        cx,
+        FakeSource::ok(fixture_apps()),
+        Arc::new(FakeActions::new()),
+        Locale::En,
+        Arc::new(MemorySettingsBackend::default()),
+    );
+    cx.run_until_parked();
+    let handle = cx.windows()[0];
+    cx.simulate_window_resize(handle, size(px(1255.), px(858.)));
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("nav-settings", cx);
+        window.render_frame(cx);
+    });
+
+    cx.update(|window, cx| {
+        let body = window.find("settings-scroll-body").bounds();
+        let area = window.find("settings-scroll-area").bounds();
+        let content = window.find("settings-content-column").bounds();
+        let body_center = body.origin.x + body.size.width / 2.;
+        let content_center = content.origin.x + content.size.width / 2.;
+        assert!(
+            content.size.width <= metrics::SETTINGS_CONTENT_WIDTH + px(1.),
+            "the settings column should stay compact: {content:?}"
+        );
+        assert!(
+            (content_center - body_center).abs() <= px(1.),
+            "the settings column should stay centered in the page: {content:?} vs {body:?}"
+        );
+        assert_eq!(
+            area.origin, body.origin,
+            "the scroll surface should start at the left edge of the page: {area:?} vs {body:?}"
+        );
+        assert_eq!(
+            area.size, body.size,
+            "the scroll surface should span the full page width: {area:?} vs {body:?}"
+        );
+        window.scroll(
+            "settings-scroll-body",
+            ScrollDelta::Pixels(point(px(0.), px(-600.))),
+            cx,
+        );
+        window.render_frame(cx);
+    });
+    settle_scroll(cx);
+    view.read_with(cx, |view, _| {
+        assert!(view.settings_scroll.offset().y < px(0.));
+    });
+    cx.update(|window, _| {
+        let body = window.find("settings-scroll-body").bounds();
+        let overlay = window.find("settings-scrollbar-overlay").bounds();
+        assert_eq!(
+            overlay.origin, body.origin,
+            "the scrollbar overlay must stay anchored to the page viewport"
+        );
+        assert_eq!(
+            overlay.size, body.size,
+            "the scrollbar track must reach the page edge and span the full viewport after scrolling"
+        );
+    });
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.page, super::InventoryPage::Settings);
     });
 }
 
@@ -3235,6 +3404,7 @@ fn loads_saved_appearance_and_explicit_choices_override_system(cx: &mut TestAppC
             AppearanceSettings {
                 theme: ThemePreference::Light,
                 base_palette: BasePalettePreference::Sage,
+                surface_pattern: SurfacePattern::Solid,
                 accent: AccentPreference::Preset(AccentPreset::Teal),
                 material: WindowMaterialPreference::Solid,
                 motion: MotionPreference::Full,
@@ -3317,6 +3487,14 @@ fn mica_is_disabled_with_a_reason_until_real_support_exists(cx: &mut TestAppCont
             window.find("settings-material-solid").disabled(),
             Some(true)
         );
+        assert_eq!(
+            window.find("settings-material-acrylic").disabled(),
+            Some(true)
+        );
+        assert_eq!(
+            window.find("settings-material-mica-alt").disabled(),
+            Some(true)
+        );
     });
     cx.update(|window, cx| {
         window.click("settings-material-mica", cx);
@@ -3356,6 +3534,14 @@ fn mica_is_disabled_with_a_reason_until_real_support_exists(cx: &mut TestAppCont
     cx.update(|_, cx| assert_eq!(cx.theme().title_bar.a, 0.));
     cx.update(|window, _| {
         assert_ne!(window.find("settings-material-mica").disabled(), Some(true));
+        assert_ne!(
+            window.find("settings-material-acrylic").disabled(),
+            Some(true)
+        );
+        assert_ne!(
+            window.find("settings-material-mica-alt").disabled(),
+            Some(true)
+        );
     });
     cx.update(|window, cx| {
         window.click("settings-material-mica", cx);
@@ -3440,6 +3626,81 @@ fn mica_is_disabled_with_a_reason_until_real_support_exists(cx: &mut TestAppCont
             EffectiveWindowMaterial::Mica
         );
     });
+}
+
+#[gpui_kit::test]
+fn gradient_surfaces_and_acrylic_materials_persist_and_layer_with_tone(cx: &mut TestAppContext) {
+    let backend = Arc::new(MemorySettingsBackend::default());
+    let source = SharedAppearanceSource::new(supported_mica_system());
+    let (view, cx) = open_view_with_appearance(
+        cx,
+        FakeSource::ok(fixture_apps()),
+        Arc::new(FakeActions::new()),
+        Locale::En,
+        backend.clone(),
+        source,
+    );
+    cx.run_until_parked();
+    cx.update(|window, cx| window.render_frame(cx));
+    tall_settings_window(cx);
+    open_settings_panel(cx);
+    cx.update(|window, cx| {
+        window.click("settings-cat-appearance", cx);
+        window.render_frame(cx);
+        window.click("settings-surface-gradient", cx);
+        window.render_frame(cx);
+        window.click("settings-material-acrylic", cx);
+        window.render_frame(cx);
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |view, cx| {
+        assert_eq!(
+            view.settings.appearance().surface_pattern,
+            SurfacePattern::Gradient
+        );
+        assert_eq!(
+            view.resolved_appearance.surface_pattern,
+            SurfacePattern::Gradient
+        );
+        assert_eq!(view.settings.material, WindowMaterialPreference::Acrylic);
+        assert_eq!(
+            view.resolved_appearance.material,
+            EffectiveWindowMaterial::Acrylic
+        );
+        assert_eq!(view.resolved_appearance.material_fallback, None);
+        let tokens = theme::tokens(cx);
+        assert_eq!(tokens.chrome.a, 0.);
+        assert_eq!(
+            theme::root_background(&view.resolved_appearance, &tokens).a,
+            0.
+        );
+    });
+    let saved = backend.last_saved().expect("appearance saved");
+    assert_eq!(saved.surface_pattern, SurfacePattern::Gradient);
+    assert_eq!(saved.material, WindowMaterialPreference::Acrylic);
+
+    cx.update(|window, cx| {
+        window.click("settings-material-mica-alt", cx);
+        window.render_frame(cx);
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.settings.material, WindowMaterialPreference::MicaAlt);
+        assert_eq!(
+            view.resolved_appearance.material,
+            EffectiveWindowMaterial::MicaAlt
+        );
+    });
+    cx.update(|window, _| {
+        assert_eq!(
+            window.find("settings-material-current").label(),
+            Some("Current: Mica Alt backdrop.")
+        );
+    });
+    assert_eq!(
+        backend.last_saved().map(|settings| settings.material),
+        Some(WindowMaterialPreference::MicaAlt)
+    );
 }
 
 #[gpui_kit::test]
@@ -3717,6 +3978,100 @@ fn page_transition_honors_each_motion_level_without_spinning(cx: &mut TestAppCon
         assert_eq!(window.simulate_next_frame(cx), 0);
     });
     view.read_with(cx, |view, _| assert!(view.page_motion.is_none()));
+}
+
+#[gpui_kit::test]
+fn settings_subpage_switches_animate_with_direction_and_settle(cx: &mut TestAppContext) {
+    let backend = Arc::new(MemorySettingsBackend::with_settings(UiSettings {
+        motion: MotionPreference::Full,
+        ..UiSettings::default()
+    }));
+    let (view, cx) = open_view_with_appearance(
+        cx,
+        FakeSource::ok(fixture_apps()),
+        Arc::new(FakeActions::new()),
+        Locale::En,
+        backend,
+        SharedAppearanceSource::new(supported_mica_system()),
+    );
+    cx.run_until_parked();
+    tall_settings_window(cx);
+    settle_scroll(cx);
+    cx.update(|window, cx| {
+        window.click("nav-settings", cx);
+        window.render_frame(cx);
+    });
+    cx.executor().advance_clock(Duration::from_millis(250));
+    cx.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+    });
+
+    cx.update(|window, cx| {
+        window.click("settings-cat-appearance", cx);
+        window.render_frame(cx);
+    });
+    let direction = view.read_with(cx, |view, _| {
+        view.settings_motion
+            .expect("subpage transition state")
+            .direction
+    });
+    assert_eq!(direction, 1.0);
+    let initial_x = cx.update(|window, _| window.find("settings-content-motion").bounds().origin.x);
+    cx.executor().advance_clock(Duration::from_millis(50));
+    cx.update(|window, cx| {
+        assert!(window.simulate_next_frame(cx) > 0);
+        window.render_frame(cx);
+    });
+    let middle_x = cx.update(|window, _| window.find("settings-content-motion").bounds().origin.x);
+    assert!(
+        middle_x < initial_x,
+        "forward switch glides back into place"
+    );
+    cx.executor().advance_clock(Duration::from_millis(120));
+    cx.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+    });
+    view.read_with(cx, |view, _| assert!(view.settings_motion.is_none()));
+
+    cx.update(|window, cx| {
+        window.click("settings-cat-general", cx);
+        window.render_frame(cx);
+    });
+    let backward = view.read_with(cx, |view, _| {
+        view.settings_motion
+            .expect("backward subpage transition")
+            .direction
+    });
+    assert_eq!(backward, -1.0);
+    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+    });
+
+    cx.update(|window, cx| {
+        window.click("settings-cat-appearance", cx);
+        window.render_frame(cx);
+    });
+    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+        window.click("settings-motion-off", cx);
+        window.render_frame(cx);
+        window.click("settings-cat-general", cx);
+        window.render_frame(cx);
+    });
+    view.read_with(cx, |view, _| assert!(view.settings_motion.is_none()));
+    cx.update(|window, cx| {
+        assert_eq!(
+            window.simulate_next_frame(cx),
+            0,
+            "motion off switches subpages immediately and requests no frame"
+        );
+    });
 }
 
 #[gpui_kit::test]
@@ -4341,6 +4696,110 @@ fn layout_keeps_list_and_details_visible_at_supported_scales(cx: &mut TestAppCon
     }
     view.read_with(cx, |view, cx| {
         assert_eq!(view.table.read(cx).delegate().rows_count(cx), 2);
+    });
+}
+
+#[gpui_kit::test]
+fn details_wheel_scroll_eases_and_resets_when_selection_changes(cx: &mut TestAppContext) {
+    let mut apps = fixture_apps();
+    let long_folder = format!(
+        r"C:\Program Files\Contoso\{}",
+        "Very Long Component Name\\".repeat(10)
+    );
+    apps[0].install_location = Some(PathBuf::from(&long_folder));
+    apps[0].uninstall_string = Some(format!(r#""{long_folder}\uninstall.exe" /S"#));
+    apps[0].quiet_uninstall_string = Some(format!(r#""{long_folder}\uninstall.exe" /S /quiet"#));
+    let backend = Arc::new(MemorySettingsBackend::with_settings(UiSettings {
+        motion: MotionPreference::Full,
+        ..UiSettings::default()
+    }));
+    let (view, cx) = open_view_with_settings(
+        cx,
+        FakeSource::ok(apps),
+        Arc::new(FakeActions::new()),
+        Locale::En,
+        backend,
+    );
+    cx.run_until_parked();
+    let handle = cx.windows()[0];
+    cx.simulate_window_resize(handle, size(px(900.), px(560.)));
+    cx.update(|window, cx| window.render_frame(cx));
+    settle_scroll(cx);
+    view.read_with(cx, |view, _| {
+        assert!(
+            view.details_scroll.max_offset().y > px(240.),
+            "the fixture must overflow the details pane"
+        );
+    });
+
+    for _ in 0..2 {
+        cx.update(|window, cx| {
+            window.scroll(
+                "app-details-scroll",
+                ScrollDelta::Pixels(point(px(0.), px(-120.))),
+                cx,
+            );
+        });
+    }
+    let start_offset = view.read_with(cx, |view, _| view.details_scroll.offset().y);
+    assert_eq!(
+        start_offset,
+        px(0.),
+        "wheel input is applied on later frames"
+    );
+
+    let mut previous = start_offset;
+    let mut saw_intermediate = false;
+    for _ in 0..50 {
+        cx.executor().advance_clock(Duration::from_millis(16));
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+        });
+        let offset = view.read_with(cx, |view, _| view.details_scroll.offset().y);
+        assert!(
+            offset <= previous + px(0.01),
+            "details wheel scrolling stays monotonic: {previous:?} -> {offset:?}"
+        );
+        if offset < previous && offset > px(-180.) {
+            saw_intermediate = true;
+        }
+        previous = offset;
+    }
+    assert!(
+        saw_intermediate,
+        "details wheel scrolling has visible intermediate frames"
+    );
+    assert!(
+        previous <= px(-239.) && previous >= px(-241.),
+        "rapid details wheel input reaches its full target: {previous:?}"
+    );
+    cx.update(|window, _| {
+        let area = window.find("app-details-scroll-area").bounds();
+        let overlay = window.find("app-details-scrollbar-overlay").bounds();
+        assert_eq!(
+            overlay.size, area.size,
+            "the details scrollbar track must span the full viewport after scrolling"
+        );
+    });
+    cx.update(|window, cx| {
+        assert_eq!(
+            window.simulate_next_frame(cx),
+            0,
+            "settled details scrolling stops requesting frames"
+        );
+    });
+
+    cx.simulate_input("fabrikam");
+    cx.run_until_parked();
+    cx.update(|window, cx| window.render_frame(cx));
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.selected_id.as_deref(), Some("fabrikam"));
+        assert_eq!(
+            view.details_scroll.offset().y,
+            px(0.),
+            "changing the selected app returns details to the top"
+        );
     });
 }
 
@@ -10140,6 +10599,7 @@ fn settings_category_rail_search_and_new_preferences_work(cx: &mut TestAppContex
         backend.last_saved().map(|s| s.details_pane_visible),
         Some(false)
     );
+    cx.executor().advance_clock(Duration::from_millis(250));
     cx.update(|window, cx| {
         window.click("nav-software", cx);
         window.render_frame(cx);
@@ -10151,7 +10611,7 @@ fn settings_category_rail_search_and_new_preferences_work(cx: &mut TestAppContex
         window.render_frame(cx);
     });
 
-    // Navigate across Uninstall, Safety, and Updates categories and toggle settings.
+    // Navigate across Uninstall, Safety, Diagnostics, and About categories.
     cx.update(|window, cx| {
         window.click("settings-cat-uninstall", cx);
         window.render_frame(cx);
@@ -10179,15 +10639,23 @@ fn settings_category_rail_search_and_new_preferences_work(cx: &mut TestAppContex
     assert!(saved.high_risk.allow_appx_removal);
 
     cx.update(|window, cx| {
-        window.click("settings-cat-updates", cx);
+        window.click("settings-cat-about", cx);
         window.render_frame(cx);
         window.click("settings-channel-rc", cx);
+        window.click("settings-update-route-ghfast", cx);
+        window.render_frame(cx);
+        window.click("settings-cat-diagnostics", cx);
+        window.render_frame(cx);
         window.click("settings-force-warp", cx);
         window.render_frame(cx);
     });
     cx.run_until_parked();
     let saved = backend.last_saved().expect("updates saved");
     assert_eq!(saved.updates.channel, unis_core::UpdateChannel::Rc);
+    assert_eq!(
+        saved.updates.mirror_or_proxy.as_deref(),
+        Some("https://ghfast.top/")
+    );
     assert!(saved.diagnostics.force_software_rendering);
 
     // Live search filters across categories and reports empty state when unmatched.
@@ -10203,6 +10671,96 @@ fn settings_category_rail_search_and_new_preferences_work(cx: &mut TestAppContex
         });
         window.render_frame(cx);
         assert!(window.try_find("settings-no-matches").is_some());
+    });
+}
+
+#[gpui_kit::test]
+fn details_pane_toggle_animates_width_and_fade_then_settles(cx: &mut TestAppContext) {
+    let backend = Arc::new(MemorySettingsBackend::with_settings(UiSettings {
+        motion: MotionPreference::Full,
+        ..UiSettings::default()
+    }));
+    let (view, cx) = open_view_with_settings(
+        cx,
+        FakeSource::ok(fixture_apps()),
+        Arc::new(FakeActions::new()),
+        Locale::En,
+        backend,
+    );
+    cx.run_until_parked();
+    let (started_at, full_width) = cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            let now = cx.background_executor().now();
+            let width = f32::from(view.settings.details_pane_width);
+            view.set_details_pane_visible(false, window, cx);
+            (now, width)
+        })
+    });
+    let (mid_width, mid_opacity) = view.update(cx, |view, _| {
+        view.details_pane_frame(
+            started_at + Duration::from_millis(110),
+            EffectiveMotion::Full,
+        )
+        .expect("closing pane stays mounted mid-transition")
+    });
+    assert!(mid_width > 0.0 && mid_width < full_width);
+    assert!(mid_opacity > 0.0 && mid_opacity < 1.0);
+    let finished = view.update(cx, |view, _| {
+        view.details_pane_frame(
+            started_at + Duration::from_millis(220),
+            EffectiveMotion::Full,
+        )
+    });
+    assert!(finished.is_none());
+    view.read_with(cx, |view, _| assert!(view.details_motion.is_none()));
+
+    let reduced_backend = Arc::new(MemorySettingsBackend::with_settings(UiSettings {
+        motion: MotionPreference::Reduced,
+        ..UiSettings::default()
+    }));
+    let (reduced, cx) = open_view_with_settings(
+        cx,
+        FakeSource::ok(fixture_apps()),
+        Arc::new(FakeActions::new()),
+        Locale::En,
+        reduced_backend,
+    );
+    cx.run_until_parked();
+    let (started_at, reduced_width) = cx.update(|window, cx| {
+        reduced.update(cx, |view, cx| {
+            let now = cx.background_executor().now();
+            let width = f32::from(view.settings.details_pane_width);
+            view.set_details_pane_visible(false, window, cx);
+            (now, width)
+        })
+    });
+    let (width, opacity) = reduced.update(cx, |view, _| {
+        view.details_pane_frame(
+            started_at + Duration::from_millis(60),
+            EffectiveMotion::Reduced,
+        )
+        .expect("reduced motion fades without reflow")
+    });
+    assert_eq!(width, reduced_width);
+    assert!(opacity > 0.0 && opacity < 1.0);
+
+    let off_backend = Arc::new(MemorySettingsBackend::with_settings(UiSettings {
+        motion: MotionPreference::Off,
+        ..UiSettings::default()
+    }));
+    let (off, cx) = open_view_with_settings(
+        cx,
+        FakeSource::ok(fixture_apps()),
+        Arc::new(FakeActions::new()),
+        Locale::En,
+        off_backend,
+    );
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        off.update(cx, |view, cx| {
+            view.set_details_pane_visible(false, window, cx);
+            assert!(view.details_motion.is_none());
+        });
     });
 }
 
@@ -10242,6 +10800,57 @@ fn about_page_disclosures_and_self_uninstall_flow(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert!(actions.calls().contains(&"self_uninstall".to_string()));
+}
+
+#[gpui_kit::test]
+fn installer_source_filters_are_only_offered_where_they_apply(cx: &mut TestAppContext) {
+    let mut apps = fixture_apps();
+    let mut store = app("store-contoso", "Contoso Notes");
+    store.source = AppSource::Appx {
+        family_name: "Contoso.Notes_8wekyb3d8bbwe".to_string(),
+        full_name: "Contoso.Notes_1.0.0.0_x64__8wekyb3d8bbwe".to_string(),
+    };
+    apps.push(store);
+    let (view, cx) = open_view_with_settings(
+        cx,
+        FakeSource::ok(apps),
+        Arc::new(FakeActions::new()),
+        Locale::En,
+        Arc::new(MemorySettingsBackend::default()),
+    );
+    cx.run_until_parked();
+    cx.update(|window, cx| window.render_frame(cx));
+
+    cx.update(|window, cx| {
+        assert!(window.try_find("filter-chip-msi").is_some());
+        assert!(window.try_find("filter-chip-exe").is_some());
+        window.click("filter-chip-msi", cx);
+        window.render_frame(cx);
+    });
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.filter.quick, unis_core::QuickFilter::MsiOnly);
+    });
+
+    cx.update(|window, cx| {
+        window.click("nav-store-apps", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("filter-chip-msi").is_none());
+        assert!(window.try_find("filter-chip-exe").is_none());
+        assert!(window.try_find("filter-chip-all").is_some());
+    });
+    view.read_with(cx, |view, cx| {
+        assert_eq!(view.filter.quick, unis_core::QuickFilter::All);
+        assert_eq!(view.table.read(cx).delegate().rows_count(cx), 1);
+    });
+
+    for page in ["nav-system-components", "nav-updates"] {
+        cx.update(|window, cx| {
+            window.click(page, cx);
+            window.render_frame(cx);
+            assert!(window.try_find("filter-chip-msi").is_some());
+            assert!(window.try_find("filter-chip-exe").is_some());
+        });
+    }
 }
 
 #[gpui_kit::test]
@@ -10520,7 +11129,7 @@ fn m9_diagnostic_report_composer_generates_scrubbed_preview_and_copies(cx: &mut 
     cx.update(|window, cx| {
         window.click("nav-settings", cx);
         window.render_frame(cx);
-        window.click("settings-cat-updates", cx);
+        window.click("settings-cat-diagnostics", cx);
         window.render_frame(cx);
         assert!(window.try_find("settings-diag-generate").is_some());
         assert!(window.try_find("settings-diag-preview").is_none());
@@ -10553,7 +11162,15 @@ fn m10_update_check_and_traditional_chinese_locale_switching_work(cx: &mut TestA
         window.render_frame(cx);
         window.click("settings-language-zh-tw", cx);
         window.render_frame(cx);
-        window.click("settings-cat-updates", cx);
+        window.click("settings-cat-about", cx);
+        window.render_frame(cx);
+        view.update(cx, |view, cx| {
+            view.update_proxy_input.update(cx, |input, cx| {
+                input.set_value("http://127.0.0.1:7890", window, cx);
+            });
+        });
+        window.render_frame(cx);
+        window.click("settings-update-proxy-apply", cx);
         window.render_frame(cx);
         assert!(window.try_find("settings-check-updates").is_some());
         window.click("settings-check-updates", cx);
@@ -10569,6 +11186,68 @@ fn m10_update_check_and_traditional_chinese_locale_switching_work(cx: &mut TestA
         backend.last_saved().and_then(|s| s.language),
         Some(AppLanguage::ZhTw)
     );
+    assert_eq!(
+        backend
+            .last_saved()
+            .and_then(|settings| settings.updates.proxy),
+        Some("http://127.0.0.1:7890".to_string())
+    );
+    assert_eq!(
+        backend
+            .last_saved()
+            .and_then(|settings| settings.updates.mirror_or_proxy),
+        None
+    );
+}
+
+#[gpui_kit::test]
+fn update_route_and_network_proxy_can_be_saved_together(cx: &mut TestAppContext) {
+    let backend = Arc::new(MemorySettingsBackend::default());
+    let (view, cx) = open_view_with_settings(
+        cx,
+        FakeSource::ok(fixture_apps()),
+        Arc::new(FakeActions::new()),
+        Locale::En,
+        backend.clone(),
+    );
+    cx.update(|window, cx| {
+        window.click("nav-settings", cx);
+        window.render_frame(cx);
+        window.click("settings-cat-about", cx);
+        window.render_frame(cx);
+        window.click("settings-update-route-ghfast", cx);
+        window.render_frame(cx);
+        view.update(cx, |view, cx| {
+            view.update_proxy_input.update(cx, |input, cx| {
+                input.set_value("http://127.0.0.1:7890", window, cx);
+            });
+        });
+        window.render_frame(cx);
+        window.click("settings-update-proxy-apply", cx);
+        window.render_frame(cx);
+    });
+    cx.run_until_parked();
+    let saved = backend.last_saved().expect("update settings saved");
+    assert_eq!(
+        saved.updates.mirror_or_proxy.as_deref(),
+        Some("https://ghfast.top/")
+    );
+    assert_eq!(
+        saved.updates.proxy.as_deref(),
+        Some("http://127.0.0.1:7890")
+    );
+
+    cx.update(|window, cx| {
+        window.click("settings-update-proxy-clear", cx);
+        window.render_frame(cx);
+    });
+    cx.run_until_parked();
+    let cleared = backend.last_saved().expect("cleared proxy saved");
+    assert_eq!(
+        cleared.updates.mirror_or_proxy.as_deref(),
+        Some("https://ghfast.top/")
+    );
+    assert_eq!(cleared.updates.proxy, None);
 }
 
 #[gpui_kit::test]
@@ -10577,10 +11256,11 @@ fn m12_sweep_runtimes_portable_and_cache_slimming_flows_work(cx: &mut TestAppCon
         portable_roots: vec![r"D:\PortableTools".to_string()],
         ..UiSettings::default()
     }));
+    let actions = Arc::new(FakeActions::new());
     let (view, cx) = open_view_with_settings(
         cx,
         FakeSource::ok(fixture_apps()),
-        Arc::new(FakeActions::new()),
+        actions.clone(),
         Locale::En,
         backend.clone(),
     );
@@ -10599,7 +11279,81 @@ fn m12_sweep_runtimes_portable_and_cache_slimming_flows_work(cx: &mut TestAppCon
         window.render_frame(cx);
     });
 
-    // 2. Settings search filters to M12 404 sweeper controls and triggers on-demand sweep.
+    // 2. The Cleanup page hosts the broken-reference audit and the runtime advisor.
+    cx.update(|window, cx| {
+        window.click("nav-cleanup", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("cleanup-page").is_some());
+        window.click("cleanup-firewall", cx);
+        window.click("cleanup-scan-broken", cx);
+        window.render_frame(cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("cleanup-sweep-result").is_some());
+        assert!(window.try_find("cleanup-broken-item-0").is_some());
+        assert!(window.try_find("cleanup-broken-item-1").is_some());
+        assert!(window.try_find("cleanup-broken-skipped-0").is_some());
+        assert!(window.try_find("cleanup-broken-empty").is_none());
+        // Changing a scan option clears a report produced with the old options.
+        window.click("cleanup-skip-offline", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("cleanup-sweep-result").is_none());
+        assert!(window.try_find("cleanup-scan-broken").is_some());
+        window.click("cleanup-skip-offline", cx);
+        window.render_frame(cx);
+        // Re-run the scan so the report and its per-item actions exist again.
+        window.click("cleanup-scan-broken", cx);
+        window.render_frame(cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("cleanup-broken-item-0").is_some());
+        window.click("cleanup-open-registry-0", cx);
+        window.click("cleanup-scan-runtimes", cx);
+        window.render_frame(cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("cleanup-runtimes-result").is_some());
+        assert!(window.try_find("cleanup-runtime-item-0").is_some());
+        assert!(window.try_find("cleanup-runtime-item-1").is_some());
+        assert!(window.try_find("cleanup-locate-0").is_some());
+        assert!(window.try_find("cleanup-locate-1").is_none());
+        // Step below the smooth-scroll jump threshold so the button scrolls into view.
+        loop {
+            let current = view.read(cx).cleanup_scroll.offset().y;
+            let bottom = view.read(cx).cleanup_scroll.max_offset().y;
+            if current <= -bottom {
+                break;
+            }
+            let next = (current - px(40.)).max(-bottom);
+            view.update(cx, |view, cx| {
+                view.cleanup_scroll.set_offset(point(px(0.), next));
+                cx.notify();
+            });
+            window.render_frame(cx);
+        }
+        window.click("cleanup-locate-0", cx);
+        window.render_frame(cx);
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.page, super::InventoryPage::Software);
+        assert_eq!(view.selected_id.as_deref(), Some("contoso"));
+    });
+    let calls = actions.calls();
+    assert!(calls.contains(&"scan_broken_refs:true:true".to_string()));
+    assert!(calls.contains(&"analyze_shared_runtimes:4".to_string()));
+    assert!(
+        calls.contains(&r"open_regedit:HKEY_CURRENT_USER\Environment".to_string()),
+        "registry jump should target the PATH key, got {calls:?}"
+    );
+
+    // 3. Settings no longer hosts the audit tools; portable roots still work there.
     cx.update(|window, cx| {
         window.click("nav-settings", cx);
         window.render_frame(cx);
@@ -10608,32 +11362,9 @@ fn m12_sweep_runtimes_portable_and_cache_slimming_flows_work(cx: &mut TestAppCon
                 .update(cx, |s, cx| s.set_value("404", window, cx));
         });
         window.render_frame(cx);
-        assert!(window.try_find("settings-sweep-firewall").is_some());
-        assert!(window.try_find("settings-sweep-skip-offline").is_some());
-        window.click("settings-sweep-firewall", cx);
-        window.click("settings-run-sweep", cx);
-        window.render_frame(cx);
-    });
-    cx.run_until_parked();
-    cx.update(|window, cx| {
-        window.render_frame(cx);
-        assert!(window.try_find("settings-sweep-result").is_some());
-        view.update(cx, |v, cx| {
-            v.settings_search
-                .update(cx, |s, cx| s.set_value("runtime", window, cx));
-        });
-        window.render_frame(cx);
-        window.click("settings-run-runtimes", cx);
-        window.render_frame(cx);
-    });
-    cx.run_until_parked();
-    cx.update(|window, cx| {
-        window.render_frame(cx);
-        assert!(window.try_find("settings-runtimes-result").is_some());
-    });
-
-    // 3. Settings search filters to registered portable root and removes it cleanly.
-    cx.update(|window, cx| {
+        assert!(window.try_find("settings-no-matches").is_some());
+        assert!(window.try_find("settings-run-sweep").is_none());
+        assert!(window.try_find("settings-run-runtimes").is_none());
         view.update(cx, |v, cx| {
             v.settings_search
                 .update(cx, |s, cx| s.set_value("portable", window, cx));
@@ -10644,7 +11375,115 @@ fn m12_sweep_runtimes_portable_and_cache_slimming_flows_work(cx: &mut TestAppCon
         window.render_frame(cx);
     });
     cx.run_until_parked();
+    assert!(
+        backend
+            .last_saved()
+            .is_some_and(|settings| settings.portable_roots.is_empty())
+    );
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.portable_root_input.update(cx, |input, cx| {
+                input.set_value(r"D:\PortableApps", window, cx);
+            });
+        });
+        window.render_frame(cx);
+        window.click("settings-portable-add", cx);
+        window.render_frame(cx);
+    });
+    cx.run_until_parked();
     let saved = backend.last_saved().expect("saved settings");
     assert!(saved.intelligence.sweep_include_firewall_rules);
-    assert!(saved.portable_roots.is_empty());
+    assert_eq!(saved.portable_roots, vec![r"D:\PortableApps".to_string()]);
+}
+
+#[gpui_kit::test]
+fn cleanup_page_fits_at_supported_scales_and_both_languages(cx: &mut TestAppContext) {
+    let backend = Arc::new(MemorySettingsBackend::default());
+    let actions = Arc::new(FakeActions::new());
+    let (view, cx) = open_view_with_settings(
+        cx,
+        FakeSource::ok(fixture_apps()),
+        actions,
+        Locale::En,
+        backend,
+    );
+    cx.run_until_parked();
+    cx.update(|window, cx| window.render_frame(cx));
+    cx.update(|window, cx| {
+        window.click("nav-cleanup", cx);
+        window.render_frame(cx);
+    });
+    cx.update(|window, cx| {
+        window.click("cleanup-firewall", cx);
+        window.click("cleanup-scan-broken", cx);
+        window.render_frame(cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("cleanup-scan-runtimes", cx);
+        window.render_frame(cx);
+    });
+    cx.run_until_parked();
+
+    let handle = cx.windows()[0];
+    for (locale_id, expected_locale) in [
+        ("settings-language-en", Locale::En),
+        ("settings-language-zh", Locale::ZhCn),
+    ] {
+        cx.update(|window, cx| {
+            window.click("nav-settings", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            window.click(locale_id, cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert_eq!(view.locale, expected_locale));
+        cx.update(|window, cx| {
+            window.click("nav-cleanup", cx);
+            window.render_frame(cx);
+        });
+        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+        });
+
+        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+            cx.simulate_window_scale_factor_change(handle, scale);
+            cx.simulate_window_resize(handle, size(px(900.), px(560.)));
+            cx.update(|window, cx| {
+                window.render_frame(cx);
+                let page = window.find("cleanup-page").bounds();
+                assert!(page.origin.x >= px(0.) && page.origin.y >= px(0.));
+                assert!(page.origin.x + page.size.width <= px(901.));
+                assert!(page.origin.y + page.size.height <= px(561.));
+                for id in [
+                    "cleanup-broken-card",
+                    "cleanup-scan-broken",
+                    "cleanup-broken-item-0",
+                    "cleanup-copy-0",
+                    "cleanup-open-registry-0",
+                    "cleanup-runtimes-card",
+                    "cleanup-scan-runtimes",
+                    "cleanup-locate-0",
+                ] {
+                    let control = window.find(id).bounds();
+                    assert!(control.size.width > px(0.), "{id} visible at {scale}");
+                    assert!(control.origin.x >= px(0.), "{id} starts inside at {scale}");
+                    assert!(
+                        control.origin.x + control.size.width <= px(901.),
+                        "{id} stays inside width at {scale}: {control:?}"
+                    );
+                }
+            });
+        }
+    }
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.page, super::InventoryPage::Cleanup);
+    });
 }

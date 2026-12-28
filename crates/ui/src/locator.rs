@@ -16,7 +16,7 @@ use gpui_kit::component::{
 use gpui_kit::*;
 use unis_core::{OwnerObservation, OwnerWindow, OwnershipLookup, PeVersionInfo};
 
-use crate::components::{loading_spinner, notice_panel, pill};
+use crate::components::{loading_spinner, notice_panel, pill, search_input};
 use crate::i18n::Strings;
 use crate::inventory::InventoryView;
 use crate::leftover::evidence_label;
@@ -308,12 +308,11 @@ pub(crate) fn render_locator_lookup_body(
                             .test_support()
                             .flex_1()
                             .min_w_0()
-                            .child(
-                                Input::new(window_filter)
-                                    .xsmall()
-                                    .cleanable(true)
-                                    .aria_label(strings.owner_window_filter_placeholder.clone()),
-                            ),
+                            .child(search_input(
+                                window_filter,
+                                strings.owner_window_filter_placeholder.clone(),
+                                tokens,
+                            )),
                     )
                     .child(
                         Button::new("owner-windows-refresh")
@@ -574,7 +573,7 @@ pub(crate) fn render_locator_result_body(
                         .secondary()
                         .outline()
                         .small()
-                        .icon(IconName::Sparkles)
+                        .icon(IconName::ScanSearch)
                         .label(strings.owner_scan_associations_action.clone())
                         .tooltip(strings.owner_scan_associations_tooltip.clone())
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -680,7 +679,7 @@ pub(crate) fn render_locator_result_body(
                                 Button::new("owner-scan-associations")
                                     .primary()
                                     .small()
-                                    .icon(IconName::Sparkles)
+                                    .icon(IconName::ScanSearch)
                                     .label(strings.owner_scan_associations_action.clone())
                                     .tooltip(strings.owner_scan_associations_tooltip.clone())
                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -744,7 +743,7 @@ pub(crate) fn render_locator_result_body(
                             Button::new("owner-scan-associations")
                                 .primary()
                                 .small()
-                                .icon(IconName::Sparkles)
+                                .icon(IconName::ScanSearch)
                                 .label(strings.owner_scan_associations_action.clone())
                                 .tooltip(strings.owner_scan_associations_tooltip.clone())
                                 .on_click(cx.listener(move |this, _, window, cx| {

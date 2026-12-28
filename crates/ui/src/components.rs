@@ -8,6 +8,7 @@ use gpui_kit::component::{
     Icon, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
+    input::{Input, InputState},
     progress::Progress,
     spinner::Spinner,
     v_flex,
@@ -37,6 +38,36 @@ pub fn action_button(id: &'static str, label: impl Into<SharedString>, tone: Act
         ActionTone::Warning => button.warning(),
         ActionTone::Danger => button.danger(),
     }
+}
+
+/// Shared framed text field used for search and compact settings inputs.
+pub fn icon_input(
+    input: &Entity<InputState>,
+    aria_label: impl Into<SharedString>,
+    icon: IconName,
+    tokens: &theme::Tokens,
+) -> Input {
+    Input::new(input)
+        .small()
+        .cleanable(true)
+        .aria_label(aria_label)
+        .prefix(
+            Icon::new(icon)
+                .with_size(metrics::ICON_SM)
+                .text_color(tokens.text_muted),
+        )
+        .rounded(metrics::RADIUS_MD)
+        .bg(tokens.raised)
+        .border_color(tokens.border)
+}
+
+/// Search field with the shared rounded frame and leading search affordance.
+pub fn search_input(
+    input: &Entity<InputState>,
+    aria_label: impl Into<SharedString>,
+    tokens: &theme::Tokens,
+) -> Input {
+    icon_input(input, aria_label, IconName::Search, tokens)
 }
 
 /// Shared loading indicator; the toolkit stops its rotation under reduced
