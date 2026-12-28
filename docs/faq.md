@@ -21,4 +21,4 @@ Backups live under `%LOCALAPPDATA%\unis\backups\`. Each backup contains a SHA-25
 - **No kernel driver / PPL bypass**: unis never bypasses Windows Protected Process Light (PPL) or system-file protections.
 - **Dynamic runtime usage**: Static checks cannot detect DLLs loaded dynamically by unregistered portable scripts.
 - **No silent auto-cleanup**: Leftover scans never delete anything without explicit review and confirmation.
-- **No telemetry**: If you encounter a bug, generate a locally scrubbed report under `Settings → Updates & diagnostics → Report a problem` and review every line before sharing.
+- **No telemetry**: If you encounter a bug, generate a locally scrubbed report under `Settings → Diagnostics → Report a problem` and review every line before sharing.

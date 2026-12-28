@@ -21,7 +21,7 @@
 
 ## 4. Unlocking High-Risk Operations (Optional)
 
-All high-risk actions are **off by default**. To enable uninstalling system components, reviewing non-allow-listed custom folders, terminating locking processes, or removing Store/MSIX packages in-app, open **Settings → Safety & advanced**. Structural OS roots (`C:\`, `Windows`, `System32`, `Program Files` root, user profile roots, and junctions/symlinks) remain unconditionally blocked.
+All high-risk actions are **off by default**. To enable uninstalling system components, reviewing non-allow-listed custom folders, terminating locking processes, or removing Store/MSIX packages in-app, open **Settings → Safety**. Structural OS roots (`C:\`, `Windows`, `System32`, `Program Files` root, user profile roots, and junctions/symlinks) remain unconditionally blocked.
 
 ## 5. Using the CLI & Read-Only MCP
 
