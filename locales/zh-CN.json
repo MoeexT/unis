@@ -4,21 +4,21 @@
   "refresh": "刷新",
   "refresh_tooltip": "重新读取已安装程序",
   "scan_uninstalled": "扫描残留",
-  "scan_uninstalled_tooltip": "扫描本机，或按完整名称扫描已卸载软件遗留的文件、注册表项、服务、启动项、文件关联、COM 注册和计划任务",
-  "scan_dialog_title": "查找残留文件和注册表项",
-  "scan_dialog_body": "扫描此电脑上已卸载软件留下的内容。所有结果在清理前都需要确认。",
+  "scan_uninstalled_tooltip": "扫描已卸载软件遗留的文件、注册表项、服务、启动项、文件关联、COM 注册和计划任务，可按完整名称精确扫描或扫描本机。",
+  "scan_dialog_title": "扫描残留文件和注册表项",
+  "scan_dialog_body": "扫描已卸载软件遗留的文件、注册表项和系统集成项。所有结果均须在清理前确认。",
   "scan_target_label": "程序名称或注册表标识",
   "scan_target_placeholder": "例如 Contoso App 或 registry:hkcu:64:Contoso",
   "scan_empty_error": "请输入程序名称或注册表标识。",
-  "scan_start": "按名称扫描",
+  "scan_start": "精确扫描",
   "scan_running_title": "正在扫描残留…",
   "scan_failed_title": "无法扫描残留",
   "scan_failed_body": "扫描残留失败：{detail}",
-  "scan_exact_match_hint": "仅按完整的程序名称或注册表标识进行精确匹配（不区分大小写），不支持部分匹配或模糊匹配。",
-  "scan_exact_title": "知道完整名称？",
-  "scan_global_title": "推荐：扫描此电脑",
-  "scan_global_hint": "检查允许的程序安装目录、应用数据目录和卸载注册表项，再查找匹配的文件、快捷方式、注册表项、服务、启动项、文件关联、COM 注册和计划任务。所有结果均需确认，默认不勾选。",
-  "scan_global_cached_hint": "本次会话已缓存上次扫描结果。可以直接打开；清理前仍会重新扫描。",
+  "scan_exact_match_hint": "仅支持完整的程序名称或注册表标识（不区分大小写），不支持部分匹配或模糊匹配。",
+  "scan_exact_title": "按完整名称扫描",
+  "scan_global_title": "扫描本机（推荐）",
+  "scan_global_hint": "检查允许的程序安装目录、应用数据目录和卸载注册表项，并查找匹配的文件、快捷方式、注册表项、服务、启动项、文件关联、COM 注册和计划任务。所有结果均须确认，默认不选中。",
+  "scan_global_cached_hint": "本次运行已保留上次扫描结果，可直接查看；清理前仍会重新扫描。",
   "scan_global_action": "扫描本机",
   "scan_global_view_cached": "查看上次结果",
   "scan_global_scope": "本机",
@@ -30,28 +30,28 @@
   "scan_phase_evaluating": "正在整理结果",
   "scan_cancel": "取消扫描",
   "scan_cancelling": "正在取消…",
-  "scan_progress_body": "扫描只会读取数据。取消后仍保留已有结果，不会开始清理。",
-  "scan_progress_cancelling_body": "正在安全停止，已有结果不会改变。",
+  "scan_progress_body": "扫描仅读取数据。取消后保留已有结果，不会开始清理。",
+  "scan_progress_cancelling_body": "正在安全停止，已有结果保持不变。",
   "scan_progress_locations": "已检查位置：{completed} / {total}",
   "scan_progress_registry": "已检查注册表区域：{completed} / {total}",
   "scan_progress_snapshot": "已完成位置：{completed} / {total}",
   "scan_progress_entries": "已检查项目：{count}",
-  "scan_progress_candidates": "发现候选：{count}",
+  "scan_progress_candidates": "已发现候选项：{count}",
   "scan_progress_location": "正在检查：{location}",
   "scan_complete_title": "残留扫描已完成",
-  "scan_complete_body": "找到 {count} 个候选项。清理前请先查看结果。",
+  "scan_complete_body": "已发现 {count} 个候选项，请在清理前逐项核对。",
   "scan_cancelled_dialog_notice": "扫描已取消。停止阶段：{phase}。未保存结果。",
   "scan_cancelled_previous_alert": "扫描已取消。停止阶段：{phase}。仍显示上次结果，未做任何更改。",
   "uninstall_scan_cancelled_title": "已取消残留扫描",
-  "uninstall_scan_cancelled_body": "{app} 已卸载，但残留扫描已中止。停止阶段：{phase}。未做任何更改；可以稍后从“扫描残留”重新扫描。",
+  "uninstall_scan_cancelled_body": "{app} 已卸载，但残留扫描已中止。停止阶段：{phase}。未做任何更改；可稍后在“清理”页重新扫描。",
   "task_view": "查看任务",
   "task_hide": "隐藏",
-  "task_hide_tooltip": "隐藏此任务视图。任务会继续运行，可随时从状态栏上方的任务条重新打开。",
+  "task_hide_tooltip": "隐藏此任务视图。任务将继续运行，可随时从状态栏上方的任务条重新打开。",
   "task_details_show": "详细信息",
   "task_details_hide": "收起详细信息",
-  "task_cancel_effect_uninstall": "取消等待只会让 unis 停止等待。卸载程序仍在运行，可能仍会完成卸载；已经发生的更改不会回滚。",
+  "task_cancel_effect_uninstall": "取消等待仅停止 unis 的等待。卸载程序仍在运行，可能仍会完成卸载；已发生的更改不会回滚。",
   "task_cancel_effect_cleanup_backup": "清理会在当前项目完成后停止。已移入备份的项目会保留在备份中，可以还原。",
-  "task_cancel_effect_cleanup_permanent": "清理会在当前项目完成后停止。已删除的项目无法恢复。",
+  "task_cancel_effect_cleanup_permanent": "清理会在当前项目完成后停止。已删除的项目无法还原。",
   "task_detail_phase": "第 {index} 步，共 {total} 步",
   "task_detail_mode": "清理方式：{mode}",
   "task_mode_backup": "先备份再清理",
@@ -63,7 +63,7 @@
   "list_separator": "、",
   "review_resume_title": "{app} 的残留预览尚未完成",
   "review_resume_action": "继续查看",
-  "review_discard": "丢弃",
+  "review_discard": "放弃",
   "switch_language": "切换语言",
   "switch_language_short": "EN",
   "toggle_theme": "切换浅色/深色主题",
@@ -72,7 +72,7 @@
   "page_store_apps": "商店应用",
   "page_system_components": "系统组件",
   "page_updates": "更新与补丁",
-  "settings_intro": "更改会立即生效并自动保存在此电脑上；unis 不会上传设置或程序列表。",
+  "settings_intro": "更改会立即生效并自动保存到本机；unis 不会上传设置或程序列表。",
   "settings_language": "语言",
   "settings_language_hint": "选择界面显示语言。",
   "language_zh_cn": "简体中文",
@@ -82,8 +82,8 @@
   "theme_system": "跟随系统",
   "theme_light": "浅色",
   "theme_dark": "深色",
-  "settings_appearance": "外观与动效",
-  "settings_appearance_hint": "选择整套外观语言；更改会立即应用并自动保存。",
+  "settings_appearance": "外观",
+  "settings_appearance_hint": "调整主题、强调色、基础色调、窗口质感与动效级别；更改会立即应用并自动保存。",
   "settings_group_theme_colors": "主题与颜色",
   "settings_group_theme_colors_hint": "选择明暗、强调色与表面色调。",
   "settings_group_window": "窗口",
@@ -91,9 +91,9 @@
   "settings_group_motion": "动效",
   "settings_group_motion_hint": "控制界面过渡、列表和滚动的节奏。",
   "settings_base_palette": "基础色调",
-  "settings_base_palette_hint": "基础色给窗口表面着色；每个选项会按当前主题预览表面效果，正文、边框和状态色会自动保持可读。",
+  "settings_base_palette_hint": "基础色调为窗口表面着色。每个选项按当前主题预览表面效果，正文、边框与状态色始终保持可读。",
   "settings_surface_pattern": "表面填充",
-  "settings_surface_pattern_hint": "纯色保持统一底色；渐变让主页面在背景色与表面色之间柔和过渡。",
+  "settings_surface_pattern_hint": "纯色保持统一底色；渐变使主页面在背景色与表面色之间平滑过渡。",
   "surface_pattern_solid": "纯色",
   "surface_pattern_gradient": "渐变",
   "surface_pattern_current_solid": "当前值：纯色表面。",
@@ -104,7 +104,7 @@
   "base_palette_sage": "鼠尾草绿",
   "base_palette_custom": "自定义基础色",
   "settings_accent": "强调色",
-  "settings_accent_hint": "强调色用于选择、焦点和主要操作，不会覆盖危险操作颜色。",
+  "settings_accent_hint": "强调色用于选中、焦点和主要操作，不会影响危险操作的状态色。",
   "accent_system": "跟随 Windows 系统强调色",
   "accent_blue": "蓝色",
   "accent_teal": "青色",
@@ -115,23 +115,23 @@
   "accent_derived": "使用 {color}，已自动调整以保持可读对比度",
   "accent_applied": "使用 {color}",
   "settings_material": "窗口质感",
-  "settings_material_hint": "窗口材质与基础色调会叠加：Mica 与亚克力透出系统背景，再覆盖一层当前色调的半透明表面；系统不支持或关闭透明效果时回退到纯色。",
+  "settings_material_hint": "窗口材质与基础色调叠加：Mica 与亚克力透出系统背景，并覆盖当前色调的半透明表面；系统不支持或关闭透明效果时回退为纯色。",
   "material_system": "跟随系统",
   "material_solid": "纯色",
   "material_acrylic": "亚克力",
   "material_mica": "Mica 材质",
   "material_mica_alt": "Mica Alt 材质",
   "material_current_acrylic": "当前值：亚克力模糊背景。",
-  "material_current_mica": "当前值：真实 Mica 背景。",
+  "material_current_mica": "当前值：Mica 背景。",
   "material_current_mica_alt": "当前值：Mica Alt 背景。",
-  "material_current_solid": "当前值：清晰的纯色窗口。",
+  "material_current_solid": "当前值：纯色窗口。",
   "material_reason_unsupported_version": "当前 Windows 版本不支持此材质。",
   "material_reason_composition": "桌面合成已关闭，无法使用透明材质。",
   "material_reason_renderer": "当前渲染器不支持此材质。",
   "material_reason_transparency": "Windows 透明效果已关闭，已回退到纯色。",
   "material_reason_high_contrast": "Windows 高对比度已启用，已回退到纯色。",
   "settings_motion": "动效级别",
-  "settings_motion_hint": "只影响之后开始的过渡，不会中断正在进行的任务。",
+  "settings_motion_hint": "仅影响之后开始的过渡，不会中断正在进行的任务。",
   "motion_system": "跟随 Windows",
   "motion_full": "完整",
   "motion_reduced": "减少",
@@ -140,10 +140,10 @@
   "motion_reduced_hint": "去除位移，只保留必要的淡入淡出。",
   "motion_off_hint": "立即切换状态；文字、图标和布局仍说明进度与结果。",
   "appearance_current": "当前值：{value}",
-  "settings_high_contrast": "Windows 高对比度已启用：主题、基础色调、强调色和窗口质感由系统接管，你的原设置会保留。",
+  "settings_high_contrast": "Windows 高对比度已启用：主题、基础色调、强调色和窗口质感由系统接管，原设置会保留。",
   "settings_high_contrast_hint": "仍可调整动效级别；关闭高对比度后，保存的主题、色调、强调色和窗口质感会恢复生效。",
-  "settings_reset_appearance": "重置外观与动效",
-  "settings_reset_appearance_hint": "只恢复外观与动效默认值，保留语言、列表筛选和列宽。",
+  "settings_reset_appearance": "重置外观设置",
+  "settings_reset_appearance_hint": "仅恢复外观与动效的默认值，保留语言、列表筛选和列宽。",
   "settings_columns": "列宽",
   "settings_columns_hint": "拖动表头边缘可调整列宽，设置会自动保存。",
   "settings_reset_columns": "恢复默认列宽",
@@ -160,19 +160,19 @@
   "loading_body": "正在检查注册表与 Windows Installer。",
   "loading_short": "读取中…",
   "error_title": "无法读取已安装程序",
-  "error_body": "请重试。如果问题持续存在，请检查系统权限或稍后重启 unis。",
+  "error_body": "请重试。若问题持续存在，请检查系统权限或稍后重新启动 unis。",
   "error_detail": "技术信息：{detail}",
   "retry": "重试",
   "empty_title": "未找到已安装程序",
-  "empty_body": "注册表与 Windows Installer 中没有可显示的程序。",
-  "empty_category_title": "此分类暂无内容",
-  "empty_category_body": "此分类中没有找到条目。",
-  "no_results_title": "没有匹配的程序",
+  "empty_body": "注册表与 Windows Installer 中未找到可显示的程序。",
+  "empty_category_title": "此分类暂无项目",
+  "empty_category_body": "此分类中未找到条目。",
+  "no_results_title": "未找到匹配的程序",
   "no_results_body": "请尝试其他搜索词，或清除搜索以查看此分类的全部内容。",
   "clear_filters": "清除搜索",
   "status_counts": "{shown} / {total} 个程序",
   "status_loading": "正在刷新…",
-  "status_error": "刷新失败，显示的是上次结果",
+  "status_error": "刷新失败，当前显示上次结果",
   "details_title": "详情",
   "details_empty_title": "选择一个程序",
   "details_empty_body": "查看版本、安装位置和卸载命令。",
@@ -196,49 +196,49 @@
   "msi_managed_uninstall": "由 Windows Installer 管理",
   "table_missing": "—",
   "uninstall_action": "完整卸载",
-  "uninstall_action_tooltip": "运行应用卸载程序，然后检查并确认清理残留",
+  "uninstall_action_tooltip": "运行应用自带的卸载程序，然后检查并确认清理残留",
   "uninstall_dialog_title": "卸载 {app}",
-  "uninstall_dialog_intro": "先使用应用自带的卸载程序，再检查它遗留的内容。未经你确认，unis 不会清理任何项目。",
-  "uninstall_guide_vendor_title": "1 · 应用卸载程序",
+  "uninstall_dialog_intro": "先运行应用自带的卸载程序，再检查其遗留内容。未经确认，unis 不会清理任何项目。",
+  "uninstall_guide_vendor_title": "1 · 运行应用卸载程序",
   "uninstall_guide_vendor_body": "移除程序及其自身组件。过程中可能出现提示，也可能要求重启。",
-  "uninstall_guide_unis_title": "2 · 卸载退出后的 unis",
-  "uninstall_guide_unis_body": "扫描残留，说明证据和影响，并等待你确认。默认先备份。",
+  "uninstall_guide_unis_title": "2 · 卸载程序退出后的残留检查",
+  "uninstall_guide_unis_body": "扫描残留并说明依据与影响，等待确认后清理。默认先备份。",
   "uninstall_mode_interactive": "交互",
   "uninstall_mode_silent": "静默",
   "uninstall_mode_interactive_hint": "使用程序自带的卸载界面。",
   "uninstall_mode_silent_hint": "不显示提示，完成后自动继续。",
-  "uninstall_silent_unavailable": "此程序没有登记静默卸载命令。",
+  "uninstall_silent_unavailable": "此程序未登记静默卸载命令。",
   "uninstall_plan_label": "卸载命令",
-  "uninstall_plan_error": "无法生成卸载计划：{detail}",
+  "uninstall_plan_error": "无法生成卸载方案：{detail}",
   "uninstall_elevation_required": "将请求管理员权限。",
   "uninstall_elevation_not_required": "无需管理员权限。",
   "uninstall_cancel": "取消",
   "uninstall_confirm": "卸载并检查残留",
   "uninstall_running_title": "正在卸载 {app}…",
-  "uninstall_running_body": "请等待卸载程序完成，不要关闭 unis。",
+  "uninstall_running_body": "请等待卸载程序完成，期间请勿关闭 unis。",
   "uninstall_stage_capturing_snapshot": "正在记录卸载前状态…",
   "uninstall_stage_preparing": "正在准备卸载…",
   "uninstall_stage_elevating": "正在请求管理员权限…",
   "uninstall_stage_running": "正在启动卸载程序…",
   "uninstall_stage_waiting_exit": "卸载程序正在运行，等待其退出…",
-  "uninstall_progress_pid": "卸载进程 PID：{pid}",
+  "uninstall_progress_pid": "卸载程序进程 PID：{pid}",
   "uninstall_cancel_wait": "取消等待",
   "uninstall_cancelling": "正在取消…",
   "uninstall_scanning_title": "正在扫描 {app} 的残留…",
   "uninstall_scanning_body": "卸载已完成，正在查找遗留的文件与注册表项。",
   "uninstall_scan_failed_title": "无法扫描残留",
-  "uninstall_scan_failed_body": "卸载已经结束，但扫描残留时出错：{detail}",
+  "uninstall_scan_failed_body": "卸载已完成，但扫描残留时出错：{detail}",
   "uninstall_result_title_success": "卸载完成",
   "uninstall_result_body_success": "{app} 已卸载。",
   "uninstall_result_title_cancelled": "已取消卸载",
-  "uninstall_result_body_cancelled": "没有执行 {app} 的卸载。",
+  "uninstall_result_body_cancelled": "未执行 {app} 的卸载。",
   "uninstall_result_title_wait_cancelled": "已取消等待卸载",
-  "uninstall_result_body_wait_cancelled": "已进入等待 {app} 卸载程序退出的阶段，已取消等待。卸载程序可能仍在运行；unis 没有强制终止它，也不会回滚已经发生的更改。",
+  "uninstall_result_body_wait_cancelled": "已进入等待 {app} 卸载程序退出的阶段并取消等待。卸载程序可能仍在运行；unis 未强制终止该程序，也不会回滚已发生的更改。",
   "uninstall_result_title_reboot": "卸载完成，需要重启",
   "uninstall_result_body_reboot": "{app} 已卸载。请重启 Windows 以完成更改（退出码 {code}）。",
   "uninstall_result_body_reboot_short": "{app} 已卸载，重启 Windows 后更改才会完全生效。",
   "uninstall_result_title_timeout": "卸载等待超时",
-  "uninstall_result_body_timeout": "卸载程序可能仍在运行：{app}。请检查程序状态后再继续。",
+  "uninstall_result_body_timeout": "卸载程序可能仍在运行：{app}。请检查其状态后再继续。",
   "uninstall_result_title_failed": "卸载失败",
   "uninstall_result_body_failed": "{app} 的卸载失败（退出码 {code}）。",
   "uninstall_result_body_failed_unknown": "{app} 的卸载失败。",
@@ -250,14 +250,14 @@
   "receipt_state_still_present": "仍然存在",
   "receipt_state_unknown": "无法确认",
   "receipt_registration_removed": "已移除",
-  "receipt_registration_present": "仍已登记",
+  "receipt_registration_present": "仍有登记",
   "receipt_registration_unknown": "未知",
   "receipt_installation_removed": "已移除",
   "receipt_installation_present": "文件仍在",
   "receipt_installation_unknown": "未知",
-  "receipt_quarantined": "{count} 项已隔离到备份 {backup}，可以恢复。",
-  "receipt_no_cleanup": "unis 尚未隔离或删除任何残留。",
-  "receipt_permanent_deleted": "{count} 项已永久删除，无法恢复。",
+  "receipt_quarantined": "{count} 项已隔离到备份 {backup}，可还原。",
+  "receipt_no_cleanup": "unis 尚未隔离或删除任何残留项。",
+  "receipt_permanent_deleted": "{count} 项已永久删除，无法还原。",
   "receipt_vendor_irreversible": "应用卸载程序所做的更改不会由 unis 回滚。",
   "close": "关闭",
   "leftover_cleanup_action": "清理所选",
@@ -268,23 +268,23 @@
   "leftover_cleanup_done_title": "残留已清理",
   "leftover_cleanup_done_body": "已移入隔离区并创建备份 {backup}，共 {count} 项（{size}）。",
   "leftover_cleanup_done_body_skipped": "已移入隔离区并创建备份 {backup}，共 {count} 项（{size}）；另有 {skipped} 项在清理前已不存在。",
-  "leftover_cleanup_nothing_title": "没有需要清理的残留",
-  "leftover_cleanup_nothing_body": "卸载程序或其他程序可能已经移除了这些残留，未做任何更改，也没有创建备份。",
+  "leftover_cleanup_nothing_title": "无可清理的残留",
+  "leftover_cleanup_nothing_body": "这些残留可能已被卸载程序或其他程序移除。未做任何更改，也未创建备份。",
   "leftover_rescan_title": "正在重新扫描残留…",
   "leftover_rescan_body": "清理前正在确认哪些残留仍然存在。",
   "leftover_rescan_failed_title": "无法重新扫描残留",
-  "leftover_rescan_failed_body": "清理前重新扫描残留失败：{detail}",
+  "leftover_rescan_failed_body": "清理前重新扫描失败：{detail}",
   "leftover_rescan_failed_alert": "清理前无法重新扫描残留：{detail}。未做任何更改。",
   "leftover_refresh_action": "重新扫描",
   "leftover_refresh_tooltip": "重新扫描并刷新当前结果",
   "leftover_refreshing_title": "正在重新扫描残留…",
   "leftover_refreshing_body": "正在重新检查上次扫描以来可能发生的更改。",
-  "leftover_refresh_failed_alert": "无法重新扫描：{detail}。当前仍显示上次的结果。",
+  "leftover_refresh_failed_alert": "无法重新扫描：{detail}。当前仍显示上次结果。",
   "leftover_refresh_done_title": "残留预览已更新",
-  "leftover_refresh_done_body": "已重新扫描残留。仍存在的项目保留之前的选择。",
+  "leftover_refresh_done_body": "已重新扫描残留。仍存在的项目保留原有选择。",
   "leftover_cleanup_confirm_title": "确认清理残留",
   "leftover_cleanup_confirm_body": "将先备份选中的 {count} 项（约 {size}）到隔离区，再移出原位置。",
-  "leftover_cleanup_confirm_breakdown": "推荐清理 {recommended} 项 · 需要决定 {needs_decision} 项",
+  "leftover_cleanup_confirm_breakdown": "推荐清理 {recommended} 项 · 待确认 {needs_decision} 项",
   "leftover_cleanup_confirm_backup_hint": "清理后可在“备份”中还原这些内容。",
   "leftover_cleanup_confirm_action": "备份并清理",
   "leftover_cleanup_backup_option": "清理前备份所选项目（推荐）",
@@ -292,13 +292,13 @@
   "leftover_cleanup_permanent_warning": "被删除的文件、快捷方式和注册表项无法通过 unis 还原。",
   "leftover_cleanup_permanent_action": "不备份并永久删除",
   "leftover_cleanup_back": "返回预览",
-  "leftover_cleanup_more": "以及另外 {count} 项",
+  "leftover_cleanup_more": "另有 {count} 项",
   "leftover_cleaning_title": "正在备份并清理残留…",
-  "leftover_cleaning_body": "正在检查占用、创建隔离区备份并移出所选项目。",
+  "leftover_cleaning_body": "正在检查是否被占用、创建隔离区备份并移出所选项目。",
   "leftover_cleaning_permanent_title": "正在永久删除残留…",
-  "leftover_cleaning_permanent_body": "正在检查占用，然后不创建备份直接删除所选项目。",
+  "leftover_cleaning_permanent_body": "正在检查是否被占用，随后直接永久删除所选项目（不创建备份）。",
   "leftover_cleaning_stage_occupancy": "正在检查选中项是否被占用…",
-  "leftover_cleaning_stage_capturing": "正在将选中项移入隔离区…",
+  "leftover_cleaning_stage_capturing": "正在将所选项目移入隔离区…",
   "leftover_cleaning_stage_finalizing": "正在校验并写入备份清单…",
   "leftover_cleaning_stage_deleting": "正在永久删除所选项目…",
   "leftover_cleaning_progress_count": "已移入隔离区 {completed} / {total} 项",
@@ -307,22 +307,22 @@
   "leftover_cleaning_cancelling": "正在取消并还原已移动的项目…",
   "leftover_cleaning_cancelling_permanent": "将在当前项目完成后取消…",
   "leftover_cleanup_cancelled_title": "清理已取消",
-  "leftover_cleanup_cancelled_nothing_moved": "在移动任何项目之前取消了清理，文件与注册表均未改动，也没有生成备份。",
-  "leftover_cleanup_cancelled_rolled_back": "已处理 {completed} / {total} 项时取消。已移入隔离区的 {completed} 项已全部还原到原位置，其余项目未改动，未生成备份。",
+  "leftover_cleanup_cancelled_nothing_moved": "在移动任何项目前取消了清理。文件与注册表均未改动，也未生成备份。",
+  "leftover_cleanup_cancelled_rolled_back": "处理 {completed} / {total} 项后取消。已移入隔离区的 {completed} 项已全部还原至原位置，其余项目未改动，未生成备份。",
   "leftover_cleanup_cancelled_incomplete": "已处理 {completed} / {total} 项时取消，但有项目未能自动还原。暂存目录（.staging-*）已保留在隔离区，未还原的项目仍在其内，且尚未发布为备份。",
-  "leftover_cleanup_cancelled_permanent_nothing": "在删除任何项目之前取消了清理。文件与注册表均未改动。",
-  "leftover_cleanup_cancelled_permanent_partial": "已永久删除 {completed} / {total} 项时取消。已删除的内容无法还原，其余项目未改动。",
+  "leftover_cleanup_cancelled_permanent_nothing": "在删除任何项目前取消了清理。文件与注册表均未改动。",
+  "leftover_cleanup_cancelled_permanent_partial": "永久删除 {completed} / {total} 项后取消。已删除的内容无法还原，其余项目未改动。",
   "leftover_permanent_cleanup_done_title": "残留已永久删除",
   "leftover_permanent_cleanup_done_body": "已永久删除 {count} 项，未创建备份。",
-  "leftover_permanent_cleanup_done_body_skipped": "已永久删除 {count} 项，未创建备份；另有 {skipped} 项在选择后已不存在。",
+  "leftover_permanent_cleanup_done_body_skipped": "已永久删除 {count} 项，未创建备份；另有 {skipped} 项在清理前已不存在。",
   "backups": "备份",
   "backups_button_count": "备份 {count}",
   "backups_tooltip": "查看隔离区备份并还原",
   "backups_title": "隔离区备份",
   "backups_summary": "共 {count} 个备份，占用 {size}",
   "backups_loading": "正在读取备份…",
-  "backups_empty_title": "还没有备份",
-  "backups_empty_body": "清理残留时，unis 会先将其移入隔离区并自动创建备份。",
+  "backups_empty_title": "暂无备份",
+  "backups_empty_body": "清理残留时，unis 会先将所选项目移入隔离区并自动创建备份。",
   "backups_error": "无法读取备份：{detail}",
   "backups_retry": "重试",
   "backups_refresh": "刷新备份",
@@ -337,19 +337,19 @@
   "backup_preparing_title": "正在检查备份…",
   "backup_preparing_body": "正在校验备份内容并检查目标位置是否已存在。",
   "restore_confirm_title": "还原备份",
-  "restore_confirm_body": "将把 {count} 项内容还原到原位置。",
-  "restore_conflict_warning": "{count} 个目标已存在。勾选下方选项后才会覆盖它们。",
-  "restore_conflict_none": "没有目标冲突，可以安全还原。",
+  "restore_confirm_body": "将把 {count} 项内容还原至原位置。",
+  "restore_conflict_warning": "已有 {count} 个目标存在。需勾选下方选项才会覆盖。",
+  "restore_conflict_none": "无目标冲突，可安全还原。",
   "restore_conflict_badge": "已存在",
   "restore_overwrite": "覆盖已存在的目标",
   "restore_confirm_action": "开始还原",
   "restore_overwrite_action": "覆盖并还原",
   "back_to_backups": "返回备份列表",
   "restore_running_title": "正在还原备份…",
-  "restore_running_body": "请等待文件与注册表项恢复完成。",
+  "restore_running_body": "请等待文件与注册表项还原完成。",
   "restore_success_title": "还原完成",
   "restore_success_body": "已还原 {count} 项，覆盖 {overwritten} 项。",
-  "delete_backup_confirm_title": "删除备份？",
+  "delete_backup_confirm_title": "确认删除备份",
   "delete_backup_confirm_body": "将永久删除 {app} 的备份 {id}（{count} 项，{size}），删除后无法再还原。",
   "delete_backup_confirm_action": "永久删除",
   "delete_running_title": "正在删除备份…",
@@ -361,33 +361,33 @@
   "status_backups_summary": "备份：{count} 个 · {size}",
   "status_backups_loading": "备份：读取中…",
   "status_backups_error": "备份：读取失败",
-  "leftover_heading": "{app} 的残留预览",
+  "leftover_heading": "“{app}”残留预览",
   "leftover_heading_global": "本机残留预览",
-  "leftover_global_notice": "本次扫描根据不属于任何已安装程序的文件夹名称查找残留。所有项目均需确认，默认不勾选。",
-  "leftover_after_uninstall_notice": "应用卸载程序已退出。请检查为 {app} 找到的残留；unis 只清理你确认的项目。",
-  "leftover_summary": "推荐清理 {recommended} 项 · 需要决定 {needs_decision} 项 · 保持不动 {untouched} 项",
+  "leftover_global_notice": "本次扫描依据不属于任何已安装程序的文件夹名称查找残留。所有项目均须确认，默认不选中。",
+  "leftover_after_uninstall_notice": "应用卸载程序已退出。请检查为 {app} 找到的残留；unis 仅清理经确认的项目。",
+  "leftover_summary": "推荐清理 {recommended} 项 · 待确认 {needs_decision} 项 · 保持原状 {untouched} 项",
   "leftover_snapshot_compared": "与卸载前快照对比：移除 {removed} 项，新增 {added} 项，变更 {changed} 项",
   "leftover_selected_summary": "已选择 {count} 项，约 {size}",
   "leftover_reset_selection": "恢复默认选择",
-  "leftover_reset_selection_tooltip": "选中推荐清理项，并取消勾选需要决定的项目",
+  "leftover_reset_selection_tooltip": "选中推荐清理项，取消勾选待确认项目",
   "leftover_clear_selection": "清除选择",
   "leftover_section_recommended": "推荐清理",
-  "leftover_section_recommended_hint": "归属证据一致，且清理规则允许处理；默认选中。",
-  "leftover_section_needs_decision": "需要决定",
-  "leftover_section_needs_decision_hint": "归属仅依据名称匹配，或清理规则需要确认；默认不选。",
-  "leftover_section_untouched": "保持不动",
-  "leftover_section_untouched_hint": "系统保护或清理规则禁止移除这些项目，不能勾选。",
+  "leftover_section_recommended_hint": "归属依据一致，且清理规则允许处理；默认选中。",
+  "leftover_section_needs_decision": "待确认",
+  "leftover_section_needs_decision_hint": "归属仅依据名称匹配，或清理规则要求确认；默认不选中。",
+  "leftover_section_untouched": "保持原状",
+  "leftover_section_untouched_hint": "系统保护或清理规则禁止移除这些项目，无法选中。",
   "leftover_unidentified_app": "无法识别的程序",
   "leftover_app_meta": "{count} 项 · 约 {size}",
-  "leftover_evidence_summary": "归属证据：{evidence}",
+  "leftover_evidence_summary": "归属依据：{evidence}",
   "leftover_impact_summary": "可能影响：{impact}",
-  "leftover_item_evidence": "归属证据：{evidence} · 可能影响：{impact}",
+  "leftover_item_evidence": "归属依据：{evidence} · 可能影响：{impact}",
   "leftover_evidence_unknown": "归属未知",
   "leftover_evidence_name_match": "名称匹配",
   "leftover_evidence_registered_install_location": "注册表记录的安装目录",
   "leftover_evidence_registered_uninstall_entry": "注册表记录的卸载项",
   "leftover_evidence_verified_association": "已验证的关联",
-  "leftover_evidence_user_confirmed": "已由你确认",
+  "leftover_evidence_user_confirmed": "已确认",
   "leftover_impact_install_files": "移除安装目录中遗留的文件",
   "leftover_impact_application_data": "删除此处保存的应用数据与设置",
   "leftover_impact_shortcut": "只移除快捷方式，不移除指向的目标",
@@ -400,8 +400,8 @@
   "leftover_impact_scheduled_task": "移除计划任务定义",
   "leftover_impact_protected": "unis 不会移除",
   "leftover_checkbox_label": "选择 {target}",
-  "leftover_empty_title": "没有发现残留项",
-  "leftover_empty_body": "没有发现残留的文件、注册表项或其他系统集成项。",
+  "leftover_empty_title": "未发现残留项",
+  "leftover_empty_body": "未发现残留的文件、注册表项或其他系统集成项。",
   "leftover_source_install_location": "安装目录",
   "leftover_source_application_data": "应用数据",
   "leftover_source_shortcut": "快捷方式",
@@ -422,11 +422,11 @@
   "leftover_reason_owned_service": "该程序创建的服务",
   "leftover_reason_owned_startup_entry": "该程序的启动项",
   "leftover_reason_owned_scheduled_task": "该程序的计划任务",
-  "leftover_reason_user_confirmed": "已由你确认",
-  "leftover_reason_name_match_requires_review": "仅按名称匹配，需要确认",
+  "leftover_reason_user_confirmed": "已确认",
+  "leftover_reason_name_match_requires_review": "仅按名称匹配，需确认",
   "leftover_reason_ownership_unknown": "无法确认归属",
   "leftover_reason_path_not_observed": "未观察到路径状态",
-  "leftover_reason_outside_allowed_roots": "不在白名单目录内",
+  "leftover_reason_outside_allowed_roots": "不在允许目录内",
   "leftover_reason_source_target_mismatch": "来源与目标类型不匹配",
   "leftover_reason_not_a_shortcut": "不是有效的快捷方式",
   "leftover_reason_protected_root": "受保护的根目录",
@@ -438,24 +438,24 @@
   "leftover_reason_invalid_path": "路径无效",
   "leftover_reason_invalid_registry_path": "注册表路径无效",
   "leftover_reason_protected_registry_root": "受保护的注册表根",
-  "leftover_reason_registry_scope_not_allowed": "注册表范围不在允许清单内",
+  "leftover_reason_registry_scope_not_allowed": "注册表范围不在允许范围内",
   "leftover_reason_invalid_startup_value_name": "启动项名称无效"
   ,"page_history": "历史"
   ,"page_cleanup": "清理"
   ,"history_title": "操作历史"
-  ,"history_intro": "本机卸载、残留清理和恢复操作的时间线，仅保存在这台设备上。"
-  ,"history_loading": "正在加载历史…"
-  ,"history_error": "无法加载历史：{detail}"
+  ,"history_intro": "本机卸载、残留清理与还原操作的时间线，仅保存在本机。"
+  ,"history_loading": "正在读取历史…"
+  ,"history_error": "无法读取历史：{detail}"
   ,"history_retry": "重试"
   ,"history_refresh": "刷新历史"
   ,"history_empty_title": "暂无操作记录"
-  ,"history_empty_body": "卸载、残留清理和恢复操作会记录在这里，方便你查看处理结果并恢复清理内容。"
+  ,"history_empty_body": "卸载、残留清理与还原操作会记录在此，可查看处理结果并还原清理内容。"
   ,"history_save_error": "上一次操作未能写入历史：{detail}"
-  ,"history_reboot_pending": "有 {count} 个卸载正在等待重启，unis 下次启动时会重新检查。"
+  ,"history_reboot_pending": "有 {count} 个卸载正在等待重启，unis 将在下次启动时重新检查。"
   ,"history_rechecked_at": "复查于 {time}"
   ,"history_kind_uninstall": "卸载"
   ,"history_kind_cleanup": "残留清理"
-  ,"history_kind_restore": "恢复"
+  ,"history_kind_restore": "还原"
   ,"history_status_removed": "已确认移除"
   ,"history_status_reboot_pending": "等待重启"
   ,"history_status_still_present": "仍然存在"
@@ -481,37 +481,37 @@
   ,"history_cleanup_permanent_skipped_detail": "已永久删除 {count} 项；另有 {skipped} 项已不存在。"
   ,"history_cleanup_cancelled_rolled_back": "已取消，已完成的更改已回滚。"
   ,"history_cleanup_cancelled_incomplete": "在完成前取消，可能仍有部分更改保留。"
-  ,"history_restore_detail": "已从备份 {id} 恢复 {count} 项，其中覆盖 {overwritten} 项。"
-  ,"history_restore_selected_detail": "已从备份 {id} 恢复选中的 {selected} 项，其中覆盖 {overwritten} 项。"
-  ,"history_restore_action": "恢复…"
-  ,"history_restore_tooltip": "查看并恢复本次清理中的部分或全部项目"
-  ,"restore_select_hint": "选择要恢复的项目。"
+  ,"history_restore_detail": "已从备份 {id} 还原 {count} 项，其中覆盖 {overwritten} 项。"
+  ,"history_restore_selected_detail": "已从备份 {id} 还原选中的 {selected} 项，其中覆盖 {overwritten} 项。"
+  ,"history_restore_action": "还原…"
+  ,"history_restore_tooltip": "查看并还原本次清理中的部分或全部项目"
+  ,"restore_select_hint": "选择要还原的项目。"
   ,"owner_action": "定位程序"
-  ,"owner_action_tooltip": "拾取屏幕窗口、拖入快捷方式或输入路径来定位所属程序并扫描关联项 (Ctrl+L)"
+  ,"owner_action_tooltip": "拾取窗口、拖入快捷方式或输入路径，定位所属程序并扫描关联项 (Ctrl+L)"
   ,"owner_dialog_title": "定位程序或弹窗"
-  ,"owner_dialog_body": "拾取屏幕上的任意弹窗或窗口、拖入快捷方式 (.lnk) 或程序，查看归属并扫描全部关联项。"
+  ,"owner_dialog_body": "拾取屏幕上的任意窗口或弹窗，拖入快捷方式 (.lnk) 或程序，查看归属并扫描全部关联项。"
   ,"owner_path_label": "文件、快捷方式 (.lnk) 或文件夹路径"
   ,"owner_path_placeholder": "C:\\Users\\Contoso\\Desktop\\App.lnk 或 C:\\Program Files\\Contoso\\app.exe"
   ,"owner_empty_error": "请输入文件、快捷方式或文件夹路径。"
   ,"owner_path_action": "分析"
   ,"owner_busy": "正在分析…"
   ,"owner_pick_window_action": "拾取屏幕窗口"
-  ,"owner_pick_window_hint": "暂时最小化本窗口，用十字准星点击桌面任意弹窗或程序即可识别来源，不会触发弹窗本身。"
-  ,"owner_pick_window_tooltip": "用十字准星拾取桌面任意窗口或烦人弹窗"
+  ,"owner_pick_window_hint": "本窗口会暂时最小化。使用十字准星点击桌面上的任意窗口或弹窗即可识别来源，不会触发该窗口。"
+  ,"owner_pick_window_tooltip": "使用十字准星拾取桌面上的任意窗口或弹窗"
   ,"owner_picker_hud_hint": "左键单击拾取 · 右键或 Esc 取消"
   ,"owner_picker_hud_untitled": "无标题弹窗"
   ,"owner_picker_hud_move": "将十字准星移动到任意窗口或弹窗上"
   ,"owner_drop_zone_title": "拖入桌面快捷方式 (.lnk)、程序 (.exe) 或文件夹"
-  ,"owner_drop_zone_hint": "也可直接拖到主窗口任意位置，自动解析目标并查看归属与关联内容。"
+  ,"owner_drop_zone_hint": "也可直接拖入主窗口任意位置，系统将解析目标并显示归属与关联内容。"
   ,"owner_drop_overlay_title": "松开以识别目标并分析关联内容"
   ,"owner_drop_overlay_body": "支持桌面快捷方式 (.lnk)、可执行文件 (.exe) 或程序文件夹。"
-  ,"owner_drop_busy_notice": "当前任务进行中，完成后再拖入分析。"
-  ,"owner_drop_multi_notice": "一次拖入了 {count} 个项目，当前仅检查首个目标。"
-  ,"owner_windows_title": "打开的窗口（键盘备选）"
-  ,"owner_windows_hint": "选择一个窗口来识别它所属的应用，包括无标题弹窗。不会对该窗口做任何改动。"
+  ,"owner_drop_busy_notice": "当前有任务正在运行，请等待完成后再拖入分析。"
+  ,"owner_drop_multi_notice": "已拖入 {count} 个项目，当前仅检查首个目标。"
+  ,"owner_windows_title": "已打开的窗口（键盘操作）"
+  ,"owner_windows_hint": "选择一个窗口以识别其所属应用（包括无标题弹窗）。不会对该窗口做任何改动。"
   ,"owner_windows_loading": "正在查找打开的窗口…"
   ,"owner_windows_error": "无法列出打开的窗口：{detail}"
-  ,"owner_windows_empty": "没有其他可见窗口处于打开状态。"
+  ,"owner_windows_empty": "当前没有其他可见窗口。"
   ,"owner_window_item": "{title} — {process}"
   ,"owner_window_untitled": "无标题弹窗"
   ,"owner_window_filter_placeholder": "按窗口标题、类名或进程名筛选…"
@@ -532,27 +532,27 @@
   ,"owner_result_parent": "父进程：{detail}"
   ,"owner_result_access_limited": "目标进程权限较高，无法读取可执行路径（PID {pid}）。"
   ,"owner_result_system_host_title": "受保护的 Windows 系统宿主"
-  ,"owner_result_system_host": "这是 Windows 系统宿主进程或受保护系统目录。unis 仅提供只读溯源，不允许对其发起清理扫描。"
+  ,"owner_result_system_host": "这是 Windows 系统宿主进程或受保护的系统目录。unis 仅提供只读溯源，不允许对其发起清理扫描。"
   ,"owner_reveal_action": "打开文件所在位置"
   ,"owner_reveal_tooltip": "在资源管理器中定位该文件或文件夹"
   ,"owner_reveal_failed": "无法打开文件所在位置：{detail}"
   ,"owner_scan_associations_action": "扫描所有关联项"
-  ,"owner_scan_associations_tooltip": "只读扫描该目标关联的目录、快捷方式、自启项、服务与计划任务"
-  ,"owner_scan_associations_heading": "深度关联扫描"
-  ,"owner_scan_associations_body": "基于目标路径、快捷方式与程序信息，只读扫描所有关联目录、快捷方式、启动项、服务与计划任务（结果均需确认，默认勾选备份）。"
+  ,"owner_scan_associations_tooltip": "只读扫描与该目标关联的目录、快捷方式、启动项、服务与计划任务"
+  ,"owner_scan_associations_heading": "关联项扫描"
+  ,"owner_scan_associations_body": "根据目标路径、快捷方式与程序信息，只读扫描关联的目录、快捷方式、启动项、服务与计划任务。所有结果均须确认，默认启用备份。"
   ,"owner_scan_associations_running": "正在扫描关联项…"
   ,"owner_pick_again": "重新拾取窗口"
-  ,"owner_matches_heading": "可能的所有者"
+  ,"owner_matches_heading": "可能的所属程序"
   ,"owner_match_evidence": "{evidence}：{detail}"
-  ,"owner_no_matches": "没有已安装应用与此项目匹配。"
-  ,"owner_no_matches_body": "它可能是绿色程序、无卸载项弹窗，或已卸载应用遗留的孤立项。"
+  ,"owner_no_matches": "没有已安装程序与此项目匹配。"
+  ,"owner_no_matches_body": "它可能是便携程序、没有卸载记录的窗口程序，或已卸载程序遗留的孤立项。"
   ,"owner_uninstall_action": "卸载…"
   ,"owner_uninstall_tooltip": "打开 {app} 的卸载流程"
   ,"owner_orphan_heading": "孤立候选"
-  ,"owner_orphan_body": "没有已安装应用拥有此项目。要按名称“{name}”复查残留吗？"
-  ,"owner_orphan_body_uncertain": "如果以上可能的所有者都不正确，要按名称“{name}”复查残留吗？"
+  ,"owner_orphan_body": "没有已安装程序与此项目关联。是否按名称“{name}”复查残留？"
+  ,"owner_orphan_body_uncertain": "如果以上可能的所属程序均不正确，是否按名称“{name}”复查残留？"
   ,"owner_orphan_action": "将“{name}”作为孤立项复查"
-  ,"owner_orphan_tooltip": "按精确名称 {name} 扫描残留"
+  ,"owner_orphan_tooltip": "按完整名称 {name} 扫描残留"
   ,"owner_back": "返回"
   ,"source_appx": "商店 / MSIX"
   ,"appx_settings_managed": "在 Windows 设置中管理"
@@ -566,7 +566,7 @@
   ,"settings_cat_appearance": "外观"
   ,"settings_cat_appearance_hint": "主题模式、强调色、基础色调、窗口质感与动效级别。"
   ,"settings_cat_uninstall": "卸载与清理"
-  ,"settings_cat_uninstall_hint": "卸载超时、残留扫描默认项、隔离备份、智能提示与忽略列表。"
+  ,"settings_cat_uninstall_hint": "卸载超时、残留扫描默认项、隔离备份、分析提示与忽略列表。"
   ,"settings_cat_safety": "安全"
   ,"settings_cat_safety_hint": "高风险操作显式解锁、Windows 集成与便携软件目录。"
   ,"settings_cat_updates": "诊断"
@@ -575,10 +575,10 @@
   ,"settings_cat_about_hint": "版本信息、应用更新、更新日志、开源许可证与移除 unis。"
   ,"settings_group_general_startup": "语言与启动"
   ,"settings_group_general_layout": "窗口与列表布局"
-  ,"settings_group_general_shortcuts": "快捷键速查"
-  ,"settings_startup_page": "启动默认页面"
-  ,"settings_startup_page_hint": "选择打开 unis 时默认显示的标签页。"
-  ,"settings_remember_window": "记忆窗口大小与位置"
+  ,"settings_group_general_shortcuts": "键盘快捷键"
+  ,"settings_startup_page": "默认启动页面"
+  ,"settings_startup_page_hint": "选择启动 unis 时默认显示的标签页。"
+  ,"settings_remember_window": "记住窗口大小与位置"
   ,"settings_remember_window_hint": "下次启动时恢复上次的窗口位置、尺寸与最大化状态。"
   ,"settings_reset_window": "重置窗口位置"
   ,"settings_single_instance": "仅保留单个窗口实例"
@@ -589,77 +589,77 @@
   ,"settings_details_width_hint": "调整详情栏占用的水平空间。"
   ,"settings_details_compact": "紧凑"
   ,"settings_details_standard": "标准"
-  ,"settings_details_wide": "宽阔"
+  ,"settings_details_wide": "宽"
   ,"settings_visible_columns": "显示列"
   ,"settings_visible_columns_hint": "选择在“名称”之外显示哪些可选列。"
   ,"settings_group_uninstall_flow": "卸载行为"
-  ,"settings_confirm_delete": "按 Delete 键卸载前弹出确认"
-  ,"settings_confirm_delete_hint": "按下 Delete 键时始终先展示卸载确认对话框。"
+  ,"settings_confirm_delete": "按 Delete 键卸载前确认"
+  ,"settings_confirm_delete_hint": "按下 Delete 键时始终先显示卸载确认对话框。"
   ,"settings_auto_scan": "卸载完成后自动扫描残留"
-  ,"settings_auto_scan_hint": "原程序卸载成功退出后，自动发起只读残留扫描供审核。"
+  ,"settings_auto_scan_hint": "应用卸载程序成功退出后，自动发起只读残留扫描并等待确认。"
   ,"settings_timeout": "默认卸载等待超时"
-  ,"settings_timeout_hint": "等待原程序卸载器退出的最长时间。"
+  ,"settings_timeout_hint": "等待应用卸载程序退出的最长时间。"
   ,"settings_timeout_minutes": "{minutes} 分钟"
   ,"settings_group_backup_defaults": "备份与隔离区"
   ,"settings_default_backup": "清理残留前默认创建备份"
   ,"settings_default_backup_hint": "在清理确认对话框中默认勾选隔离备份，便于事后还原。"
-  ,"settings_backup_retention": "旧备份清理提醒"
-  ,"settings_backup_retention_hint": "对超过该天数的隔离区备份给出温和提醒。"
+  ,"settings_backup_retention": "旧备份提醒"
+  ,"settings_backup_retention_hint": "对超过指定天数的隔离区备份给出提醒。"
   ,"settings_backup_retention_days": "{days} 天"
   ,"settings_backup_warn_mb": "隔离区容量提醒"
   ,"settings_backup_warn_mb_hint": "隔离区总占用超过该阈值时提示检查旧备份。"
   ,"settings_option_off": "关闭"
-  ,"settings_group_intelligence": "只读智能分析与提示"
-  ,"settings_bg_sizing": "后台估算真实安装目录体积"
-  ,"settings_bg_sizing_hint": "注册表缺失大小时，在后台有界估算真实磁盘占用。"
-  ,"settings_silent_hints": "安装器静默参数建议"
-  ,"settings_silent_hints_hint": "只读识别常见安装框架（NSIS/Inno 等），以显式可选项给出静默参数提示。"
-  ,"settings_semantic_hints": "残留语义分类提示"
+  ,"settings_group_intelligence": "只读分析与提示"
+  ,"settings_bg_sizing": "后台估算安装目录实际体积"
+  ,"settings_bg_sizing_hint": "注册表未提供大小时，在后台以有界方式估算实际磁盘占用。"
+  ,"settings_silent_hints": "安装程序静默参数建议"
+  ,"settings_silent_hints_hint": "只读识别常见安装框架（NSIS、Inno 等），以可选方式给出静默参数提示。"
+  ,"settings_semantic_hints": "残留分类提示"
   ,"settings_semantic_hints_hint": "依据路径特征区分疑似用户数据/存档与缓存/日志，不读取文件内容。"
   ,"settings_reappearance_alerts": "已卸载程序重现提醒"
   ,"settings_reappearance_alerts_hint": "启动时对比本地历史，标出曾经确认卸载后又重新出现的程序。"
-  ,"settings_cohort_hints": "同批安装捆绑提示"
-  ,"settings_cohort_hints_hint": "标出同一发布者在相近时间安装的相关程序，方便连带复查。"
+  ,"settings_cohort_hints": "同批安装关联提示"
+  ,"settings_cohort_hints_hint": "标出同一发布者在相近时间安装的相关程序，便于一并复查。"
   ,"settings_group_exclusions": "忽略列表与自定义规则"
   ,"settings_exclusions_title": "已忽略的残留目标"
-  ,"settings_exclusions_hint": "你手动忽略的路径、注册表项或程序标识不会在后续扫描中反复出现。"
+  ,"settings_exclusions_hint": "手动忽略的路径、注册表项或程序标识不会在后续扫描中反复出现。"
   ,"settings_exclusions_empty": "尚未添加任何忽略项。"
   ,"settings_exclusions_count": "共 {count} 个忽略项"
   ,"settings_exclusions_clear": "清空全部忽略项"
   ,"settings_custom_rules": "自定义规则文件"
   ,"settings_custom_rules_hint": "可选 JSON 规则文件，用于扩展残留匹配而无需修改代码。"
   ,"settings_custom_rules_default": "默认（%APPDATA%\\unis\\rules.json）"
-  ,"settings_safety_floor_title": "核心系统结构防线始终生效"
-  ,"settings_safety_floor_body": "盘符根目录、Windows、System32、Program Files 根目录、用户目录根以及符号链接/联接点目标始终禁止删除且不可关闭。下方开关仅用于显式解锁高风险目标，并在执行前展示醒目危险确认。"
-  ,"settings_group_high_risk": "高风险显式解锁（默认关闭）"
+  ,"settings_safety_floor_title": "核心系统保护始终生效"
+  ,"settings_safety_floor_body": "盘符根目录、Windows、System32、Program Files 根目录、用户配置文件根目录以及符号链接、联接点目标始终禁止删除，且无法关闭此保护。下方开关仅用于显式解锁高风险目标，并在执行前显示危险确认。"
+  ,"settings_group_high_risk": "高风险操作解锁（默认关闭）"
   ,"settings_hr_system_components": "允许卸载系统组件"
-  ,"settings_hr_system_components_hint": "为标记为系统组件的条目开放卸载与强制清理入口（带醒目警告）。"
-  ,"settings_hr_non_allowlisted": "允许清理非白名单自定义路径"
-  ,"settings_hr_non_allowlisted_hint": "允许审核并清理位于标准程序目录之外的自定义安装目录（仍默认先备份）。"
+  ,"settings_hr_system_components_hint": "为标记为系统组件的条目开放卸载与强制清理入口（附带危险警告）。"
+  ,"settings_hr_non_allowlisted": "允许清理允许范围外的自定义路径"
+  ,"settings_hr_non_allowlisted_hint": "允许确认并清理位于标准程序目录之外的自定义安装目录（仍默认先备份）。"
   ,"settings_hr_process_term": "允许终止占用文件的进程"
-  ,"settings_hr_process_term_hint": "文件被占用时，允许在逐项确认后结束非内核占用进程（高危进程会重点提示）。"
+  ,"settings_hr_process_term_hint": "文件被占用时，允许在逐项确认后终止非内核占用进程（高风险进程会重点提示）。"
   ,"settings_hr_appx_removal": "允许应用内卸载商店 / MSIX 应用"
-  ,"settings_hr_appx_removal_hint": "启用精确包名校验的应用内卸载流程，而非跳转至 Windows 设置。"
-  ,"settings_group_integration": "Windows 系统集成（可选、可完整撤销）"
+  ,"settings_hr_appx_removal_hint": "启用带精确包名校验的应用内卸载流程，而非跳转至 Windows 设置。"
+  ,"settings_group_integration": "Windows 系统集成（可选，可完整撤销）"
   ,"settings_cli_path": "将 unis CLI 加入当前用户 PATH"
   ,"settings_cli_path_hint": "无需管理员权限，即可在终端中直接运行 unis 命令。"
   ,"settings_explorer_menu": "在资源管理器右键菜单添加“用 unis 定位”"
   ,"settings_explorer_menu_hint": "为文件、快捷方式和文件夹注册当前用户右键项；关闭或自卸载时完整撤销。"
   ,"settings_group_portable": "便携软件目录"
-  ,"settings_portable_roots": "已登记的绿色 / 便携软件目录"
-  ,"settings_portable_roots_hint": "扫描这些目录中的顶层便携程序，同时严格保护父级容器目录本身。"
+  ,"settings_portable_roots": "已登记的便携软件目录"
+  ,"settings_portable_roots_hint": "扫描这些目录中的顶层便携程序，同时保护父级容器目录本身。"
   ,"settings_portable_empty": "尚未登记便携软件目录。"
   ,"settings_portable_placeholder": "输入便携软件所在文件夹的完整路径"
   ,"settings_portable_add": "添加目录"
   ,"settings_portable_add_failed": "无法登记该目录：{detail}"
   ,"settings_group_updates": "应用更新"
   ,"settings_update_auto": "自动检查更新"
-  ,"settings_update_auto_hint": "定期向 GitHub Releases 检查新版本，所有下载均经密码学验签。"
+  ,"settings_update_auto_hint": "定期向 GitHub Releases 检查新版本，所有下载均经过密码学签名验证。"
   ,"settings_update_channel": "更新通道"
-  ,"settings_update_channel_hint": "稳定版仅接收正式发布；RC 与 Nightly 接收预发布版本。"
+  ,"settings_update_channel_hint": "稳定版仅接收正式版本；RC 与 Nightly 通道接收预发布版本。"
   ,"settings_channel_stable": "稳定版"
-  ,"settings_channel_rc": "候选版 (RC)"
-  ,"settings_channel_nightly": "每夜构建"
+  ,"settings_channel_rc": "候选版（RC）"
+  ,"settings_channel_nightly": "Nightly 版本"
   ,"settings_group_diagnostics": "诊断与图形"
   ,"settings_log_level": "本地诊断日志级别"
   ,"settings_log_level_hint": "控制本地轮转日志的详细程度；日志仅存于本机，不会自动上传。"
@@ -671,41 +671,41 @@
   ,"settings_redact_reports_hint": "复制或保存报告前，自动替换账户名、计算机名与用户目录路径。"
   ,"settings_force_warp": "强制使用软件渲染（WARP）"
   ,"settings_force_warp_hint": "若显卡驱动导致画面异常，可在下次重启时改用 CPU 渲染。"
-  ,"settings_about_tagline": "开源 Windows 卸载工具 · Rust + GPUI · 零遥测、无广告。"
+  ,"settings_about_tagline": "开源 Windows 卸载工具 · Rust + GPUI · 无遥测、无广告。"
   ,"settings_about_version": "版本 {version}"
   ,"settings_about_channel": "通道：{channel} · {arch}"
   ,"settings_about_license": "许可证：AGPL-3.0-only"
   ,"settings_about_official": "官方发布：{url}"
-  ,"settings_about_trust_note": "请仅从 github.com/MoeexT/unis/releases 下载并核对 SHA-256 校验值。unis 启动时绝不会主动索取管理员权限。"
-  ,"settings_about_whats_new": "更新内容（Changelog）"
+  ,"settings_about_trust_note": "请仅从 github.com/MoeexT/unis/releases 下载，并核对 SHA-256 校验值。unis 启动时不会主动请求管理员权限。"
+  ,"settings_about_whats_new": "更新日志"
   ,"settings_about_whats_new_hint": "查看每个版本的更新说明与变更记录。"
-  ,"settings_about_licenses": "开源协议与第三方许可声明"
+  ,"settings_about_licenses": "开源许可证与第三方声明"
   ,"settings_about_licenses_hint": "查看 AGPL-3.0 许可证与第三方组件许可声明。"
   ,"settings_about_remove_group": "移除 unis"
-  ,"settings_about_remove_title": "从此电脑移除 unis"
-  ,"settings_about_remove_hint": "清理 unis 的设置、缓存、日志与操作历史（或启动卸载程序），隔离区备份会被保留。"
+  ,"settings_about_remove_title": "从本机移除 unis"
+  ,"settings_about_remove_hint": "清理 unis 的设置、缓存、日志与操作历史（或启动卸载程序），隔离区备份将保留。"
   ,"settings_about_remove_action": "卸载 unis…"
-  ,"self_uninstall_confirm_title": "要从此电脑移除 unis 吗？"
-  ,"self_uninstall_confirm_installed": "unis 将启动安装程序的卸载向导，移除程序文件、快捷方式、设置、缓存、日志与历史记录。隔离区备份会保留。"
-  ,"self_uninstall_confirm_portable": "便携版将清理 unis 的设置、缓存、日志与历史记录，随后你可以手动删除可执行文件。隔离区备份会保留。"
+  ,"self_uninstall_confirm_title": "确认从本机移除 unis"
+  ,"self_uninstall_confirm_installed": "unis 将启动卸载向导，移除程序文件、快捷方式、设置、缓存、日志与历史记录。隔离区备份将保留。"
+  ,"self_uninstall_confirm_portable": "便携版将清理 unis 的设置、缓存、日志与历史记录，随后可手动删除可执行文件。隔离区备份将保留。"
   ,"self_uninstall_confirm_action": "移除 unis"
   ,"self_uninstall_done_title": "已移除 unis 数据"
-  ,"self_uninstall_done_installed": "已启动 unis 卸载程序，隔离区备份将继续保留。"
-  ,"self_uninstall_done_portable": "已清理 unis 的设置、缓存、日志与历史记录，隔离区备份已保留；你现在可以关闭程序并删除可执行文件。"
+  ,"self_uninstall_done_installed": "已启动 unis 卸载程序，隔离区备份将保留。"
+  ,"self_uninstall_done_portable": "已清理 unis 的设置、缓存、日志与历史记录，隔离区备份已保留；现在可以关闭程序并删除可执行文件。"
   ,"self_uninstall_failed_title": "无法移除 unis"
   ,"self_uninstall_failed_body": "自卸载失败：{detail}"
   ,"shortcuts_search": "聚焦搜索框"
-  ,"shortcuts_locator": "定位程序 / 弹窗"
+  ,"shortcuts_locator": "定位程序或弹窗"
   ,"shortcuts_uninstall": "卸载选中程序"
   ,"shortcuts_switch_tabs": "切换顶部页面"
   ,"shortcuts_cycle_tabs": "下一个 / 上一个页面"
-  ,"shortcuts_close": "关闭对话框 / 收起任务栏"
-  ,"shortcuts_subtitle": "常用操作的键盘入口"
+  ,"shortcuts_close": "关闭对话框 / 收起任务视图"
+  ,"shortcuts_subtitle": "常用操作的键盘快捷方式"
   ,"shortcuts_group_app": "应用操作"
   ,"shortcuts_group_navigation": "导航与窗口"
-  ,"settings_no_matches": "没有匹配的设置项。"
+  ,"settings_no_matches": "未找到匹配的设置项。"
   ,"filter_all": "全部"
-  ,"filter_large": "大型 (≥100 MB)"
+  ,"filter_large": "大型（≥100 MB）"
   ,"filter_recent": "最近 30 天"
   ,"filter_msi": "MSI"
   ,"filter_exe": "EXE"
@@ -719,7 +719,7 @@
   ,"export_failed_body": "无法导出程序列表：{detail}"
   ,"toggle_details_pane": "显示/隐藏详情面板"
   ,"shortcuts_title": "键盘快捷键"
-  ,"shortcuts_tooltip": "键盘快捷键 (F1)"
+  ,"shortcuts_tooltip": "键盘快捷键（F1）"
   ,"shortcuts_help": "查看键盘快捷键"
   ,"details_open_folder": "打开目录"
   ,"details_open_regedit": "注册表"
@@ -737,11 +737,11 @@
   ,"regedit_failed_title": "无法打开注册表编辑器"
   ,"regedit_failed_body": "打开注册表编辑器失败：{detail}"
   ,"integration_failed_title": "无法更新 Windows 集成设置"
-  ,"integration_failed_body": "应用系统集成选项失败：{detail}"
+  ,"integration_failed_body": "应用 Windows 集成选项失败：{detail}"
   ,"task_cancel_effect_not_cancellable": "该操作正在执行关键文件变更，无法中途中断，请等待完成。"
   ,"backups_retention_notice_title": "建议整理隔离区备份"
   ,"backups_retention_notice_old": "有 {count} 份备份已超过 {days} 天，请检查并清理不再需要的备份。"
-  ,"backups_retention_notice_size": "隔离区备份共占用 {size}，已超过你设置的 {limit} MB 提醒阈值。"
+  ,"backups_retention_notice_size": "隔离区备份共占用 {size}，已超过设置的 {limit} MB 提醒阈值。"
   ,"semantic_user_data": "用户数据 / 存档"
   ,"semantic_config": "配置"
   ,"semantic_cache": "缓存 / 临时"
@@ -750,41 +750,41 @@
   ,"sig_untrusted": "签名不受信任"
   ,"sig_unsigned": "未签名"
   ,"details_modify_action": "修改 / 修复"
-  ,"details_force_remove": "引导强力移除…"
+  ,"details_force_remove": "引导式强制移除…"
   ,"details_broken_banner": "此条目可能已损坏（卸载程序或安装目录缺失）。"
-  ,"details_footprint_title": "磁盘占用拆解"
-  ,"details_footprint_program": "程序本体"
+  ,"details_footprint_title": "磁盘占用明细"
+  ,"details_footprint_program": "程序文件"
   ,"details_footprint_userdata": "用户数据"
   ,"details_footprint_cache": "缓存与日志"
   ,"details_cohort_title": "同期安装关联"
   ,"details_cohort_queue": "加入队列"
-  ,"details_silent_hint": "推断静默参数（{engine}）：{args}"
-  ,"reappearance_banner_title": "曾卸载的程序再次出现"
-  ,"reappearance_banner_body": "“{app}”此前已确认卸载，目前重新出现在已安装列表中。"
+  ,"details_silent_hint": "推断的静默参数（{engine}）：{args}"
+  ,"reappearance_banner_title": "已卸载程序再次出现"
+  ,"reappearance_banner_body": "“{app}”此前已确认卸载，现重新出现在已安装程序列表中。"
   ,"reappearance_dismiss": "忽略"
-  ,"batch_queue_summary": "已排队 {count} 项程序等待顺序卸载"
+  ,"batch_queue_summary": "已将 {count} 个程序加入批量卸载队列"
   ,"batch_queue_start": "开始批量卸载"
   ,"batch_queue_clear": "清空队列"
   ,"batch_queue_done_title": "批量卸载完成"
-  ,"batch_queue_done_body": "已顺序处理 {completed} / {total} 项排队程序。"
+  ,"batch_queue_done_body": "已依次处理 {completed} / {total} 个排队程序。"
   ,"ctx_add_batch": "加入批量卸载队列"
-  ,"appx_remove_action": "应用内移除包…"
-  ,"appx_remove_confirm_title": "要移除此商店 / MSIX 应用吗？"
-  ,"appx_remove_confirm_body": "unis 将为当前 Windows 用户移除 {full_name}。该应用数据默认会一并删除，且执行过程中无法中途取消。"
-  ,"appx_remove_system_warning": "这是系统签名包，强行移除可能导致 Windows 内置功能异常。"
+  ,"appx_remove_action": "移除应用包…"
+  ,"appx_remove_confirm_title": "确认移除商店 / MSIX 应用"
+  ,"appx_remove_confirm_body": "unis 将为当前 Windows 用户移除 {full_name}。该应用的数据默认一并删除，且执行过程中无法取消。"
+  ,"appx_remove_system_warning": "这是系统签名包，强制移除可能导致 Windows 内置功能异常。"
   ,"appx_remove_running_title": "正在移除 {app}"
   ,"appx_remove_done_title": "商店应用已移除"
   ,"appx_remove_done_body": "“{app}”移除完成（验证状态：{state}）。"
   ,"appx_remove_failed_title": "无法移除商店应用"
-  ,"force_remove_title": "“{app}”引导强力移除"
-  ,"force_remove_body": "请核对以下注册表项与安装目录目标。高风险路径绝不默认勾选，Windows 系统根目录始终无条件拦截。"
+  ,"force_remove_title": "“{app}”引导式强制移除"
+  ,"force_remove_body": "请核对以下注册表项与安装目录目标。高风险路径默认不选中，Windows 系统根目录始终无条件拦截。"
   ,"force_remove_system_locked": "系统组件卸载当前已锁定，请先在“设置 → 安全”中显式解锁。"
-  ,"force_remove_scan_action": "审核关联残留…"
+  ,"force_remove_scan_action": "检查关联残留…"
   ,"permission_denied_title": "需要管理员权限"
-  ,"permission_denied_body": "执行“{operation}”时被 Windows 拒绝访问，请以管理员权限重试或前往 Windows 设置管理。"
+  ,"permission_denied_body": "执行“{operation}”时被 Windows 拒绝访问。请以管理员权限重试，或在 Windows 设置中管理。"
   ,"permission_denied_open_settings": "打开 Windows 设置"
-  ,"settings_diag_report_title": "报告问题（本地脱敏诊断包）"
-  ,"settings_diag_report_hint": "生成经过脱敏的本地诊断报告，你可以先完整预览内容，再复制、保存或附在 GitHub Issue 中。"
+  ,"settings_diag_report_title": "问题报告（本地脱敏诊断）"
+  ,"settings_diag_report_hint": "生成经过脱敏的本地诊断报告，可先完整预览，再复制、保存或附加至 GitHub Issue。"
   ,"settings_diag_generate": "生成诊断报告"
   ,"settings_diag_copy": "复制报告"
   ,"settings_diag_save": "保存报告"
@@ -795,46 +795,46 @@
   ,"settings_diag_issue_hint": "预填 GitHub Issue 链接：{url}"
   ,"language_zh_tw": "繁體中文"
   ,"settings_update_check_title": "检查更新"
-  ,"settings_update_check_hint": "向 GitHub Releases 检查并验证带密码学签名的更新清单（Minisign + 防降级）。"
+  ,"settings_update_check_hint": "从 GitHub Releases 获取并验证带密码学签名的更新清单（Minisign + 防降级）。"
   ,"settings_update_check_action": "立即检查"
-  ,"settings_update_checking": "正在检查并验签发布清单…"
+  ,"settings_update_checking": "正在检查并验证发布清单签名…"
   ,"settings_update_uptodate": "当前 unis {version} 已是 {channel} 通道最新版本。"
-  ,"settings_update_available": "发现已验签的新版本：unis {version}"
+  ,"settings_update_available": "发现新版本：unis {version}（签名已验证）"
   ,"settings_update_failed": "检查更新失败：{detail}"
-  ,"settings_update_mirror_title": "更新线路、镜像或代理"
+  ,"settings_update_mirror_title": "更新线路、镜像与代理"
   ,"settings_update_mirror_hint": "显式配置优先；未配置时才回退到 HTTP_PROXY / HTTPS_PROXY 环境变量。支持 HTTPS 镜像根地址、GitHub 加速前缀，或 http:// 代理（HTTPS 代理使用 proxy:https://...）。"
   ,"settings_update_mirror_none": "直连 GitHub Releases"
   ,"settings_update_route_title": "GitHub 下载加速"
-  ,"settings_update_route_hint": "只改变更新文件的下载地址，不影响其他网络请求。可与下方网络代理同时使用。"
+  ,"settings_update_route_hint": "仅改变更新文件的下载地址，不影响其他网络请求。可与下方网络代理同时使用。"
   ,"settings_update_route_presets": "加速线路"
   ,"settings_update_route_placeholder": "https://镜像地址 或 prefix:https://..."
-  ,"settings_update_route_invalid": "地址格式无效：请输入 HTTPS 镜像或受支持的加速前缀。代理请填写在下方网络代理中。"
+  ,"settings_update_route_invalid": "地址格式无效：请输入 HTTPS 镜像或受支持的加速前缀。代理服务器请填写在下方网络代理中。"
   ,"settings_update_network_proxy_title": "网络代理"
-  ,"settings_update_network_proxy_hint": "用于更新请求的 HTTP/HTTPS 代理，与下载加速互不冲突，可以同时启用。留空时回退到 HTTP_PROXY / HTTPS_PROXY 环境变量。"
+  ,"settings_update_network_proxy_hint": "用于更新请求的 HTTP/HTTPS 代理，与下载加速互不冲突，可同时启用。留空时回退到 HTTP_PROXY / HTTPS_PROXY 环境变量。"
   ,"settings_update_network_proxy_placeholder": "http://127.0.0.1:7890"
   ,"settings_update_network_proxy_clear": "清除"
-  ,"settings_update_network_proxy_invalid": "代理地址无效：请输入 http:// 或 https:// 代理地址。"
+  ,"settings_update_network_proxy_invalid": "代理服务器地址无效：请输入 http:// 或 https:// 地址。"
   ,"settings_update_proxy_presets": "GitHub 加速线路"
   ,"settings_update_proxy_placeholder": "https://镜像地址 或 http://127.0.0.1:7890"
   ,"settings_update_proxy_apply": "应用"
   ,"settings_update_proxy_invalid": "地址格式无效：请输入 HTTPS 镜像、受支持的加速前缀，或 HTTP / HTTPS 代理。"
-  ,"settings_slim_config": "就地缓存瘦身时默认包含配置文件重置"
-  ,"settings_slim_config_hint": "默认关闭，只清理缓存与日志；疑似用户数据与存档始终受保护，不会被选中。"
+  ,"settings_slim_config": "就地清理缓存时，默认同时重置配置文件"
+  ,"settings_slim_config_hint": "默认关闭，仅清理缓存与日志；疑似用户数据与存档始终受保护，不会被选中。"
   ,"settings_portable_remove": "移除"
   ,"cleanup_title": "清理"
-  ,"cleanup_intro": "检查系统里指向已不存在文件的引用，并查看共享运行库被哪些程序引用。"
+  ,"cleanup_intro": "扫描已卸载软件遗留的内容，检查指向不存在文件的引用，并查看共享运行库的引用情况。"
   ,"cleanup_broken_title": "失效引用"
-  ,"cleanup_broken_hint": "查找当前用户 PATH、右键菜单命令、URL 协议处理器和可选的 Windows 防火墙规则中，指向已不存在文件的条目。"
+  ,"cleanup_broken_hint": "查找当前用户 PATH、右键菜单命令、URL 协议处理程序及可选的 Windows 防火墙规则中，指向不存在文件的条目。"
   ,"cleanup_broken_scan": "开始扫描"
   ,"cleanup_broken_rescan": "重新扫描"
   ,"cleanup_broken_scanning": "正在扫描…"
   ,"cleanup_broken_firewall": "包含 Windows 防火墙规则"
   ,"cleanup_broken_firewall_hint": "只读检查防火墙规则指向的程序是否还存在。"
   ,"cleanup_broken_skip_offline": "跳过离线、可移动与网络驱动器"
-  ,"cleanup_broken_skip_offline_hint": "只把本地固定磁盘上的缺失路径算作失效，避免误报未插入的 U 盘或网络盘。"
+  ,"cleanup_broken_skip_offline_hint": "仅将本地固定磁盘上的缺失路径视为失效，避免误报未插入的 U 盘或网络驱动器。"
   ,"cleanup_broken_summary": "已检查 {scanned} 条引用，发现 {broken} 条失效引用，跳过 {skipped} 条位于离线或可移动卷上的条目。"
-  ,"cleanup_broken_empty_title": "没有发现失效引用"
-  ,"cleanup_broken_empty_body": "已检查 {scanned} 条引用，本地固定磁盘上没有失效目标。"
+  ,"cleanup_broken_empty_title": "未发现失效引用"
+  ,"cleanup_broken_empty_body": "已检查 {scanned} 条引用，本地固定磁盘上未发现失效目标。"
   ,"cleanup_broken_kind_path": "PATH 条目"
   ,"cleanup_broken_kind_shell": "右键菜单命令"
   ,"cleanup_broken_kind_url": "URL 协议"
@@ -843,26 +843,26 @@
   ,"cleanup_broken_open_registry": "打开注册表位置"
   ,"cleanup_broken_copy_path": "复制路径"
   ,"cleanup_broken_skipped_title": "已跳过（离线或可移动卷）"
-  ,"cleanup_broken_readonly_note": "这些条目需要手动清理：打开注册表位置，确认目标确实不再需要后再删除。unis 不会自动修改它们。"
+  ,"cleanup_broken_readonly_note": "这些条目需手动清理：打开注册表位置，确认目标不再需要后再删除。unis 不会自动修改。"
   ,"cleanup_runtimes_title": "共享运行库"
-  ,"cleanup_runtimes_hint": "静态读取已安装程序目录中的可执行文件导入表和 .runtimeconfig.json，查看 VC++、.NET 与 Java 运行库被哪些程序引用。"
+  ,"cleanup_runtimes_hint": "静态读取已安装程序目录中的可执行文件导入表与 .runtimeconfig.json，查看 VC++、.NET 与 Java 运行库的引用情况。"
   ,"cleanup_runtimes_scan": "开始分析"
   ,"cleanup_runtimes_rescan": "重新分析"
   ,"cleanup_runtimes_scanning": "正在分析…"
   ,"cleanup_runtimes_summary": "已分析 {total} 个共享运行库：{referenced} 个被已扫描程序引用，{unreferenced} 个未发现静态引用。"
-  ,"cleanup_runtimes_empty": "当前已安装列表中没有检测到常见共享运行库（VC++ / .NET / Java）。"
-  ,"cleanup_runtimes_waiting": "等待已安装程序列表加载完成…"
+  ,"cleanup_runtimes_empty": "当前已安装程序列表中未检测到常见共享运行库（VC++ / .NET / Java）。"
+  ,"cleanup_runtimes_waiting": "正在等待已安装程序列表加载完成…"
   ,"cleanup_runtimes_status_referenced": "有引用"
   ,"cleanup_runtimes_status_unreferenced": "未发现静态引用"
   ,"cleanup_runtimes_referenced_by": "被 {count} 个已扫描程序引用：{apps}"
   ,"cleanup_runtimes_more": " 等 {count} 个"
   ,"cleanup_runtimes_shared_dll_ref": "在系统共享 DLL 引用计数中登记为被引用。"
-  ,"cleanup_runtimes_unreferenced_note": "未在已扫描程序的导入表或配置中发现静态引用。通过插件动态加载、脚本或未登记的便携软件仍可能依赖它。"
+  ,"cleanup_runtimes_unreferenced_note": "未在已扫描程序的导入表或配置中发现静态引用。通过插件动态加载、脚本或未登记的便携软件仍可能依赖该运行库。"
   ,"cleanup_runtimes_locate": "在列表中查看"
-  ,"cleanup_runtimes_scope_note": "每个程序只检查安装目录顶层（最多 48 个目录项），子目录和未登记的程序不在统计范围内。"
+  ,"cleanup_runtimes_scope_note": "每个程序仅检查安装目录顶层（最多 48 个目录项）；子目录与未登记的程序不在统计范围内。"
   ,"cleanup_list_separator": "、"
   ,"details_slim_cache_action": "清理缓存…"
-  ,"details_slim_cache_title": "“{app}”就地缓存瘦身预览"
-  ,"details_slim_cache_body": "发现 {count} 项可瘦身的缓存/日志目标（共 {size}），已跳过 {protected} 项疑似用户数据/存档。清理默认先备份到隔离区。"
-  ,"details_slim_cache_empty": "未在“{app}”关联目录中发现可瘦身的缓存或日志文件夹。"
+  ,"details_slim_cache_title": "“{app}”就地缓存清理预览"
+  ,"details_slim_cache_body": "发现 {count} 项可清理的缓存/日志目标（共 {size}），已跳过 {protected} 项疑似用户数据/存档。清理默认先备份至隔离区。"
+  ,"details_slim_cache_empty": "未在“{app}”关联目录中发现可清理的缓存或日志文件夹。"
 }

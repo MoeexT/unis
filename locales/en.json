@@ -4,21 +4,21 @@
   "refresh": "Refresh",
   "refresh_tooltip": "Reload installed apps",
   "scan_uninstalled": "Scan leftovers",
-  "scan_uninstalled_tooltip": "Scan this PC or enter an exact app name for leftover files, registry entries, services, startup entries, file associations, COM registrations, and scheduled tasks",
-  "scan_dialog_title": "Find leftover files and registry entries",
-  "scan_dialog_body": "Scan this PC for content left behind by uninstalled software. Results always need review before cleaning.",
+  "scan_uninstalled_tooltip": "Scan for files, registry entries, services, startup entries, file associations, COM registrations, and scheduled tasks left by uninstalled software. Scan this PC or use an exact name.",
+  "scan_dialog_title": "Scan for leftover files and registry entries",
+  "scan_dialog_body": "Scan for files, registry entries, and system integration items left by uninstalled software. Every result requires confirmation before cleaning.",
   "scan_target_label": "App name or registry identifier",
   "scan_target_placeholder": "e.g. Contoso App or registry:hkcu:64:Contoso",
   "scan_empty_error": "Enter an app name or registry identifier.",
   "scan_start": "Scan by exact name",
   "scan_running_title": "Scanning leftover items…",
-  "scan_failed_title": "Couldn't scan for leftovers",
+  "scan_failed_title": "Could not scan for leftovers",
   "scan_failed_body": "Scanning for leftovers failed: {detail}",
   "scan_exact_match_hint": "Exact, case-insensitive match on the full app name or registry identifier. Partial and fuzzy matches are not used.",
-  "scan_exact_title": "Know the exact name?",
-  "scan_global_title": "Recommended: scan this PC",
-  "scan_global_hint": "Searches allowed install and app data folders and uninstall registry keys, then matches leftover files, shortcuts, registry entries, services, startup entries, file associations, COM registrations, and scheduled tasks. Every result needs review and is off by default.",
-  "scan_global_cached_hint": "The last scan from this session is cached. Open it right away; cleanup still rescans before changing anything.",
+  "scan_exact_title": "Exact-name scan",
+  "scan_global_title": "Scan this PC (recommended)",
+  "scan_global_hint": "Checks allowed install folders, app data folders, and uninstall registry keys, then matches leftover files, shortcuts, registry entries, services, startup entries, file associations, COM registrations, and scheduled tasks. Every result requires confirmation and is unselected by default.",
+  "scan_global_cached_hint": "The last scan from this session is retained. Open it directly; cleanup will still rescan before making changes.",
   "scan_global_action": "Scan this PC",
   "scan_global_view_cached": "View last results",
   "scan_global_scope": "This PC",
@@ -30,8 +30,8 @@
   "scan_phase_evaluating": "Reviewing results",
   "scan_cancel": "Cancel scan",
   "scan_cancelling": "Cancelling…",
-  "scan_progress_body": "Scans only read data. Cancelling keeps existing results and never starts cleanup.",
-  "scan_progress_cancelling_body": "Stopping safely. Existing results stay unchanged.",
+  "scan_progress_body": "Scans only read data. Cancelling keeps existing results and does not start cleanup.",
+  "scan_progress_cancelling_body": "Stopping safely. Existing results remain unchanged.",
   "scan_progress_locations": "Locations checked: {completed} of {total}",
   "scan_progress_registry": "Registry areas checked: {completed} of {total}",
   "scan_progress_snapshot": "Locations completed: {completed} of {total}",
@@ -39,17 +39,17 @@
   "scan_progress_candidates": "Candidates found: {count}",
   "scan_progress_location": "Checking: {location}",
   "scan_complete_title": "Leftover scan complete",
-  "scan_complete_body": "Found {count} candidate(s). Review them before choosing anything to clean.",
+  "scan_complete_body": "Candidates found: {count}. Review each item before cleaning.",
   "scan_cancelled_dialog_notice": "Scan cancelled. Phase reached: {phase}. No results were saved.",
   "scan_cancelled_previous_alert": "Scan cancelled. Phase reached: {phase}. The previous results are still shown; nothing was changed.",
   "uninstall_scan_cancelled_title": "Leftover scan cancelled",
-  "uninstall_scan_cancelled_body": "{app} was uninstalled, but the leftover scan stopped. Phase reached: {phase}. Nothing was changed; you can scan again from Scan leftovers.",
+  "uninstall_scan_cancelled_body": "{app} was uninstalled, but the leftover scan stopped. Phase reached: {phase}. Nothing was changed; scan again later from the Cleanup page.",
   "task_view": "View task",
   "task_hide": "Hide",
   "task_hide_tooltip": "Hide this task view. The task keeps running and stays reachable from the bar above the status bar.",
   "task_details_show": "Details",
   "task_details_hide": "Hide details",
-  "task_cancel_effect_uninstall": "Cancel waiting only stops unis from waiting. The uninstaller keeps running and may still finish; changes already made are not rolled back.",
+  "task_cancel_effect_uninstall": "Cancelling the wait only stops unis from waiting. The uninstaller continues running and may still finish; changes already made are not rolled back.",
   "task_cancel_effect_cleanup_backup": "Cleaning stops after the current item. Items already moved to backups stay there and can be restored.",
   "task_cancel_effect_cleanup_permanent": "Cleaning stops after the current item. Items already deleted cannot be restored.",
   "task_detail_phase": "Phase {index} of {total}",
@@ -72,7 +72,7 @@
   "page_store_apps": "Store apps",
   "page_system_components": "System components",
   "page_updates": "Updates & patches",
-  "settings_intro": "Changes apply immediately and stay on this device; unis never uploads your settings or app list.",
+  "settings_intro": "Changes apply immediately and are saved on this PC; unis does not upload settings or app lists.",
   "settings_language": "Language",
   "settings_language_hint": "Choose the language used by the interface.",
   "language_zh_cn": "简体中文",
@@ -82,8 +82,8 @@
   "theme_system": "Follow system",
   "theme_light": "Light",
   "theme_dark": "Dark",
-  "settings_appearance": "Appearance & motion",
-  "settings_appearance_hint": "Choose one consistent appearance language; changes apply immediately and save automatically.",
+  "settings_appearance": "Appearance",
+  "settings_appearance_hint": "Adjust theme, accent color, base tone, window material, and motion level; changes apply immediately and save automatically.",
   "settings_group_theme_colors": "Theme & colors",
   "settings_group_theme_colors_hint": "Choose brightness, accent, and surface tone.",
   "settings_group_window": "Window",
@@ -124,14 +124,14 @@
   "material_current_acrylic": "Current: Acrylic blur backdrop.",
   "material_current_mica": "Current: real Mica backdrop.",
   "material_current_mica_alt": "Current: Mica Alt backdrop.",
-  "material_current_solid": "Current: clear solid window.",
-  "material_reason_unsupported_version": "This Windows version doesn't support this material.",
+  "material_current_solid": "Current: solid window.",
+  "material_reason_unsupported_version": "This Windows version does not support this material.",
   "material_reason_composition": "Desktop composition is off, so translucent materials are unavailable.",
-  "material_reason_renderer": "The current renderer doesn't support this material.",
+  "material_reason_renderer": "The current renderer does not support this material.",
   "material_reason_transparency": "Windows transparency effects are off; using solid instead.",
   "material_reason_high_contrast": "Windows high contrast is on; using solid instead.",
   "settings_motion": "Motion level",
-  "settings_motion_hint": "Affects only transitions that start later; running tasks are never interrupted.",
+  "settings_motion_hint": "Affects only transitions that start later; running tasks are not interrupted.",
   "motion_system": "Follow Windows",
   "motion_full": "Full",
   "motion_reduced": "Reduced",
@@ -142,15 +142,15 @@
   "appearance_current": "Current: {value}",
   "settings_high_contrast": "Windows high contrast is active: theme, base tone, accent, and material follow Windows while your saved settings are preserved.",
   "settings_high_contrast_hint": "Motion level is still adjustable; your saved theme, tone, accent, and material return when high contrast is turned off.",
-  "settings_reset_appearance": "Reset appearance & motion",
+  "settings_reset_appearance": "Reset appearance settings",
   "settings_reset_appearance_hint": "Restores only appearance and motion defaults; language, list filters, and column widths stay unchanged.",
   "settings_columns": "Column widths",
   "settings_columns_hint": "Drag header edges to resize columns; widths are saved automatically.",
   "settings_reset_columns": "Reset column widths",
   "settings_reset": "Reset all settings",
-  "settings_load_error": "Couldn't load settings: {detail}. Defaults are in use.",
-  "settings_save_error": "Couldn't save settings: {detail}. Your changes still apply for this session.",
-  "settings_reset_error": "Couldn't reset the settings file: {detail}. The interface has been reset to defaults.",
+  "settings_load_error": "Could not load settings: {detail}. Defaults are in use.",
+  "settings_save_error": "Could not save settings: {detail}. Your changes still apply for this session.",
+  "settings_reset_error": "Could not reset the settings file: {detail}. The interface has been reset to defaults.",
   "col_name": "Name",
   "col_publisher": "Publisher",
   "col_version": "Version",
@@ -159,18 +159,18 @@
   "loading_title": "Loading installed apps…",
   "loading_body": "Checking the registry and Windows Installer.",
   "loading_short": "Loading…",
-  "error_title": "Couldn't load installed apps",
+  "error_title": "Could not load installed apps",
   "error_body": "Try again. If the problem continues, check permissions or restart unis later.",
   "error_detail": "Technical details: {detail}",
   "retry": "Retry",
   "empty_title": "No installed apps found",
-  "empty_body": "The registry and Windows Installer returned no apps to show.",
-  "empty_category_title": "Nothing in this category",
+  "empty_body": "The registry and Windows Installer contain no programs to display.",
+  "empty_category_title": "No items in this category",
   "empty_category_body": "This category has no entries on this PC.",
   "no_results_title": "No matching apps",
   "no_results_body": "Try a different search, or clear the search to see everything in this category.",
   "clear_filters": "Clear search",
-  "status_counts": "{shown} of {total} apps",
+  "status_counts": "Apps: {shown} of {total}",
   "status_loading": "Refreshing…",
   "status_error": "Refresh failed; showing previous results",
   "details_title": "Details",
@@ -198,24 +198,24 @@
   "uninstall_action": "Uninstall completely",
   "uninstall_action_tooltip": "Run the app's uninstaller, then review leftovers for cleanup",
   "uninstall_dialog_title": "Uninstall {app}",
-  "uninstall_dialog_intro": "Run the app's own uninstaller first, then check what it left behind. Nothing is cleaned by unis without your confirmation.",
-  "uninstall_guide_vendor_title": "1 · App's uninstaller",
+  "uninstall_dialog_intro": "Run the app's own uninstaller first, then check for leftover items. unis does not clean anything without confirmation.",
+  "uninstall_guide_vendor_title": "1 · Run the app uninstaller",
   "uninstall_guide_vendor_body": "Removes the program and its own components. It may show prompts or ask for a restart.",
-  "uninstall_guide_unis_title": "2 · unis after it exits",
-  "uninstall_guide_unis_body": "Scans for leftovers, explains the evidence and impact, and waits for your confirmation. Backups are on by default.",
+  "uninstall_guide_unis_title": "2 · Check leftovers after uninstall",
+  "uninstall_guide_unis_body": "Scans for leftovers, explains the basis and impact, and waits for confirmation before cleaning. Backups are enabled by default.",
   "uninstall_mode_interactive": "Interactive",
   "uninstall_mode_silent": "Silent",
   "uninstall_mode_interactive_hint": "Use the app's own uninstaller interface.",
   "uninstall_mode_silent_hint": "Run without prompts and continue automatically.",
-  "uninstall_silent_unavailable": "This app has no silent uninstall command registered.",
+  "uninstall_silent_unavailable": "This app has no registered silent uninstall command.",
   "uninstall_plan_label": "Uninstall command",
-  "uninstall_plan_error": "Couldn't build an uninstall plan: {detail}",
+  "uninstall_plan_error": "Could not create an uninstall plan: {detail}",
   "uninstall_elevation_required": "Administrator privileges will be requested.",
   "uninstall_elevation_not_required": "No administrator privileges required.",
   "uninstall_cancel": "Cancel",
   "uninstall_confirm": "Uninstall and review leftovers",
   "uninstall_running_title": "Uninstalling {app}…",
-  "uninstall_running_body": "Wait for the uninstaller to finish and keep unis open.",
+  "uninstall_running_body": "Wait for the uninstaller to finish and do not close unis.",
   "uninstall_stage_capturing_snapshot": "Capturing the pre-uninstall state…",
   "uninstall_stage_preparing": "Preparing the uninstaller…",
   "uninstall_stage_elevating": "Requesting administrator privileges…",
@@ -226,7 +226,7 @@
   "uninstall_cancelling": "Cancelling…",
   "uninstall_scanning_title": "Scanning {app} for leftovers…",
   "uninstall_scanning_body": "The uninstall finished. Looking for leftover files and registry entries.",
-  "uninstall_scan_failed_title": "Couldn't scan for leftovers",
+  "uninstall_scan_failed_title": "Could not scan for leftovers",
   "uninstall_scan_failed_body": "The uninstall finished, but scanning for leftovers failed: {detail}",
   "uninstall_result_title_success": "Uninstalled",
   "uninstall_result_body_success": "{app} was uninstalled.",
@@ -242,7 +242,7 @@
   "uninstall_result_title_failed": "Uninstall failed",
   "uninstall_result_body_failed": "Uninstalling {app} failed (exit code {code}).",
   "uninstall_result_body_failed_unknown": "Uninstalling {app} failed.",
-  "uninstall_result_title_error": "Couldn't start the uninstaller",
+  "uninstall_result_title_error": "Could not start the uninstaller",
   "receipt_title": "Uninstall receipt",
   "receipt_verification": "Verification: {state} · registration {registration} · installation {installation}",
   "receipt_state_confirmed_removed": "confirmed removed",
@@ -255,75 +255,75 @@
   "receipt_installation_removed": "removed",
   "receipt_installation_present": "files remain",
   "receipt_installation_unknown": "unknown",
-  "receipt_quarantined": "{count} item(s) are quarantined in backup {backup} and can be restored.",
+  "receipt_quarantined": "Quarantined in backup {backup}: {count}. These items can be restored.",
   "receipt_no_cleanup": "unis has not quarantined or deleted any leftovers yet.",
-  "receipt_permanent_deleted": "{count} item(s) were permanently deleted and cannot be restored.",
+  "receipt_permanent_deleted": "Permanently deleted: {count}. Deleted items cannot be restored.",
   "receipt_vendor_irreversible": "Changes made by the vendor uninstaller are not rolled back by unis.",
   "close": "Close",
   "leftover_cleanup_action": "Clean selected",
   "leftover_cleanup_done": "Done",
   "leftover_cleaning": "Backing up and cleaning…",
-  "leftover_cleanup_error": "Couldn't clean the selected leftovers: {detail}",
-  "leftover_cleanup_failed_title": "Couldn't clean leftovers",
+  "leftover_cleanup_error": "Could not clean the selected leftovers: {detail}",
+  "leftover_cleanup_failed_title": "Could not clean leftovers",
   "leftover_cleanup_done_title": "Leftovers cleaned",
-  "leftover_cleanup_done_body": "Moved {count} item(s) ({size}) to quarantine as backup {backup}.",
-  "leftover_cleanup_done_body_skipped": "Moved {count} item(s) ({size}) to quarantine as backup {backup}. {skipped} selected item(s) no longer existed.",
+  "leftover_cleanup_done_body": "Quarantine backup {backup} created ({size}). Items moved to quarantine: {count}.",
+  "leftover_cleanup_done_body_skipped": "Quarantine backup {backup} created ({size}). Items moved to quarantine: {count}. No longer present before cleanup: {skipped}.",
   "leftover_cleanup_nothing_title": "No leftovers to clean",
-  "leftover_cleanup_nothing_body": "The uninstaller or another program may have already removed them. Nothing was changed and no backup was created.",
+  "leftover_cleanup_nothing_body": "These items may already have been removed by the uninstaller or another program. No changes were made and no backup was created.",
   "leftover_rescan_title": "Refreshing leftover scan…",
   "leftover_rescan_body": "Checking which leftovers still exist before cleaning.",
-  "leftover_rescan_failed_title": "Couldn't refresh leftovers",
+  "leftover_rescan_failed_title": "Could not refresh leftovers",
   "leftover_rescan_failed_body": "Scanning for leftovers before cleanup failed: {detail}",
-  "leftover_rescan_failed_alert": "Couldn't refresh the leftover list before cleaning: {detail}. Nothing was changed.",
+  "leftover_rescan_failed_alert": "Could not refresh the leftover list before cleaning: {detail}. Nothing was changed.",
   "leftover_refresh_action": "Rescan",
   "leftover_refresh_tooltip": "Scan again and refresh these results",
   "leftover_refreshing_title": "Rescanning for leftovers…",
   "leftover_refreshing_body": "Checking again for changes since the last scan.",
-  "leftover_refresh_failed_alert": "Couldn't rescan: {detail}. The previous results are still shown.",
+  "leftover_refresh_failed_alert": "Could not rescan: {detail}. The previous results are still shown.",
   "leftover_refresh_done_title": "Leftover preview updated",
   "leftover_refresh_done_body": "The refreshed preview is ready. Choices for items that still exist were kept.",
   "leftover_cleanup_confirm_title": "Confirm leftover cleanup",
-  "leftover_cleanup_confirm_body": "unis will back up the {count} selected item(s) (about {size}) to quarantine, then move them out of their original locations.",
-  "leftover_cleanup_confirm_breakdown": "{recommended} recommended · {needs_decision} need a decision",
+  "leftover_cleanup_confirm_body": "unis will back up the selected items to quarantine ({count} in total, about {size}), then move them out of their original locations.",
+  "leftover_cleanup_confirm_breakdown": "{recommended} recommended · {needs_decision} need confirmation",
   "leftover_cleanup_confirm_backup_hint": "You can restore these items later from Backups.",
   "leftover_cleanup_confirm_action": "Back up and clean",
   "leftover_cleanup_backup_option": "Back up selected items before cleaning (recommended)",
-  "leftover_cleanup_permanent_body": "unis will permanently delete the {count} selected item(s) (about {size}) without creating a backup. This cannot be undone.",
+  "leftover_cleanup_permanent_body": "unis will permanently delete the selected items without creating a backup ({count} in total, about {size}). This cannot be undone.",
   "leftover_cleanup_permanent_warning": "Deleted files, shortcuts, and registry entries cannot be restored by unis.",
   "leftover_cleanup_permanent_action": "Delete permanently without backup",
   "leftover_cleanup_back": "Back to preview",
   "leftover_cleanup_more": "and {count} more",
   "leftover_cleaning_title": "Backing up and cleaning leftovers…",
-  "leftover_cleaning_body": "Checking occupancy, creating a quarantine backup, and moving the selected items.",
+  "leftover_cleaning_body": "Checking whether items are in use, creating a quarantine backup, and moving the selected items.",
   "leftover_cleaning_permanent_title": "Permanently deleting leftovers…",
-  "leftover_cleaning_permanent_body": "Checking occupancy, then deleting the selected items without creating a backup.",
+  "leftover_cleaning_permanent_body": "Checking whether items are in use, then deleting the selected items without creating a backup.",
   "leftover_cleaning_stage_occupancy": "Checking whether selected items are in use…",
   "leftover_cleaning_stage_capturing": "Moving selected items into quarantine…",
   "leftover_cleaning_stage_finalizing": "Verifying and writing the backup manifest…",
   "leftover_cleaning_stage_deleting": "Permanently deleting selected items…",
-  "leftover_cleaning_progress_count": "{completed} of {total} item(s) moved to quarantine",
-  "leftover_cleaning_progress_deleted": "{completed} of {total} item(s) permanently deleted",
+  "leftover_cleaning_progress_count": "Moved to quarantine: {completed} of {total}",
+  "leftover_cleaning_progress_deleted": "Permanently deleted: {completed} of {total}",
   "leftover_cancel_cleaning": "Cancel cleanup",
   "leftover_cleaning_cancelling": "Cancelling and restoring moved items…",
   "leftover_cleaning_cancelling_permanent": "Cancelling after the current item…",
   "leftover_cleanup_cancelled_title": "Cleanup cancelled",
   "leftover_cleanup_cancelled_nothing_moved": "Cleanup was cancelled before anything was moved. No files or registry keys were changed and no backup was created.",
-  "leftover_cleanup_cancelled_rolled_back": "Cancelled after {completed} of {total} item(s). All {completed} item(s) moved into quarantine were restored to their original locations, the rest were untouched, and no backup was created.",
-  "leftover_cleanup_cancelled_incomplete": "Cancelled after {completed} of {total} item(s), but some moved items could not be restored automatically. The .staging-* directory was kept in the quarantine with those items inside, and it was not published as a backup.",
+  "leftover_cleanup_cancelled_rolled_back": "Cancelled after {completed} of {total}. All items moved into quarantine ({completed}) were restored to their original locations; the rest were untouched, and no backup was created.",
+  "leftover_cleanup_cancelled_incomplete": "Cancelled after {completed} of {total}. Some moved items could not be restored automatically. The .staging-* directory was kept in quarantine with those items inside and was not published as a backup.",
   "leftover_cleanup_cancelled_permanent_nothing": "Cleanup was cancelled before anything was deleted. No files or registry entries were changed.",
-  "leftover_cleanup_cancelled_permanent_partial": "Cancelled after permanently deleting {completed} of {total} item(s). Deleted items cannot be restored; remaining items were untouched.",
+  "leftover_cleanup_cancelled_permanent_partial": "Cancelled after permanently deleting {completed} of {total}. Deleted items cannot be restored; remaining items were untouched.",
   "leftover_permanent_cleanup_done_title": "Leftovers permanently deleted",
-  "leftover_permanent_cleanup_done_body": "Permanently deleted {count} selected item(s). No backup was created.",
-  "leftover_permanent_cleanup_done_body_skipped": "Permanently deleted {count} selected item(s). No backup was created. {skipped} selected item(s) no longer existed.",
+  "leftover_permanent_cleanup_done_body": "Permanently deleted the selected items ({count} in total). No backup was created.",
+  "leftover_permanent_cleanup_done_body_skipped": "Permanently deleted the selected items ({count} in total). No backup was created. No longer present before cleanup: {skipped}.",
   "backups": "Backups",
   "backups_button_count": "Backups {count}",
   "backups_tooltip": "View quarantine backups and restore them",
   "backups_title": "Quarantine backups",
-  "backups_summary": "{count} backup(s), {size} total",
+  "backups_summary": "Backups: {count} · {size} total",
   "backups_loading": "Loading backups…",
-  "backups_empty_title": "No backups yet",
+  "backups_empty_title": "No backups",
   "backups_empty_body": "When you clean leftovers, unis moves them to quarantine and creates a backup automatically.",
-  "backups_error": "Couldn't load backups: {detail}",
+  "backups_error": "Could not load backups: {detail}",
   "backups_retry": "Retry",
   "backups_refresh": "Refresh backups",
   "backups_action_error": "Backup action failed: {detail}",
@@ -337,8 +337,8 @@
   "backup_preparing_title": "Checking backup…",
   "backup_preparing_body": "Verifying the backup contents and checking whether any targets already exist.",
   "restore_confirm_title": "Restore backup",
-  "restore_confirm_body": "Restore {count} item(s) to their original locations.",
-  "restore_conflict_warning": "{count} target(s) already exist. Check the option below to overwrite them.",
+  "restore_confirm_body": "Restore the selected items ({count} in total) to their original locations.",
+  "restore_conflict_warning": "Existing targets: {count}. Check the option below to overwrite them.",
   "restore_conflict_none": "No target conflicts; the backup can be restored safely.",
   "restore_conflict_badge": "Exists",
   "restore_overwrite": "Overwrite existing targets",
@@ -348,9 +348,9 @@
   "restore_running_title": "Restoring backup…",
   "restore_running_body": "Wait for the files and registry entries to be restored.",
   "restore_success_title": "Restore complete",
-  "restore_success_body": "Restored {count} item(s) and overwrote {overwritten}.",
-  "delete_backup_confirm_title": "Delete backup?",
-  "delete_backup_confirm_body": "This permanently deletes the backup {id} for {app} ({count} item(s), {size}). It can't be restored afterwards.",
+  "restore_success_body": "Restored: {count}. Overwritten: {overwritten}.",
+  "delete_backup_confirm_title": "Confirm backup deletion",
+  "delete_backup_confirm_body": "This permanently deletes the backup {id} for {app} ({count} items, {size}). It cannot be restored afterwards.",
   "delete_backup_confirm_action": "Delete permanently",
   "delete_running_title": "Deleting backup…",
   "delete_running_body": "Removing the backup contents from quarantine.",
@@ -363,31 +363,31 @@
   "status_backups_error": "Backups: unavailable",
   "leftover_heading": "Leftover preview for {app}",
   "leftover_heading_global": "Leftover preview for this PC",
-  "leftover_global_notice": "Found by scanning this PC for folder names that don't belong to any installed app. Every item needs review and is off by default.",
-  "leftover_after_uninstall_notice": "The app's uninstaller has exited. Review what unis found for {app}; only what you confirm will be cleaned.",
-  "leftover_summary": "{recommended} recommended · {needs_decision} need a decision · {untouched} untouched",
+  "leftover_global_notice": "This scan looks for leftover folders whose names do not match any installed app. Every item requires confirmation and is unselected by default.",
+  "leftover_after_uninstall_notice": "The app uninstaller has exited. Review the leftovers found for {app}; only confirmed items will be cleaned.",
+  "leftover_summary": "{recommended} recommended · {needs_decision} need confirmation · {untouched} left untouched",
   "leftover_snapshot_compared": "Compared with the pre-uninstall snapshot: {removed} removed, {added} added, {changed} changed",
   "leftover_selected_summary": "{count} selected, about {size}",
   "leftover_reset_selection": "Reset selection",
-  "leftover_reset_selection_tooltip": "Select recommended items and clear items that need a decision",
+  "leftover_reset_selection_tooltip": "Select recommended items and clear items that need confirmation",
   "leftover_clear_selection": "Clear selection",
   "leftover_section_recommended": "Recommended",
-  "leftover_section_recommended_hint": "Ownership evidence is consistent and cleanup rules allow it; selected by default.",
-  "leftover_section_needs_decision": "Needs your decision",
-  "leftover_section_needs_decision_hint": "Ownership is based on a name match or cleanup rules require confirmation; off by default.",
-  "leftover_section_untouched": "Kept untouched",
+  "leftover_section_recommended_hint": "Ownership basis is consistent and cleanup rules allow removal; selected by default.",
+  "leftover_section_needs_decision": "Needs confirmation",
+  "leftover_section_needs_decision_hint": "Ownership is based only on a name match, or cleanup rules require confirmation; unselected by default.",
+  "leftover_section_untouched": "Left untouched",
   "leftover_section_untouched_hint": "System protection or cleanup rules forbid removing these items; they cannot be selected.",
   "leftover_unidentified_app": "Unidentified app",
-  "leftover_app_meta": "{count} item(s) · about {size}",
-  "leftover_evidence_summary": "Evidence: {evidence}",
+  "leftover_app_meta": "Items: {count} · about {size}",
+  "leftover_evidence_summary": "Ownership basis: {evidence}",
   "leftover_impact_summary": "Possible impact: {impact}",
-  "leftover_item_evidence": "Evidence: {evidence} · Impact: {impact}",
+  "leftover_item_evidence": "Ownership basis: {evidence} · Impact: {impact}",
   "leftover_evidence_unknown": "ownership unknown",
   "leftover_evidence_name_match": "name match",
   "leftover_evidence_registered_install_location": "registered install folder",
   "leftover_evidence_registered_uninstall_entry": "registered uninstall entry",
   "leftover_evidence_verified_association": "verified association",
-  "leftover_evidence_user_confirmed": "confirmed by you",
+  "leftover_evidence_user_confirmed": "confirmed",
   "leftover_impact_install_files": "removes files left in the install folder",
   "leftover_impact_application_data": "deletes the app data and settings stored here",
   "leftover_impact_shortcut": "removes only the shortcut, not its target",
@@ -422,7 +422,7 @@
   "leftover_reason_owned_service": "Service created by this app",
   "leftover_reason_owned_startup_entry": "Startup entry for this app",
   "leftover_reason_owned_scheduled_task": "Scheduled task for this app",
-  "leftover_reason_user_confirmed": "Confirmed by you",
+  "leftover_reason_user_confirmed": "Confirmed",
   "leftover_reason_name_match_requires_review": "Matched by name only; needs review",
   "leftover_reason_ownership_unknown": "Ownership unknown",
   "leftover_reason_path_not_observed": "Path state not observed",
@@ -443,15 +443,15 @@
   ,"page_history": "History"
   ,"page_cleanup": "Cleanup"
   ,"history_title": "Operation history"
-  ,"history_intro": "A local timeline of uninstalls, leftover cleanups, and restores on this PC. Nothing leaves this device."
+  ,"history_intro": "A local timeline of uninstalls, leftover cleanups, and restores on this PC. All entries are stored only on this PC."
   ,"history_loading": "Loading history…"
-  ,"history_error": "Couldn't load history: {detail}"
+  ,"history_error": "Could not load history: {detail}"
   ,"history_retry": "Retry"
   ,"history_refresh": "Refresh history"
-  ,"history_empty_title": "No operations yet"
-  ,"history_empty_body": "Uninstalls, leftover cleanups, and restores appear here so you can review what happened and restore a cleanup."
+  ,"history_empty_title": "No operations recorded"
+  ,"history_empty_body": "Uninstalls, leftover cleanups, and restores appear here so you can review results and restore cleaned items."
   ,"history_save_error": "The last operation could not be saved to history: {detail}"
-  ,"history_reboot_pending": "{count} uninstall(s) are waiting for a restart. unis rechecks them the next time it starts."
+  ,"history_reboot_pending": "Uninstalls waiting for a restart: {count}. unis rechecks them the next time it starts."
   ,"history_rechecked_at": "Rechecked {time}"
   ,"history_kind_uninstall": "Uninstall"
   ,"history_kind_cleanup": "Leftover cleanup"
@@ -475,14 +475,14 @@
   ,"history_uninstall_timed_out_detail": "The uninstaller did not finish in time and was timed out."
   ,"history_uninstall_error_detail": "The uninstaller could not run: {detail}"
   ,"history_exit_code": "Exit code {code}"
-  ,"history_cleanup_backup_detail": "Quarantined {count} item(s) in backup {id}."
-  ,"history_cleanup_backup_skipped_detail": "Quarantined {count} item(s) in backup {id}; {skipped} were already gone."
-  ,"history_cleanup_permanent_detail": "Permanently deleted {count} item(s)."
-  ,"history_cleanup_permanent_skipped_detail": "Permanently deleted {count} item(s); {skipped} were already gone."
+  ,"history_cleanup_backup_detail": "Quarantined items: {count}. Backup: {id}."
+  ,"history_cleanup_backup_skipped_detail": "Quarantined items: {count}. Backup: {id}. Already gone: {skipped}."
+  ,"history_cleanup_permanent_detail": "Permanently deleted: {count}."
+  ,"history_cleanup_permanent_skipped_detail": "Permanently deleted: {count}. Already gone: {skipped}."
   ,"history_cleanup_cancelled_rolled_back": "Cancelled; completed changes were rolled back."
   ,"history_cleanup_cancelled_incomplete": "Cancelled before completion; some changes may remain."
-  ,"history_restore_detail": "Restored {count} item(s) from backup {id}; {overwritten} overwritten."
-  ,"history_restore_selected_detail": "Restored {selected} selected item(s) from backup {id}; {overwritten} overwritten."
+  ,"history_restore_detail": "Restored from backup {id}: {count}. Overwritten: {overwritten}."
+  ,"history_restore_selected_detail": "Restored selected items from backup {id}: {selected}. Overwritten: {overwritten}."
   ,"history_restore_action": "Restore…"
   ,"history_restore_tooltip": "Review and restore some or all items from this cleanup"
   ,"restore_select_hint": "Choose which items to restore."
@@ -496,21 +496,21 @@
   ,"owner_path_action": "Inspect"
   ,"owner_busy": "Inspecting…"
   ,"owner_pick_window_action": "Pick a window"
-  ,"owner_pick_window_hint": "Minimizes unis so you can click any popup or window with a crosshair to identify it without triggering the popup."
-  ,"owner_pick_window_tooltip": "Pick any window or annoying popup on screen with a crosshair"
+  ,"owner_pick_window_hint": "unis is minimized temporarily. Use the crosshair to select any window or popup without activating it."
+  ,"owner_pick_window_tooltip": "Select any window or popup on screen with the crosshair"
   ,"owner_picker_hud_hint": "Left-click to pick · Right-click or Esc to cancel"
   ,"owner_picker_hud_untitled": "Untitled window"
   ,"owner_picker_hud_move": "Point at any window or popup"
   ,"owner_drop_zone_title": "Drop a shortcut (.lnk), app (.exe), or folder here"
-  ,"owner_drop_zone_hint": "You can also drop onto the main window anywhere to resolve its target and scan related items."
+  ,"owner_drop_zone_hint": "You can also drop an item anywhere on the main window to resolve its target and inspect related items."
   ,"owner_drop_overlay_title": "Release to inspect target and associations"
   ,"owner_drop_overlay_body": "Supports desktop shortcuts (.lnk), executables (.exe), and program folders."
   ,"owner_drop_busy_notice": "Finish the active task before dropping a target to inspect."
-  ,"owner_drop_multi_notice": "Dropped {count} items; inspecting the first target."
+  ,"owner_drop_multi_notice": "Dropped {count} items; only the first target will be inspected."
   ,"owner_windows_title": "Open windows (keyboard alternative)"
   ,"owner_windows_hint": "Choose a visible window, including untitled popups, to identify its app. The window is not touched."
   ,"owner_windows_loading": "Looking for open windows…"
-  ,"owner_windows_error": "Couldn't list open windows: {detail}"
+  ,"owner_windows_error": "Could not list open windows: {detail}"
   ,"owner_windows_empty": "No other visible window is open."
   ,"owner_window_item": "{title} — {process}"
   ,"owner_window_untitled": "Untitled window"
@@ -532,27 +532,27 @@
   ,"owner_result_parent": "Parent process: {detail}"
   ,"owner_result_access_limited": "Process access is restricted; executable path could not be read (PID {pid})."
   ,"owner_result_system_host_title": "Protected Windows system host"
-  ,"owner_result_system_host": "This is a Windows system host or protected system directory. unis only inspects it read-only and will not scan it for cleanup."
+  ,"owner_result_system_host": "This is a Windows system host process or protected system directory. unis only performs a read-only inspection and does not allow cleanup scans for it."
   ,"owner_reveal_action": "Open file location"
   ,"owner_reveal_tooltip": "Reveal this file or folder in File Explorer"
-  ,"owner_reveal_failed": "Couldn't open file location: {detail}"
+  ,"owner_reveal_failed": "Could not open file location: {detail}"
   ,"owner_scan_associations_action": "Scan all associations"
   ,"owner_scan_associations_tooltip": "Scan related folders, shortcuts, startup entries, services, and scheduled tasks read-only"
   ,"owner_scan_associations_heading": "Association scan"
-  ,"owner_scan_associations_body": "Scan related folders, shortcuts, startup entries, services, and scheduled tasks anchored on this target (all candidates need review and backup stays on by default)."
+  ,"owner_scan_associations_body": "Scan folders, shortcuts, startup entries, services, and scheduled tasks associated with this target. All candidates require confirmation, and backup is enabled by default."
   ,"owner_scan_associations_running": "Scanning associated items…"
   ,"owner_pick_again": "Pick another window"
   ,"owner_matches_heading": "Possible owners"
   ,"owner_match_evidence": "{evidence}: {detail}"
   ,"owner_no_matches": "No installed app matches this item."
-  ,"owner_no_matches_body": "It may be a portable tool, an unregistered popup, or an orphan left behind by an uninstalled app."
+  ,"owner_no_matches_body": "It may be a portable program, a window without an uninstall entry, or an orphaned item left by an uninstalled app."
   ,"owner_uninstall_action": "Uninstall…"
   ,"owner_uninstall_tooltip": "Open the uninstall flow for {app}"
   ,"owner_orphan_heading": "Orphan candidate"
-  ,"owner_orphan_body": "No installed app owns this item. Review leftovers named “{name}”?"
-  ,"owner_orphan_body_uncertain": "If none of the possible owners is right, review leftovers named “{name}”?"
+  ,"owner_orphan_body": "No installed app is associated with this item. Review leftovers by the name “{name}”?"
+  ,"owner_orphan_body_uncertain": "If none of the possible matches is correct, review leftovers by the name “{name}”?"
   ,"owner_orphan_action": "Review “{name}” as an orphan"
-  ,"owner_orphan_tooltip": "Scan leftovers by the exact name {name}"
+  ,"owner_orphan_tooltip": "Scan leftovers by the full name {name}"
   ,"owner_back": "Back"
   ,"source_appx": "Store / MSIX"
   ,"appx_settings_managed": "Managed in Windows Settings"
@@ -564,9 +564,9 @@
   ,"settings_cat_general": "General"
   ,"settings_cat_general_hint": "Language, startup page, window memory, list layout, and shortcuts."
   ,"settings_cat_appearance": "Appearance"
-  ,"settings_cat_appearance_hint": "Theme, accent color, surface tone, window material, and motion pace."
+  ,"settings_cat_appearance_hint": "Theme, accent color, surface tone, window material, and motion level."
   ,"settings_cat_uninstall": "Uninstall & cleanup"
-  ,"settings_cat_uninstall_hint": "Uninstall timing, leftover scanning defaults, backups, smart hints, and exclusions."
+  ,"settings_cat_uninstall_hint": "Uninstall timing, leftover scanning defaults, backups, analysis hints, and exclusions."
   ,"settings_cat_safety": "Safety"
   ,"settings_cat_safety_hint": "High-risk opt-in overrides, Windows integrations, and portable app folders."
   ,"settings_cat_updates": "Diagnostics"
@@ -607,34 +607,34 @@
   ,"settings_backup_retention_hint": "Highlight quarantine backups older than this age for review."
   ,"settings_backup_retention_days": "{days} days"
   ,"settings_backup_warn_mb": "Quarantine size notice"
-  ,"settings_backup_warn_mb_hint": "Show a calm reminder when total quarantine size passes this limit."
+  ,"settings_backup_warn_mb_hint": "Show a reminder when the total quarantine size exceeds this limit."
   ,"settings_option_off": "Off"
-  ,"settings_group_intelligence": "Read-only intelligence & hints"
+  ,"settings_group_intelligence": "Read-only analysis & hints"
   ,"settings_bg_sizing": "Background disk sizing"
   ,"settings_bg_sizing_hint": "Estimate real install-folder storage usage when registry size is missing."
   ,"settings_silent_hints": "Installer silent-switch suggestions"
   ,"settings_silent_hints_hint": "Inspect EXE uninstallers read-only and suggest known silent flags as opt-in."
   ,"settings_semantic_hints": "Semantic leftover hints"
-  ,"settings_semantic_hints_hint": "Label likely user saves/data separately from caches and crash dumps."
+  ,"settings_semantic_hints_hint": "Distinguish likely user data and saves from caches and crash dumps."
   ,"settings_reappearance_alerts": "Re-appearance alerts"
   ,"settings_reappearance_alerts_hint": "Highlight previously confirmed-removed apps that appear installed again."
   ,"settings_cohort_hints": "Install-cohort bundle hints"
   ,"settings_cohort_hints_hint": "Flag apps installed together by the same publisher so bundled items can be reviewed."
   ,"settings_group_exclusions": "Exclusions & custom rules"
   ,"settings_exclusions_title": "Excluded leftover targets"
-  ,"settings_exclusions_hint": "Paths, registry keys, or app IDs you excluded from future leftover previews."
+  ,"settings_exclusions_hint": "Paths, registry keys, or app IDs excluded from future leftover scans."
   ,"settings_exclusions_empty": "No exclusions configured."
-  ,"settings_exclusions_count": "{count} excluded item(s)"
+  ,"settings_exclusions_count": "Excluded items: {count}"
   ,"settings_exclusions_clear": "Clear all exclusions"
   ,"settings_custom_rules": "Custom rules file"
   ,"settings_custom_rules_hint": "Optional JSON file extending leftover matching rules without code changes."
   ,"settings_custom_rules_default": "Default (%APPDATA%\\unis\\rules.json)"
   ,"settings_safety_floor_title": "Structural OS protections are always enforced"
-  ,"settings_safety_floor_body": "Drive roots, Windows, System32, Program Files root, user profile roots, and junction/symlink targets can never be deleted. The switches below only unlock high-risk targets behind explicit danger confirmations."
+  ,"settings_safety_floor_body": "Drive roots, Windows, System32, the Program Files root, user profile roots, and junction or symbolic link targets are always protected from deletion. The switches below only unlock high-risk targets behind explicit danger confirmations."
   ,"settings_group_high_risk": "High-risk overrides (off by default)"
   ,"settings_hr_system_components": "Allow uninstalling system components"
   ,"settings_hr_system_components_hint": "Enable uninstall and force-removal actions for entries marked as system components."
-  ,"settings_hr_non_allowlisted": "Allow cleaning non-allow-listed paths"
+  ,"settings_hr_non_allowlisted": "Allow cleaning paths outside allowed locations"
   ,"settings_hr_non_allowlisted_hint": "Allow reviewing and cleaning custom install folders outside standard program roots."
   ,"settings_hr_process_term": "Allow terminating locking processes"
   ,"settings_hr_process_term_hint": "Offer user-confirmed process termination when Restart Manager finds files in use."
@@ -642,7 +642,7 @@
   ,"settings_hr_appx_removal_hint": "Enable verified in-app removal for Store/MSIX packages instead of opening Windows Settings."
   ,"settings_group_integration": "Windows integration (optional & reversible)"
   ,"settings_cli_path": "Add unis CLI to current-user PATH"
-  ,"settings_cli_path_hint": "Make `unis` available directly in PowerShell and Command Prompt without elevation."
+  ,"settings_cli_path_hint": "Make unis available directly in PowerShell and Command Prompt without elevation."
   ,"settings_explorer_menu": "Add \"Locate with unis\" to File Explorer context menu"
   ,"settings_explorer_menu_hint": "Register a per-user context menu on files, shortcuts, and folders; cleanly undone when turned off."
   ,"settings_group_portable": "Portable app directories"
@@ -662,7 +662,7 @@
   ,"settings_channel_nightly": "Nightly"
   ,"settings_group_diagnostics": "Diagnostics & graphics"
   ,"settings_log_level": "Local diagnostic log level"
-  ,"settings_log_level_hint": "Controls verbosity in rotated local logs; logs never leave this PC automatically."
+  ,"settings_log_level_hint": "Controls verbosity in rotated local logs; logs are stored only on this PC and are not uploaded automatically."
   ,"settings_log_error": "Error"
   ,"settings_log_warn": "Warn"
   ,"settings_log_info": "Info"
@@ -671,13 +671,13 @@
   ,"settings_redact_reports_hint": "Replace profile paths, account names, and computer names before copying or saving."
   ,"settings_force_warp": "Force software rendering (WARP)"
   ,"settings_force_warp_hint": "Use CPU Direct3D rendering on next restart if your graphics driver causes glitches."
-  ,"settings_about_tagline": "Open-source Windows uninstall utility · Rust + GPUI · No telemetry, no ads."
+  ,"settings_about_tagline": "Open-source Windows uninstall utility · Rust + GPUI · No telemetry or advertising."
   ,"settings_about_version": "Version {version}"
   ,"settings_about_channel": "Channel: {channel} · {arch}"
   ,"settings_about_license": "License: AGPL-3.0-only"
   ,"settings_about_official": "Official releases: {url}"
-  ,"settings_about_trust_note": "Download unis only from github.com/MoeexT/unis/releases and verify SHA-256 checksums. unis never requests administrator rights at startup."
-  ,"settings_about_whats_new": "What's new (Changelog)"
+  ,"settings_about_trust_note": "Download unis only from github.com/MoeexT/unis/releases and verify SHA-256 checksums. unis does not request administrator rights at startup."
+  ,"settings_about_whats_new": "Changelog"
   ,"settings_about_whats_new_hint": "Review release notes and changes for each version."
   ,"settings_about_licenses": "License & third-party notices"
   ,"settings_about_licenses_hint": "Read the AGPL-3.0 license and third-party component notices."
@@ -686,8 +686,8 @@
   ,"settings_about_remove_hint": "Removes settings, cache, logs, and history (or launches the uninstaller). Quarantine backups are preserved."
   ,"settings_about_remove_action": "Uninstall unis…"
   ,"self_uninstall_confirm_title": "Remove unis from this PC?"
-  ,"self_uninstall_confirm_installed": "unis will launch its uninstaller to remove program files, shortcuts, settings, cache, logs, and history. Your quarantine backups will be kept."
-  ,"self_uninstall_confirm_portable": "This portable copy will remove unis settings, cache, logs, and history, then you can delete the executable manually. Your quarantine backups will be kept."
+  ,"self_uninstall_confirm_installed": "unis will launch its uninstaller to remove program files, shortcuts, settings, cache, logs, and history. Quarantine backups will be kept."
+  ,"self_uninstall_confirm_portable": "This portable copy will remove unis settings, cache, logs, and history; the executable can then be deleted manually. Quarantine backups will be kept."
   ,"self_uninstall_confirm_action": "Remove unis"
   ,"self_uninstall_done_title": "unis data removed"
   ,"self_uninstall_done_installed": "The unis uninstaller was started. Quarantine backups are kept."
@@ -695,7 +695,7 @@
   ,"self_uninstall_failed_title": "Could not remove unis"
   ,"self_uninstall_failed_body": "Self-uninstall failed: {detail}"
   ,"shortcuts_search": "Focus search"
-  ,"shortcuts_locator": "Locate app / popup"
+  ,"shortcuts_locator": "Locate app or popup"
   ,"shortcuts_uninstall": "Uninstall selected app"
   ,"shortcuts_switch_tabs": "Switch top tabs"
   ,"shortcuts_cycle_tabs": "Next / previous tab"
@@ -703,7 +703,7 @@
   ,"shortcuts_subtitle": "Keyboard access for everyday actions"
   ,"shortcuts_group_app": "App actions"
   ,"shortcuts_group_navigation": "Navigation & window"
-  ,"settings_no_matches": "No settings match your filter."
+  ,"settings_no_matches": "No settings match."
   ,"filter_all": "All"
   ,"filter_large": "Large (≥100 MB)"
   ,"filter_recent": "Recent (30d)"
@@ -714,7 +714,7 @@
   ,"export_csv": "Export CSV"
   ,"export_json": "Export JSON"
   ,"export_done_title": "Inventory exported"
-  ,"export_done_body": "Saved {count} app(s) to {path}"
+  ,"export_done_body": "Exported apps: {count}. Saved to {path}"
   ,"export_failed_title": "Export failed"
   ,"export_failed_body": "Could not export inventory: {detail}"
   ,"toggle_details_pane": "Toggle details pane"
@@ -738,9 +738,9 @@
   ,"regedit_failed_body": "Registry Editor could not be opened: {detail}"
   ,"integration_failed_title": "Could not update Windows integration"
   ,"integration_failed_body": "Failed to apply integration setting: {detail}"
-  ,"task_cancel_effect_not_cancellable": "This operation finishes quickly and cannot be interrupted mid-flight."
-  ,"backups_retention_notice_title": "Quarantine review recommended"
-  ,"backups_retention_notice_old": "{count} backup(s) are older than {days} days. Review or delete backups you no longer need."
+  ,"task_cancel_effect_not_cancellable": "This operation is making critical file changes and cannot be interrupted. Wait for it to finish."
+  ,"backups_retention_notice_title": "Quarantine backup reminder"
+  ,"backups_retention_notice_old": "Backups older than {days} days: {count}. Review or delete backups you no longer need."
   ,"backups_retention_notice_size": "Quarantine backups use {size}, exceeding your {limit} MB reminder threshold."
   ,"semantic_user_data": "User data / saves"
   ,"semantic_config": "Config"
@@ -750,7 +750,7 @@
   ,"sig_untrusted": "Untrusted signature"
   ,"sig_unsigned": "Unsigned"
   ,"details_modify_action": "Modify / Repair"
-  ,"details_force_remove": "Force remove…"
+  ,"details_force_remove": "Guided force removal…"
   ,"details_broken_banner": "This entry appears broken (missing uninstaller or install folder)."
   ,"details_footprint_title": "Disk footprint breakdown"
   ,"details_footprint_program": "Program files"
@@ -762,22 +762,22 @@
   ,"reappearance_banner_title": "Previously uninstalled app returned"
   ,"reappearance_banner_body": "{app} was confirmed removed earlier and is installed again."
   ,"reappearance_dismiss": "Dismiss"
-  ,"batch_queue_summary": "{count} app(s) queued for sequential uninstall"
-  ,"batch_queue_start": "Uninstall queued"
+  ,"batch_queue_summary": "Queued for sequential uninstall: {count}"
+  ,"batch_queue_start": "Start batch uninstall"
   ,"batch_queue_clear": "Clear queue"
   ,"batch_queue_done_title": "Batch uninstall complete"
-  ,"batch_queue_done_body": "Processed {completed} of {total} queued app(s)."
+  ,"batch_queue_done_body": "Queued apps processed: {completed} of {total}."
   ,"ctx_add_batch": "Add to batch uninstall queue"
   ,"appx_remove_action": "Remove package…"
-  ,"appx_remove_confirm_title": "Remove Store / MSIX package?"
-  ,"appx_remove_confirm_body": "unis will remove {full_name} for the current Windows user. App data for this package is deleted by default and removal cannot be cancelled mid-flight."
+  ,"appx_remove_confirm_title": "Confirm Store / MSIX package removal"
+  ,"appx_remove_confirm_body": "unis will remove {full_name} for the current Windows user. Package data is deleted by default, and removal cannot be cancelled once it starts."
   ,"appx_remove_system_warning": "This is a system-signed Windows package. Removing it can break built-in Windows features."
   ,"appx_remove_running_title": "Removing {app}"
   ,"appx_remove_done_title": "Store package removed"
   ,"appx_remove_done_body": "{app} removal finished ({state})."
   ,"appx_remove_failed_title": "Could not remove package"
   ,"force_remove_title": "Guided force removal for {app}"
-  ,"force_remove_body": "Review the uninstall entry and folder targets below. High-risk targets are never pre-selected; hard-protected Windows roots remain unconditionally blocked."
+  ,"force_remove_body": "Review the uninstall entry and folder targets below. High-risk targets are not selected by default; protected Windows roots remain unconditionally blocked."
   ,"force_remove_system_locked": "System component removal is locked. Enable it in Settings → Safety first."
   ,"force_remove_scan_action": "Review leftovers…"
   ,"permission_denied_title": "Administrator permission required"
@@ -795,13 +795,13 @@
   ,"settings_diag_issue_hint": "Prefilled GitHub issue URL: {url}"
   ,"language_zh_tw": "繁體中文"
   ,"settings_update_check_title": "Check for updates"
-  ,"settings_update_check_hint": "Verify signed channel manifests (Minisign + anti-downgrade) from GitHub Releases."
+  ,"settings_update_check_hint": "Verify channel manifests with cryptographic signatures (Minisign + anti-downgrade) from GitHub Releases."
   ,"settings_update_check_action": "Check now"
-  ,"settings_update_checking": "Checking signed release manifest…"
+  ,"settings_update_checking": "Checking and verifying the signed release manifest…"
   ,"settings_update_uptodate": "unis {version} is up to date on the {channel} channel."
-  ,"settings_update_available": "Update available: unis {version} (verified signature)"
+  ,"settings_update_available": "Update available: unis {version} (signature verified)"
   ,"settings_update_failed": "Update check failed: {detail}"
-  ,"settings_update_mirror_title": "Update route, mirror, or proxy"
+  ,"settings_update_mirror_title": "Update route, mirror, and proxy"
   ,"settings_update_mirror_hint": "An explicit route takes priority. HTTP_PROXY / HTTPS_PROXY is used only as a fallback. Enter an HTTPS mirror base, a GitHub acceleration prefix, or an http:// proxy (use proxy:https://... for an HTTPS proxy)."
   ,"settings_update_mirror_none": "Direct to GitHub Releases"
   ,"settings_update_route_title": "GitHub download acceleration"
@@ -815,14 +815,14 @@
   ,"settings_update_network_proxy_clear": "Clear"
   ,"settings_update_network_proxy_invalid": "Invalid proxy address. Enter an http:// or https:// proxy URL."
   ,"settings_update_proxy_presets": "GitHub acceleration routes"
-  ,"settings_update_proxy_placeholder": "https://mirror.example  or  http://127.0.0.1:7890"
+  ,"settings_update_proxy_placeholder": "https://mirror.example or http://127.0.0.1:7890"
   ,"settings_update_proxy_apply": "Apply"
   ,"settings_update_proxy_invalid": "Invalid address. Enter an HTTPS mirror, a supported acceleration prefix, or an HTTP / HTTPS proxy."
-  ,"settings_slim_config": "Include configuration files in cache slimming"
+  ,"settings_slim_config": "Reset configuration files by default during in-place cache cleanup"
   ,"settings_slim_config_hint": "Off by default (caches and logs only). Suspected user data and saves are always protected and left unselected."
   ,"settings_portable_remove": "Remove"
   ,"cleanup_title": "Cleanup"
-  ,"cleanup_intro": "Inspect references that point to files no longer on this PC, and see which apps reference shared runtimes."
+  ,"cleanup_intro": "Scan for leftovers from uninstalled apps, inspect references to files that no longer exist, and see which apps reference shared runtimes."
   ,"cleanup_broken_title": "Broken references"
   ,"cleanup_broken_hint": "Find entries in your user PATH, context-menu commands, URL protocol handlers, and optionally Windows Firewall rules that point to files that no longer exist."
   ,"cleanup_broken_scan": "Scan"
@@ -831,10 +831,10 @@
   ,"cleanup_broken_firewall": "Include Windows Firewall rules"
   ,"cleanup_broken_firewall_hint": "Checks read-only whether the programs referenced by firewall rules still exist."
   ,"cleanup_broken_skip_offline": "Skip offline, removable, and network drives"
-  ,"cleanup_broken_skip_offline_hint": "Only treat missing paths on fixed local drives as broken so unplugged USB or network drives are not reported."
-  ,"cleanup_broken_summary": "Checked {scanned} references: {broken} broken, {skipped} skipped on offline or removable volumes."
+  ,"cleanup_broken_skip_offline_hint": "Only missing paths on fixed local drives are treated as broken, so unplugged USB and network drives are not reported."
+  ,"cleanup_broken_summary": "References checked: {scanned}. Broken: {broken}. Skipped on offline or removable volumes: {skipped}."
   ,"cleanup_broken_empty_title": "No broken references found"
-  ,"cleanup_broken_empty_body": "Checked {scanned} references; nothing is missing on fixed local drives."
+  ,"cleanup_broken_empty_body": "References checked: {scanned}. No missing targets were found on fixed local drives."
   ,"cleanup_broken_kind_path": "PATH entry"
   ,"cleanup_broken_kind_shell": "Context-menu command"
   ,"cleanup_broken_kind_url": "URL protocol"
@@ -843,26 +843,26 @@
   ,"cleanup_broken_open_registry": "Open registry location"
   ,"cleanup_broken_copy_path": "Copy path"
   ,"cleanup_broken_skipped_title": "Skipped (offline or removable)"
-  ,"cleanup_broken_readonly_note": "These entries are cleaned up manually: open the registry location, confirm the target is no longer needed, then delete it. unis does not change them automatically."
+  ,"cleanup_broken_readonly_note": "These entries must be removed manually: open the registry location, confirm the target is no longer needed, then delete it. unis does not modify them."
   ,"cleanup_runtimes_title": "Shared runtimes"
   ,"cleanup_runtimes_hint": "Statically reads executable import tables and .runtimeconfig.json in installed app folders to show which apps reference VC++, .NET, and Java runtimes."
   ,"cleanup_runtimes_scan": "Analyze"
   ,"cleanup_runtimes_rescan": "Analyze again"
   ,"cleanup_runtimes_scanning": "Analyzing…"
-  ,"cleanup_runtimes_summary": "Analyzed {total} shared runtimes: {referenced} referenced by scanned apps, {unreferenced} with no static reference found."
+  ,"cleanup_runtimes_summary": "Shared runtimes analyzed: {total}. Referenced by scanned apps: {referenced}. No static reference found: {unreferenced}."
   ,"cleanup_runtimes_empty": "No common shared runtimes (VC++ / .NET / Java) were detected in the installed apps."
   ,"cleanup_runtimes_waiting": "Waiting for the installed-app list to finish loading…"
   ,"cleanup_runtimes_status_referenced": "Referenced"
   ,"cleanup_runtimes_status_unreferenced": "No static reference found"
-  ,"cleanup_runtimes_referenced_by": "Referenced by {count} scanned app(s): {apps}"
+  ,"cleanup_runtimes_referenced_by": "Referenced by scanned apps: {count}. {apps}"
   ,"cleanup_runtimes_more": " and {count} more"
   ,"cleanup_runtimes_shared_dll_ref": "Registered as referenced in the system SharedDLLs reference count."
   ,"cleanup_runtimes_unreferenced_note": "No static reference was found in the import tables or configs of the scanned apps. Plugins loaded at runtime, scripts, or unregistered portable tools may still depend on it."
   ,"cleanup_runtimes_locate": "Show in list"
   ,"cleanup_runtimes_scope_note": "Only the top level of each app's install folder is checked (up to 48 entries); subfolders and unregistered tools are not included."
   ,"cleanup_list_separator": ", "
-  ,"details_slim_cache_action": "Slim cache…"
-  ,"details_slim_cache_title": "Cache slimming preview for {app}"
-  ,"details_slim_cache_body": "Found {count} eligible cache/log target(s) ({size}); {protected} suspected user-data/save path(s) were skipped. Quarantine backup stays on by default."
-  ,"details_slim_cache_empty": "No eligible cache or log folders were found for {app}."
+  ,"details_slim_cache_action": "Clean cache…"
+  ,"details_slim_cache_title": "Cache cleanup preview for {app}"
+  ,"details_slim_cache_body": "Cache/log targets found: {count} ({size}). Skipped suspected user-data/save paths: {protected}. Quarantine backup stays on by default."
+  ,"details_slim_cache_empty": "No cache or log folders eligible for cleanup were found for {app}."
 }

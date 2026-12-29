@@ -3587,7 +3587,7 @@ fn mica_is_disabled_with_a_reason_until_real_support_exists(cx: &mut TestAppCont
         assert_eq!(
             current.label(),
             Some(
-                "Current: clear solid window. Windows transparency effects are off; using solid instead."
+                "Current: solid window. Windows transparency effects are off; using solid instead."
             )
         );
     });
@@ -3609,7 +3609,7 @@ fn mica_is_disabled_with_a_reason_until_real_support_exists(cx: &mut TestAppCont
     });
     cx.update(|window, _| {
         let current = window.find("settings-material-current");
-        assert_eq!(current.label(), Some("Current: clear solid window."));
+        assert_eq!(current.label(), Some("Current: solid window."));
     });
 
     source.set(supported_mica_system());
@@ -5144,7 +5144,7 @@ fn manual_leftover_scan_failure_stays_in_the_workspace_with_retry(cx: &mut TestA
         assert!(view.modal.is_none(), "a failed scan stays in the workspace");
         let outcome = view.tasks.outcome().expect("scan failure outcome");
         assert_eq!(outcome.tone, NoticeTone::Warning);
-        assert_eq!(outcome.title, "Couldn't scan for leftovers");
+        assert_eq!(outcome.title, "Could not scan for leftovers");
         assert!(outcome.body.contains("Contoso registry access failed"));
         assert_eq!(
             outcome.action,
@@ -6081,7 +6081,7 @@ fn global_leftover_scan_failure_shows_notice(cx: &mut TestAppContext) {
         assert!(view.modal.is_none());
         let outcome = view.tasks.outcome().expect("global scan failure outcome");
         assert_eq!(outcome.tone, NoticeTone::Warning);
-        assert_eq!(outcome.title, "Couldn't scan for leftovers");
+        assert_eq!(outcome.title, "Could not scan for leftovers");
         assert!(
             outcome.body.contains("Contoso discovery failed"),
             "{}",
@@ -6556,9 +6556,7 @@ fn cleanup_can_delete_permanently_without_backup(cx: &mut TestAppContext) {
             outcome.body
         );
         assert!(
-            outcome
-                .body
-                .contains("1 selected item(s) no longer existed"),
+            outcome.body.contains("No longer present before cleanup: 1"),
             "{}",
             outcome.body
         );
@@ -6588,7 +6586,7 @@ fn cleanup_failure_returns_to_preview_with_error(cx: &mut TestAppContext) {
         assert!(view.modal.is_none());
         let outcome = view.tasks.outcome().expect("cleanup failure outcome");
         assert_eq!(outcome.tone, NoticeTone::Error);
-        assert_eq!(outcome.title, "Couldn't clean leftovers");
+        assert_eq!(outcome.title, "Could not clean leftovers");
         assert_eq!(outcome.action, Some(TaskOutcomeAction::ReviewLeftovers));
     });
     cx.update(|window, cx| {
@@ -6637,7 +6635,7 @@ fn cleanup_reports_nothing_to_do_when_targets_already_disappeared(cx: &mut TestA
         assert_eq!(outcome.tone, NoticeTone::Info);
         assert_eq!(outcome.title, "No leftovers to clean");
         assert!(
-            outcome.body.contains("already removed"),
+            outcome.body.contains("already have been removed"),
             "{}",
             outcome.body
         );
@@ -6806,7 +6804,7 @@ fn cleanup_rescan_reports_nothing_left_without_running_cleanup(cx: &mut TestAppC
         assert_eq!(outcome.tone, NoticeTone::Info);
         assert_eq!(outcome.title, "No leftovers to clean");
         assert!(
-            outcome.body.contains("already removed"),
+            outcome.body.contains("already have been removed"),
             "{}",
             outcome.body
         );
@@ -6952,9 +6950,7 @@ fn cleanup_success_mentions_targets_that_already_disappeared(cx: &mut TestAppCon
         let outcome = view.tasks.outcome().expect("cleanup success outcome");
         assert_eq!(outcome.tone, NoticeTone::Success);
         assert!(
-            outcome
-                .body
-                .contains("1 selected item(s) no longer existed"),
+            outcome.body.contains("No longer present before cleanup: 1"),
             "{}",
             outcome.body
         );
@@ -7036,7 +7032,7 @@ fn cleanup_cancelled_messages_explain_progress_and_rollback() {
         zh.leftover_cleanup_cancelled_permanent_nothing
     );
     let message = cleanup_cancelled_message(&permanent_partial, zh);
-    assert!(message.contains("已永久删除 1 / 3"), "{message}");
+    assert!(message.contains("永久删除 1 / 3"), "{message}");
     assert!(message.contains("无法还原"), "{message}");
 }
 
@@ -7954,7 +7950,7 @@ fn backups_modal_lists_and_restores_with_conflict_confirmation(cx: &mut TestAppC
         assert_eq!(outcome.tone, NoticeTone::Success);
         assert_eq!(outcome.title, "Restore complete");
         assert!(
-            outcome.body.contains("overwrote 1"),
+            outcome.body.contains("Overwritten: 1"),
             "body: {}",
             outcome.body
         );
