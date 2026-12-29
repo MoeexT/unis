@@ -743,36 +743,30 @@ impl InventoryView {
                         });
                         this._flow_task = Some(cx.spawn(async move |this, cx| {
                             let plan = bg.await;
-                            let _ = this.update(cx, |view, cx| {
-                                let strings = view.locale.strings();
-                                let selected_count = plan.selected_targets().len();
-                                let body = if selected_count == 0 {
-                                    Strings::fill(
-                                        &strings.details_slim_cache_empty,
-                                        &[("app", &plan.app_name)],
-                                    )
+                            let _ = this.update_in(cx, |view, window, cx| {
+                                if plan.selected_targets().is_empty() {
+                                    let strings = view.locale.strings();
+                                    view.modal = Some(Modal::Notice {
+                                        tone: NoticeTone::Info,
+                                        title: Strings::fill(
+                                            &strings.details_slim_cache_title,
+                                            &[("app", &plan.app_name)],
+                                        ),
+                                        body: Strings::fill(
+                                            &strings.details_slim_cache_empty,
+                                            &[("app", &plan.app_name)],
+                                        ),
+                                        show_backups: false,
+                                    });
                                 } else {
-                                    Strings::fill(
-                                        &strings.details_slim_cache_body,
-                                        &[
-                                            ("count", &selected_count.to_string()),
-                                            ("size", &format_size_bytes(plan.selected_bytes())),
-                                            (
-                                                "protected",
-                                                &plan.protected_user_data_skipped.to_string(),
-                                            ),
-                                        ],
-                                    )
-                                };
-                                view.modal = Some(Modal::Notice {
-                                    tone: NoticeTone::Info,
-                                    title: Strings::fill(
-                                        &strings.details_slim_cache_title,
-                                        &[("app", &plan.app_name)],
-                                    ),
-                                    body,
-                                    show_backups: false,
-                                });
+                                    let mode = view.default_cleanup_mode();
+                                    view.modal = Some(Modal::SlimConfirm {
+                                        app_name: plan.app_name.clone(),
+                                        plan: Box::new(plan),
+                                        mode,
+                                    });
+                                }
+                                view.modal_focus.focus(window, cx);
                                 cx.notify();
                             });
                         }));

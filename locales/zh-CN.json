@@ -170,6 +170,8 @@
   "empty_category_body": "此分类中未找到条目。",
   "no_results_title": "未找到匹配的程序",
   "no_results_body": "请尝试其他搜索词，或清除搜索以查看此分类的全部内容。",
+  "filter_no_results_title": "没有符合筛选条件的程序",
+  "filter_no_results_body": "此分类中没有符合当前筛选条件的程序。清除筛选以查看此分类的全部内容。",
   "clear_filters": "清除搜索",
   "status_counts": "{shown} / {total} 个程序",
   "status_loading": "正在刷新…",
@@ -371,6 +373,7 @@
   "leftover_summary": "推荐清理 {recommended} 项 · 待确认 {needs_decision} 项 · 保持原状 {untouched} 项",
   "leftover_snapshot_compared": "与卸载前快照对比：移除 {removed} 项，新增 {added} 项，变更 {changed} 项",
   "leftover_selected_summary": "已选择 {count} 项，约 {size}",
+  "leftover_no_selection": "未选择项目",
   "leftover_reset_selection": "恢复默认选择",
   "leftover_reset_selection_tooltip": "选中推荐清理项，取消勾选待确认项目",
   "leftover_clear_selection": "清除选择",
@@ -447,6 +450,7 @@
   ,"page_cleanup": "清理"
   ,"history_title": "操作历史"
   ,"history_intro": "本机卸载、残留清理与还原操作的时间线，仅保存在本机。"
+  ,"history_summary": "共 {total} 条 · 卸载 {uninstalls} · 清理 {cleanups} · 恢复 {restores}"
   ,"history_loading": "正在读取历史…"
   ,"history_error": "无法读取历史：{detail}"
   ,"history_retry": "重试"
@@ -459,6 +463,7 @@
   ,"history_kind_uninstall": "卸载"
   ,"history_kind_cleanup": "残留清理"
   ,"history_kind_restore": "还原"
+  ,"history_restore_title": "已从备份还原"
   ,"history_status_removed": "已确认移除"
   ,"history_status_reboot_pending": "等待重启"
   ,"history_status_still_present": "仍然存在"
@@ -577,6 +582,7 @@
   ,"settings_cat_about": "关于"
   ,"settings_cat_about_hint": "版本信息、应用更新、更新日志、开源许可证与移除 unis。"
   ,"settings_group_general_startup": "语言与启动"
+  ,"settings_group_about_info": "版本与许可"
   ,"settings_group_general_layout": "窗口与列表布局"
   ,"settings_group_general_shortcuts": "键盘快捷键"
   ,"settings_startup_page": "默认启动页面"
@@ -707,13 +713,13 @@
   ,"shortcuts_group_app": "应用操作"
   ,"shortcuts_group_navigation": "导航与窗口"
   ,"settings_no_matches": "未找到匹配的设置项。"
-  ,"filter_all": "全部"
   ,"filter_large": "大型（≥100 MB）"
   ,"filter_recent": "最近 30 天"
   ,"filter_msi": "MSI"
   ,"filter_exe": "EXE"
   ,"filter_current_user": "当前用户"
   ,"filter_all_users": "所有用户"
+  ,"filter_clear_quick": "清除筛选"
   ,"export_csv": "导出 CSV"
   ,"export_json": "导出 JSON"
   ,"export_done_title": "已导出程序列表"
@@ -896,10 +902,26 @@
   ,"cleanup_runtimes_shared_dll_ref": "在系统共享 DLL 引用计数中登记为被引用。"
   ,"cleanup_runtimes_unreferenced_note": "未在已扫描程序的导入表或配置中发现静态引用。通过插件动态加载、脚本或未登记的便携软件仍可能依赖该运行库。"
   ,"cleanup_runtimes_locate": "在列表中查看"
-  ,"cleanup_runtimes_scope_note": "每个程序仅检查安装目录顶层（最多 48 个目录项）；子目录与未登记的程序不在统计范围内。"
+  ,"cleanup_runtimes_scope_note": "每个程序最多检查三层目录、96 个文件；不跟随重解析点，未登记的便携软件不在统计范围内。"
   ,"cleanup_list_separator": "、"
   ,"details_slim_cache_action": "清理缓存…"
-  ,"details_slim_cache_title": "“{app}”就地缓存清理预览"
-  ,"details_slim_cache_body": "发现 {count} 项可清理的缓存/日志目标（共 {size}），已跳过 {protected} 项疑似用户数据/存档。清理默认先备份至隔离区。"
+  ,"details_slim_cache_title": "清理“{app}”的缓存"
   ,"details_slim_cache_empty": "未在“{app}”关联目录中发现可清理的缓存或日志文件夹。"
+  ,"details_slim_confirm_body": "unis 会先将选中的缓存与日志项备份到隔离区（共 {count} 项，约 {size}），再将其从原位置移除。"
+  ,"details_slim_confirm_permanent_body": "unis 将不创建备份，直接永久删除选中的缓存与日志项（共 {count} 项，约 {size}）。此操作无法撤销。"
+  ,"details_slim_confirm_protected": "已保留疑似用户数据或存档：{count} 项。"
+  ,"details_slim_confirm_config_kept": "已保留配置文件：{count} 项。"
+  ,"details_slim_confirm_cancel": "取消"
+  ,"details_slim_cleaning_title": "正在备份并清理缓存…"
+  ,"details_slim_cleaning_permanent_title": "正在永久删除缓存…"
+  ,"details_slim_done_title": "缓存已清理"
+  ,"details_slim_done_body": "已创建隔离区备份 {backup}（{size}），移入隔离区的项目：{count} 项。"
+  ,"details_slim_done_body_skipped": "已创建隔离区备份 {backup}（{size}），移入隔离区的项目：{count} 项。清理前已不存在：{skipped} 项。"
+  ,"details_slim_permanent_done_title": "缓存已删除"
+  ,"details_slim_permanent_done_body": "已删除项目：{count} 项。"
+  ,"details_slim_permanent_done_body_skipped": "已删除项目：{count} 项。清理前已不存在：{skipped} 项。"
+  ,"details_slim_failed_title": "无法清理缓存"
+  ,"details_slim_error": "无法清理所选缓存项：{detail}"
+  ,"details_slim_nothing_title": "没有可清理的缓存"
+  ,"details_slim_nothing_body": "这些缓存或日志文件夹可能已被其他程序移除。未做任何更改，也未创建备份。"
 }

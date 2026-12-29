@@ -28,10 +28,10 @@ use unis_core::{
     OperationHistory, OwnerMatch, OwnerObservation, OwnerWindow, OwnershipEvidence,
     OwnershipLookup, PathFacts, PlannedUninstallCommand, RegistryHive, RegistryKeyRef,
     RegistryView, RemovalState, ResolvedTheme, RuntimeAdvisory, RuntimeAdvisoryStatus,
-    RuntimeFamily, SurfacePattern, SystemAppearance, SystemHighContrastColors, SystemTheme,
-    ThemePreference, UiSettings, UninstallMode, UninstallPlan, UninstallReceipt, UninstallResult,
-    UninstallSnapshot, UninstallVerification, VolumeDisposition, WindowMaterialPreference,
-    mica_unavailable_reason,
+    RuntimeFamily, SemanticCategory, SlimmingCandidate, SlimmingPlan, SurfacePattern,
+    SystemAppearance, SystemHighContrastColors, SystemTheme, ThemePreference, UiSettings,
+    UninstallMode, UninstallPlan, UninstallReceipt, UninstallResult, UninstallSnapshot,
+    UninstallVerification, VolumeDisposition, WindowMaterialPreference, mica_unavailable_reason,
 };
 
 use crate::actions::{AppActions, ScanActionError, UninstallProgress};
@@ -97,6 +97,7 @@ struct FakeActionState {
     has_installed_uninstaller: bool,
     self_uninstall_result: Result<bool, String>,
     broken_ref_cleanups: Vec<(Vec<String>, bool)>,
+    slim_plan: Option<SlimmingPlan>,
 }
 
 struct FakeActions {
@@ -154,6 +155,7 @@ impl FakeActions {
                 has_installed_uninstaller: false,
                 self_uninstall_result: Ok(false),
                 broken_ref_cleanups: Vec::new(),
+                slim_plan: None,
             }),
         }
     }
@@ -221,6 +223,10 @@ impl FakeActions {
 
     fn set_clean_outcome(&self, result: Result<CleanupOutcome, String>) {
         self.state.lock().clean = result;
+    }
+
+    fn set_slim_plan(&self, plan: SlimmingPlan) {
+        self.state.lock().slim_plan = Some(plan);
     }
 
     fn set_backups_result(&self, result: Result<Vec<BackupSummary>, String>) {
@@ -703,6 +709,14 @@ impl AppActions for FakeActions {
             .calls
             .push(format!("analyze_shared_runtimes:{}", apps.len()));
         fake_runtime_advisories()
+    }
+
+    fn plan_app_slimming(&self, app: &InstalledApp, include_config: bool) -> SlimmingPlan {
+        let mut state = self.state.lock();
+        state.calls.push("plan_slim".to_string());
+        state.slim_plan.clone().unwrap_or_else(|| {
+            unis_core::build_slimming_plan(&app.id, &app.name, &[], include_config)
+        })
     }
 }
 
@@ -1694,6 +1708,273 @@ async fn render_all_appearance_screenshots(
         output.join("appearance-inventory-en-dark-system-components.png"),
         1.0,
     )?;
+    close_capture_window(cx, window).await?;
+
+    capture_cleanup_screens(cx, output).await?;
+    capture_history_screen(cx, output).await?;
+    capture_settings_categories(cx, output).await?;
+    capture_about_screen(cx, output).await
+}
+
+fn capture_row_sizes(count: usize, height: f32) -> std::rc::Rc<Vec<gpui_kit::Size<Pixels>>> {
+    std::rc::Rc::new(
+        (0..count)
+            .map(|_| size(px(0.), px(height)))
+            .collect::<Vec<_>>(),
+    )
+}
+
+async fn capture_settings_categories(
+    cx: &mut gpui_kit::AsyncApp,
+    output: &std::path::Path,
+) -> Result<(), String> {
+    let window = open_capture_window(
+        cx,
+        Locale::ZhCn,
+        UiSettings::default(),
+        supported_mica_system(),
+    )
+    .await?;
+    set_capture_scale(cx, &window, 1.0).await?;
+    cx.update_window(window.handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("nav-settings", cx);
+        window.render_frame(cx);
+    })
+    .map_err(|error| format!("opening settings categories for capture: {error}"))?;
+    wait(cx, 240).await;
+    for (category, name) in [
+        ("settings-cat-general", "settings-general-zh-light.png"),
+        ("settings-cat-uninstall", "settings-uninstall-zh-light.png"),
+        ("settings-cat-safety", "settings-safety-zh-light.png"),
+        (
+            "settings-cat-diagnostics",
+            "settings-diagnostics-zh-light.png",
+        ),
+    ] {
+        click_capture(cx, &window, category).await?;
+        wait(cx, 200).await;
+        scroll_settings(cx, &window, -5_000.).await?;
+        save_capture(cx, &window, output.join(name), 1.0)?;
+    }
+    close_capture_window(cx, window).await
+}
+
+async fn capture_cleanup_screens(
+    cx: &mut gpui_kit::AsyncApp,
+    output: &std::path::Path,
+) -> Result<(), String> {
+    let window = open_capture_window(
+        cx,
+        Locale::ZhCn,
+        UiSettings::default(),
+        supported_mica_system(),
+    )
+    .await?;
+    set_capture_scale(cx, &window, 1.0).await?;
+    cx.update_window(window.handle, |_, window, cx| {
+        window.click("nav-cleanup", cx);
+        window.render_frame(cx);
+    })
+    .map_err(|error| format!("opening cleanup for capture: {error}"))?;
+    wait(cx, 280).await;
+    save_capture(
+        cx,
+        &window,
+        output.join("cleanup-leftovers-zh-light.png"),
+        1.0,
+    )?;
+
+    let content = window.content.clone();
+    cx.update_window(window.handle, move |_, window, cx| {
+        let preview = cx.new(|_| {
+            crate::leftover::LeftoverPreviewView::from_session(leftover_session(), Locale::ZhCn)
+                .embedded()
+        });
+        content.update(cx, |view, cx| {
+            view.cleanup_section = crate::cleanup_page::CleanupSection::Leftovers;
+            view.cleanup_motion = None;
+            view.cleanup_leftover_review = Some(super::CleanupLeftoverReview {
+                view: preview,
+                app_name: "Contoso Editor".to_string(),
+                reboot_required: false,
+                rescan: LeftoverRescan::Target("Contoso Editor".to_string()),
+                freshness: ReviewFreshness::Fresh,
+                cleanup: CleanupState::Idle,
+            });
+            cx.notify();
+        });
+        window.render_frame(cx);
+    })
+    .map_err(|error| format!("seeding leftover review capture: {error}"))?;
+    wait(cx, 160).await;
+    save_capture(
+        cx,
+        &window,
+        output.join("cleanup-leftovers-results-zh-light.png"),
+        1.0,
+    )?;
+
+    let content = window.content.clone();
+    cx.update_window(window.handle, move |_, window, cx| {
+        content.update(cx, |view, cx| {
+            let report = fake_broken_ref_report();
+            view.cleanup_section = crate::cleanup_page::CleanupSection::BrokenReferences;
+            view.cleanup_motion = None;
+            view.cleanup_broken_row_sizes = capture_row_sizes(report.broken.len(), 96.);
+            view.cleanup_broken_skipped_row_sizes =
+                capture_row_sizes(report.skipped_offline_or_removable.len(), 96.);
+            view.broken_ref_selection.clear();
+            view.broken_ref_selection
+                .insert("shell:contoso".to_string());
+            view.sweep_report = Some(std::rc::Rc::new(report));
+            view.sweep_report_options = Some((false, true));
+            view.sweep_scanning = false;
+            cx.notify();
+        });
+        window.render_frame(cx);
+    })
+    .map_err(|error| format!("seeding broken-reference capture: {error}"))?;
+    wait(cx, 160).await;
+    save_capture(
+        cx,
+        &window,
+        output.join("cleanup-broken-refs-zh-light.png"),
+        1.0,
+    )?;
+
+    let content = window.content.clone();
+    cx.update_window(window.handle, move |_, window, cx| {
+        content.update(cx, |view, cx| {
+            let advisories = fake_runtime_advisories();
+            view.cleanup_section = crate::cleanup_page::CleanupSection::Runtimes;
+            view.cleanup_motion = None;
+            view.cleanup_runtime_row_sizes = capture_row_sizes(advisories.len(), 92.);
+            view.runtime_advisories = Some(std::rc::Rc::new(advisories));
+            view.runtime_scanning = false;
+            cx.notify();
+        });
+        window.render_frame(cx);
+    })
+    .map_err(|error| format!("seeding runtime capture: {error}"))?;
+    wait(cx, 160).await;
+    save_capture(
+        cx,
+        &window,
+        output.join("cleanup-runtimes-zh-light.png"),
+        1.0,
+    )?;
+    close_capture_window(cx, window).await
+}
+
+async fn capture_history_screen(
+    cx: &mut gpui_kit::AsyncApp,
+    output: &std::path::Path,
+) -> Result<(), String> {
+    let window = open_capture_window(
+        cx,
+        Locale::ZhCn,
+        UiSettings::default(),
+        supported_mica_system(),
+    )
+    .await?;
+    set_capture_scale(cx, &window, 1.0).await?;
+    let content = window.content.clone();
+    cx.update_window(window.handle, move |_, window, cx| {
+        content.update(cx, |view, cx| {
+            let mut history = OperationHistory::default();
+            history.push(
+                1_700_000_100,
+                HistoryKind::Cleanup {
+                    app_name: Some("Contoso Editor".to_string()),
+                    backup_id: Some("1700000000-contoso".to_string()),
+                    quarantined_targets: 3,
+                    permanently_deleted_targets: 0,
+                    skipped_targets: 1,
+                    cancelled: false,
+                    rolled_back: false,
+                },
+            );
+            history.push(
+                1_700_000_200,
+                HistoryKind::Uninstall {
+                    app_id: "fabrikam".to_string(),
+                    app_name: "Fabrikam Viewer".to_string(),
+                    receipt: None,
+                    error: Some("The uninstaller could not be started.".to_string()),
+                    rechecked_at: None,
+                },
+            );
+            history.push(
+                1_700_000_300,
+                HistoryKind::Restore {
+                    backup_id: "1700000000-contoso".to_string(),
+                    restored_targets: 2,
+                    overwritten_targets: 0,
+                    selected: false,
+                },
+            );
+            history.push(1_700_000_400, history_reboot_pending_kind(1_700_000_400));
+            view.history.history = history;
+            view.history.utc_offset_seconds = 8 * 3_600;
+            view.history.loaded = true;
+            view.history.loading = false;
+            view.history.error = None;
+            view.history.save_error = None;
+            cx.notify();
+        });
+        window.click("nav-history", cx);
+        window.render_frame(cx);
+    })
+    .map_err(|error| format!("opening history for capture: {error}"))?;
+    wait(cx, 280).await;
+    save_capture(
+        cx,
+        &window,
+        output.join("history-timeline-zh-light.png"),
+        1.0,
+    )?;
+    close_capture_window(cx, window).await
+}
+
+async fn capture_about_screen(
+    cx: &mut gpui_kit::AsyncApp,
+    output: &std::path::Path,
+) -> Result<(), String> {
+    let window = open_capture_window(
+        cx,
+        Locale::ZhCn,
+        UiSettings::default(),
+        supported_mica_system(),
+    )
+    .await?;
+    set_capture_scale(cx, &window, 1.0).await?;
+    open_settings(cx, &window).await?;
+    cx.update_window(window.handle, |_, window, cx| {
+        window.click("settings-cat-about", cx);
+        window.render_frame(cx);
+    })
+    .map_err(|error| format!("opening about for capture: {error}"))?;
+    wait(cx, 280).await;
+    save_capture(cx, &window, output.join("settings-about-zh-light.png"), 1.0)?;
+    click_capture(cx, &window, "settings-about-whats-new").await?;
+    wait(cx, 220).await;
+    save_capture(
+        cx,
+        &window,
+        output.join("settings-about-expanded-zh-light.png"),
+        1.0,
+    )?;
+    click_capture(cx, &window, "settings-about-whats-new").await?;
+    wait(cx, 160).await;
+    click_capture(cx, &window, "settings-about-licenses").await?;
+    wait(cx, 220).await;
+    save_capture(
+        cx,
+        &window,
+        output.join("settings-about-licenses-zh-light.png"),
+        1.0,
+    )?;
     close_capture_window(cx, window).await
 }
 
@@ -2122,6 +2403,26 @@ fn loads_in_background_filters_and_clears_filters(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     view.read_with(cx, |view, cx| {
+        assert!(view.filter.query.is_empty());
+        assert_eq!(view.table.read(cx).delegate().rows_count(cx), 2);
+    });
+
+    cx.update(|window, cx| {
+        window.click("filter-chip-large", cx);
+        window.render_frame(cx);
+    });
+    view.read_with(cx, |view, cx| {
+        assert_eq!(view.filter.quick, unis_core::QuickFilter::Large);
+        assert_eq!(view.table.read(cx).delegate().rows_count(cx), 0);
+    });
+    cx.update(|window, cx| {
+        assert!(window.try_find("clear-filters").is_some());
+        window.click("clear-filters", cx);
+        window.render_frame(cx);
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |view, cx| {
+        assert_eq!(view.filter.quick, unis_core::QuickFilter::All);
         assert!(view.filter.query.is_empty());
         assert_eq!(view.table.read(cx).delegate().rows_count(cx), 2);
     });
@@ -5930,6 +6231,7 @@ fn manual_leftover_scan_runs_fresh_and_preserves_review_selection(cx: &mut TestA
         vec!["scan_target:Contoso".to_string()]
     );
     cx.update(|window, cx| {
+        assert_eq!(window.find("scan-global").label(), Some("Scan this PC"));
         window.click("leftover-clear-selection", cx);
         window.render_frame(cx);
     });
@@ -6105,6 +6407,7 @@ fn global_leftover_scan_shows_review_only_preview(cx: &mut TestAppContext) {
     });
     cx.update(|window, _| {
         assert!(window.try_find("leftover-global-notice").is_some());
+        assert_eq!(window.find("scan-global").label(), Some("Rescan this PC"));
     });
     assert_eq!(
         actions
@@ -7788,6 +8091,82 @@ fn cleanup_scan_card_fits_at_supported_scales(cx: &mut TestAppContext) {
             assert!(start.origin.x + start.size.width <= px(901.));
         });
     }
+    let report = fake_broken_ref_report();
+    let broken_rows = report.broken.len();
+    let skipped_rows = report.skipped_offline_or_removable.len();
+    view.update(cx, |view, cx| {
+        view.cleanup_section = crate::cleanup_page::CleanupSection::BrokenReferences;
+        view.cleanup_motion = None;
+        view.cleanup_broken_row_sizes = capture_row_sizes(broken_rows, 96.);
+        view.cleanup_broken_skipped_row_sizes = capture_row_sizes(skipped_rows, 96.);
+        view.broken_ref_selection.clear();
+        view.broken_ref_selection
+            .insert("shell:contoso".to_string());
+        view.sweep_report = Some(std::rc::Rc::new(report));
+        view.sweep_report_options = Some((false, true));
+        view.sweep_scanning = false;
+        cx.notify();
+    });
+    for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+        cx.simulate_window_scale_factor_change(handle, scale);
+        cx.simulate_window_resize(handle, size(px(900.), px(560.)));
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            let card = window.find("cleanup-broken-card").bounds();
+            assert!(card.origin.x >= px(0.) && card.origin.y >= px(0.));
+            assert!(
+                card.origin.x + card.size.width <= px(901.),
+                "broken-reference card overflows horizontally at {scale}"
+            );
+            for id in [
+                "cleanup-scan-broken",
+                "cleanup-broken-toolbar",
+                "cleanup-broken-cleanup-selected",
+                "cleanup-broken-result",
+            ] {
+                let bounds = window.find(id).bounds();
+                assert!(bounds.size.width > px(0.), "{id} visible at {scale}");
+                assert!(
+                    bounds.origin.x >= px(0.) && bounds.origin.x + bounds.size.width <= px(901.),
+                    "{id} overflows horizontally at {scale}"
+                );
+            }
+        });
+    }
+    view.update(cx, |view, cx| {
+        let advisories = fake_runtime_advisories();
+        view.cleanup_section = crate::cleanup_page::CleanupSection::Runtimes;
+        view.cleanup_motion = None;
+        view.cleanup_runtime_row_sizes = capture_row_sizes(advisories.len(), 92.);
+        view.runtime_advisories = Some(std::rc::Rc::new(advisories));
+        view.runtime_scanning = false;
+        cx.notify();
+    });
+    for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+        cx.simulate_window_scale_factor_change(handle, scale);
+        cx.simulate_window_resize(handle, size(px(900.), px(560.)));
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            let card = window.find("cleanup-runtimes-card").bounds();
+            assert!(card.origin.x >= px(0.) && card.origin.y >= px(0.));
+            assert!(
+                card.origin.x + card.size.width <= px(901.),
+                "shared-runtime card overflows horizontally at {scale}"
+            );
+            for id in [
+                "cleanup-scan-runtimes",
+                "cleanup-runtimes-result",
+                "cleanup-runtime-item-0",
+            ] {
+                let bounds = window.find(id).bounds();
+                assert!(bounds.size.width > px(0.), "{id} visible at {scale}");
+                assert!(
+                    bounds.origin.x >= px(0.) && bounds.origin.x + bounds.size.width <= px(901.),
+                    "{id} overflows horizontally at {scale}"
+                );
+            }
+        });
+    }
     view.read_with(cx, |view, _| {
         assert_eq!(view.page, super::InventoryPage::Cleanup);
         assert!(view.modal.is_none());
@@ -8513,6 +8892,123 @@ fn keyboard_opens_uninstall_with_delete_and_closes_with_escape(cx: &mut TestAppC
         assert!(view.modal.is_none());
         assert!(view.search.read(cx).focus_handle(cx).is_focused(window));
     });
+}
+
+#[gpui_kit::test]
+fn search_shortcut_follows_the_active_page_and_delete_is_list_only(cx: &mut TestAppContext) {
+    let actions = Arc::new(FakeActions::new());
+    let (view, cx) =
+        open_view_with_actions(cx, FakeSource::ok(fixture_apps()), actions, Locale::En);
+    cx.run_until_parked();
+    cx.update(|window, cx| window.render_frame(cx));
+
+    cx.simulate_keystrokes("enter");
+    cx.update(|window, cx| window.render_frame(cx));
+
+    cx.simulate_keystrokes("ctrl-7");
+    cx.update(|window, cx| window.render_frame(cx));
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.page, super::InventoryPage::Settings);
+    });
+
+    cx.simulate_keystrokes("delete");
+    cx.update(|window, cx| window.render_frame(cx));
+    view.read_with(cx, |view, _| {
+        assert!(
+            view.modal.is_none(),
+            "delete must not uninstall from a hidden list"
+        );
+    });
+
+    cx.simulate_keystrokes("ctrl-f");
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+        let view = view.read(cx);
+        assert!(
+            view.settings_search
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        );
+        assert!(!view.search.read(cx).focus_handle(cx).is_focused(window));
+    });
+
+    // Leaving Settings with the filter focused hands focus to the page root so
+    // shortcuts keep working on the list page.
+    cx.simulate_keystrokes("ctrl-1");
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(view.read(cx).page_focus.is_focused(window));
+    });
+    cx.simulate_keystrokes("ctrl-f");
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(
+            view.read(cx)
+                .search
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        );
+    });
+
+    cx.simulate_keystrokes("ctrl-7");
+    cx.update(|window, cx| window.render_frame(cx));
+    cx.simulate_keystrokes("ctrl-f");
+    cx.update(|window, cx| window.render_frame(cx));
+
+    cx.simulate_keystrokes("ctrl-6");
+    cx.update(|window, cx| window.render_frame(cx));
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.page, super::InventoryPage::Cleanup);
+    });
+    cx.simulate_keystrokes("ctrl-f");
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+        let view = view.read(cx);
+        assert!(
+            view.scan_target_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        );
+    });
+
+    cx.simulate_keystrokes("ctrl-5");
+    cx.update(|window, cx| window.render_frame(cx));
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.page, super::InventoryPage::History);
+    });
+    cx.simulate_keystrokes("delete");
+    cx.update(|window, cx| window.render_frame(cx));
+    view.read_with(cx, |view, _| {
+        assert!(view.modal.is_none(), "delete must ignore history rows");
+    });
+
+    cx.simulate_keystrokes("ctrl-1");
+    cx.update(|window, cx| window.render_frame(cx));
+    cx.simulate_keystrokes("enter");
+    cx.update(|window, cx| window.render_frame(cx));
+    cx.simulate_keystrokes("delete");
+    cx.update(|window, cx| window.render_frame(cx));
+    view.read_with(cx, |view, _| {
+        assert!(matches!(
+            view.modal,
+            Some(super::Modal::UninstallConfirm { .. })
+        ));
+    });
+    cx.simulate_keystrokes("ctrl-f");
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+        let view = view.read(cx);
+        assert!(!view.search.read(cx).focus_handle(cx).is_focused(window));
+        assert!(matches!(
+            view.modal,
+            Some(super::Modal::UninstallConfirm { .. })
+        ));
+    });
+    cx.simulate_keystrokes("escape");
+    cx.update(|window, cx| window.render_frame(cx));
 }
 
 #[gpui_kit::test]
@@ -10920,7 +11416,7 @@ fn installer_source_filters_are_only_offered_where_they_apply(cx: &mut TestAppCo
         window.render_frame(cx);
         assert!(window.try_find("filter-chip-msi").is_none());
         assert!(window.try_find("filter-chip-exe").is_none());
-        assert!(window.try_find("filter-chip-all").is_some());
+        assert!(window.try_find("clear-quick-filter").is_none());
     });
     view.read_with(cx, |view, cx| {
         assert_eq!(view.filter.quick, unis_core::QuickFilter::All);
@@ -10951,7 +11447,8 @@ fn daily_ux_quick_filters_export_context_menu_columns_and_integration(cx: &mut T
     cx.run_until_parked();
     cx.update(|window, cx| window.render_frame(cx));
 
-    // Quick filters narrow rows cleanly and reset via filter-chip-all.
+    // Quick filters narrow rows cleanly; the contextual clear action restores
+    // the unfiltered list without a permanent All chip.
     cx.update(|window, cx| {
         window.click("filter-chip-user", cx);
         window.render_frame(cx);
@@ -10960,7 +11457,22 @@ fn daily_ux_quick_filters_export_context_menu_columns_and_integration(cx: &mut T
         assert_eq!(view.table.read(cx).delegate().rows_count(cx), 1);
     });
     cx.update(|window, cx| {
-        window.click("filter-chip-all", cx);
+        assert!(window.try_find("clear-quick-filter").is_some());
+        window.click("clear-quick-filter", cx);
+        window.render_frame(cx);
+    });
+    view.read_with(cx, |view, cx| {
+        assert_eq!(view.table.read(cx).delegate().rows_count(cx), 2);
+    });
+    cx.update(|window, cx| {
+        window.click("filter-chip-user", cx);
+        window.render_frame(cx);
+    });
+    view.read_with(cx, |view, cx| {
+        assert_eq!(view.table.read(cx).delegate().rows_count(cx), 1);
+    });
+    cx.update(|window, cx| {
+        window.click("filter-chip-user", cx);
         window.render_frame(cx);
     });
     view.read_with(cx, |view, cx| {
@@ -11654,6 +12166,26 @@ fn cleanup_broken_refs_support_single_and_batch_cleanup_with_backup_choice(
         _ => panic!("expected broken-reference confirmation"),
     });
     cx.update(|window, cx| {
+        window.click("broken-ref-cleanup-cancel", cx);
+        window.render_frame(cx);
+    });
+    view.read_with(cx, |view, _| assert!(view.modal.is_none()));
+    cx.update(|window, cx| {
+        assert!(
+            view.read(cx).page_focus.is_focused(window),
+            "cancelling a Cleanup dialog keeps focus on the page root"
+        );
+        window.click("cleanup-broken-delete-0", cx);
+        window.render_frame(cx);
+    });
+    view.read_with(cx, |view, _| match &view.modal {
+        Some(Modal::BrokenRefCleanupConfirm { candidates, .. }) => {
+            assert_eq!(candidates.len(), 1);
+            assert_eq!(candidates[0].id, "path:3");
+        }
+        _ => panic!("expected broken-reference confirmation after retry"),
+    });
+    cx.update(|window, cx| {
         window.click("broken-ref-cleanup-backup", cx);
         window.render_frame(cx);
         window.click("broken-ref-cleanup-confirm", cx);
@@ -11670,6 +12202,23 @@ fn cleanup_broken_refs_support_single_and_batch_cleanup_with_backup_choice(
         actions.broken_ref_cleanups(),
         vec![(vec!["path:3".to_string()], false)]
     );
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(
+            view.read(cx).task_focus.is_focused(window),
+            "broken-reference cleanup hands focus to the task outcome"
+        );
+    });
+    cx.simulate_keystrokes("ctrl-7");
+    cx.update(|window, cx| window.render_frame(cx));
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.page, super::InventoryPage::Settings);
+    });
+    cx.simulate_keystrokes("ctrl-6");
+    cx.update(|window, cx| window.render_frame(cx));
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.page, super::InventoryPage::Cleanup);
+    });
 
     cx.update(|window, cx| {
         window.click("cleanup-broken-select-all", cx);
@@ -11836,5 +12385,290 @@ fn mouse_back_and_forward_navigate_pages_settings_and_modals(cx: &mut TestAppCon
     view.read_with(cx, |view, _| {
         assert!(view.modal.is_none());
         assert_eq!(view.page, super::InventoryPage::Settings);
+    });
+}
+
+fn fake_slim_plan(include_config: bool) -> SlimmingPlan {
+    SlimmingPlan {
+        app_id: "contoso".to_string(),
+        app_name: "Contoso Editor".to_string(),
+        include_config,
+        backup_by_default: true,
+        items: vec![
+            SlimmingCandidate {
+                path: r"C:\Users\Contoso\AppData\Local\Contoso\Cache".to_string(),
+                category: SemanticCategory::CacheOrTemp,
+                size_bytes: 2048,
+                selected: true,
+                blocked_reason: None,
+            },
+            SlimmingCandidate {
+                path: r"C:\Users\Contoso\AppData\Local\Contoso\logs".to_string(),
+                category: SemanticCategory::LogsOrDumps,
+                size_bytes: 512,
+                selected: true,
+                blocked_reason: None,
+            },
+            SlimmingCandidate {
+                path: r"C:\Users\Contoso\AppData\Roaming\Contoso\config".to_string(),
+                category: SemanticCategory::Config,
+                size_bytes: 256,
+                selected: include_config,
+                blocked_reason: None,
+            },
+            SlimmingCandidate {
+                path: r"C:\Users\Contoso\AppData\Roaming\Contoso\saves".to_string(),
+                category: SemanticCategory::UserDataOrSaves,
+                size_bytes: 4096,
+                selected: false,
+                blocked_reason: Some(
+                    "Suspected user data or saves are never selected.".to_string(),
+                ),
+            },
+        ],
+        protected_user_data_skipped: 1,
+    }
+}
+
+#[gpui_kit::test]
+fn cache_slimming_confirms_and_cleans_verified_cache_targets(cx: &mut TestAppContext) {
+    let actions = Arc::new(FakeActions::new());
+    actions.set_slim_plan(fake_slim_plan(false));
+    let (view, cx) = open_view_with_actions(
+        cx,
+        FakeSource::ok(fixture_apps()),
+        actions.clone(),
+        Locale::En,
+    );
+    cx.run_until_parked();
+    cx.update(|window, cx| window.render_frame(cx));
+
+    cx.update(|window, cx| {
+        window.click("details-slim-cache", cx);
+        window.render_frame(cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| window.render_frame(cx));
+    view.read_with(cx, |view, _| {
+        assert!(matches!(
+            view.modal,
+            Some(Modal::SlimConfirm {
+                mode: CleanupMode::Backup,
+                ..
+            })
+        ));
+    });
+    cx.update(|window, cx| {
+        assert!(view.read(cx).modal_focus.is_focused(window));
+        assert!(window.try_find("slim-cleanup-confirm").is_some());
+        assert!(window.try_find("slim-cleanup-cancel").is_some());
+        assert!(window.try_find("slim-cleanup-backup").is_some());
+        assert!(window.try_find("modal-ok").is_none());
+    });
+    assert!(!actions.calls().contains(&"clean".to_string()));
+
+    cx.update(|window, cx| {
+        window.click("slim-cleanup-cancel", cx);
+        window.render_frame(cx);
+    });
+    view.read_with(cx, |view, _| assert!(view.modal.is_none()));
+    cx.update(|window, cx| {
+        assert!(
+            view.read(cx)
+                .search
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window),
+            "cancelling the cache dialog returns focus to the search field"
+        );
+    });
+    assert!(!actions.calls().contains(&"clean".to_string()));
+
+    cx.update(|window, cx| {
+        window.click("details-slim-cache", cx);
+        window.render_frame(cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| window.render_frame(cx));
+    cx.update(|window, cx| {
+        window.click("slim-cleanup-confirm", cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| window.render_frame(cx));
+    view.read_with(cx, |view, _| {
+        assert!(view.modal.is_none());
+        let outcome = view.tasks.outcome().expect("cache cleanup outcome");
+        assert_eq!(outcome.tone, NoticeTone::Success);
+        assert_eq!(outcome.title, "Cache cleaned");
+        assert_eq!(outcome.action, Some(TaskOutcomeAction::ViewBackups));
+        assert!(
+            outcome
+                .body
+                .contains("Quarantine backup 1700000000-contoso"),
+            "{}",
+            outcome.body
+        );
+    });
+    let cleaned = actions.cleaned_targets();
+    assert_eq!(cleaned.len(), 1);
+    let labels: Vec<String> = cleaned[0]
+        .iter()
+        .map(crate::leftover::target_label)
+        .collect();
+    assert_eq!(
+        labels,
+        vec![
+            r"C:\Users\Contoso\AppData\Local\Contoso\Cache".to_string(),
+            r"C:\Users\Contoso\AppData\Local\Contoso\logs".to_string(),
+        ]
+    );
+    assert!(actions.calls().iter().any(|call| call == "clean"));
+}
+
+#[gpui_kit::test]
+fn cache_slimming_honors_permanent_mode_and_reports_failures(cx: &mut TestAppContext) {
+    let actions = Arc::new(FakeActions::new());
+    actions.set_slim_plan(fake_slim_plan(true));
+    actions.set_clean_outcome(Ok(CleanupOutcome::Deleted {
+        deleted_targets: 3,
+        skipped_targets: 1,
+    }));
+    let (view, cx) = open_view_with_actions(
+        cx,
+        FakeSource::sequence([Ok(fixture_apps()), Ok(fixture_apps()), Ok(fixture_apps())]),
+        actions.clone(),
+        Locale::En,
+    );
+    cx.run_until_parked();
+    cx.update(|window, cx| window.render_frame(cx));
+
+    cx.update(|window, cx| {
+        window.click("details-slim-cache", cx);
+        window.render_frame(cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| window.render_frame(cx));
+    cx.update(|window, cx| {
+        window.click("slim-cleanup-backup", cx);
+        window.render_frame(cx);
+    });
+    view.read_with(cx, |view, _| {
+        assert!(matches!(
+            view.modal,
+            Some(Modal::SlimConfirm {
+                mode: CleanupMode::Permanent,
+                ..
+            })
+        ));
+    });
+    cx.update(|window, cx| {
+        window.click("slim-cleanup-confirm", cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| window.render_frame(cx));
+    view.read_with(cx, |view, _| {
+        assert!(view.modal.is_none());
+        let outcome = view
+            .tasks
+            .outcome()
+            .expect("permanent cache cleanup outcome");
+        assert_eq!(outcome.tone, NoticeTone::Success);
+        assert_eq!(outcome.title, "Cache deleted");
+        assert!(
+            outcome.body.contains("Items deleted: 3"),
+            "{}",
+            outcome.body
+        );
+        assert!(
+            outcome.body.contains("No longer present before cleanup: 1"),
+            "{}",
+            outcome.body
+        );
+        assert!(outcome.action.is_none());
+    });
+    let cleaned = actions.cleaned_targets();
+    assert_eq!(cleaned.len(), 1);
+    assert_eq!(
+        cleaned[0].len(),
+        3,
+        "cache, log, and opted-in config targets are cleaned"
+    );
+    assert!(actions.calls().iter().any(|call| call == "clean_permanent"));
+    assert!(!actions.calls().iter().any(|call| call == "clean"));
+
+    actions.set_clean_outcome(Err("cache folder is in use".to_string()));
+    cx.update(|window, cx| {
+        window.click("details-slim-cache", cx);
+        window.render_frame(cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| window.render_frame(cx));
+    cx.update(|window, cx| {
+        window.click("slim-cleanup-confirm", cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| window.render_frame(cx));
+    view.read_with(cx, |view, _| {
+        assert!(view.modal.is_none());
+        let outcome = view.tasks.outcome().expect("cache cleanup failure outcome");
+        assert_eq!(outcome.tone, NoticeTone::Error);
+        assert_eq!(outcome.title, "Could not clean cache");
+        assert!(
+            outcome.body.contains("cache folder is in use"),
+            "{}",
+            outcome.body
+        );
+        assert!(outcome.action.is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn cache_slimming_confirm_fits_at_supported_scales(cx: &mut TestAppContext) {
+    let actions = Arc::new(FakeActions::new());
+    actions.set_slim_plan(fake_slim_plan(false));
+    let (view, cx) =
+        open_view_with_actions(cx, FakeSource::ok(fixture_apps()), actions, Locale::En);
+    cx.run_until_parked();
+    cx.update(|window, cx| window.render_frame(cx));
+    cx.update(|window, cx| {
+        window.click("details-slim-cache", cx);
+        window.render_frame(cx);
+    });
+    cx.run_until_parked();
+    let handle = cx.windows()[0];
+    for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+        cx.simulate_window_scale_factor_change(handle, scale);
+        cx.simulate_window_resize(handle, size(px(900.), px(560.)));
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            let card = window.find("modal-card").bounds();
+            let confirm = window.find("slim-cleanup-confirm").bounds();
+            let cancel = window.find("slim-cleanup-cancel").bounds();
+            assert!(
+                card.origin.x >= px(0.) && card.origin.y >= px(0.),
+                "card outside the window at {scale}"
+            );
+            assert!(
+                card.origin.x + card.size.width <= px(901.),
+                "modal overflows horizontally at {scale}"
+            );
+            assert!(
+                card.origin.y + card.size.height <= px(561.),
+                "modal overflows vertically at {scale}"
+            );
+            assert!(confirm.size.width > px(0.), "confirm visible at {scale}");
+            assert!(
+                confirm.origin.x + confirm.size.width <= px(901.),
+                "confirm overflows horizontally at {scale}"
+            );
+            assert!(
+                confirm.origin.y + confirm.size.height <= px(561.),
+                "confirm below the viewport at {scale}"
+            );
+            assert!(cancel.size.width > px(0.), "cancel visible at {scale}");
+        });
+    }
+    view.read_with(cx, |view, _| {
+        assert!(matches!(view.modal, Some(Modal::SlimConfirm { .. })));
     });
 }

@@ -15,7 +15,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     clipboard::Clipboard,
-    color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState},
+    color_picker::{ColorPickerEvent, ColorPickerState, ColorSelect},
     h_flex,
     input::{InputEvent, InputState},
     scroll::ScrollableElement as _,
@@ -39,11 +39,11 @@ use unis_core::{
     IrreversibleChange, JobState, LeftoverTarget, MaterialUnavailableReason, MotionPreference,
     NAME_COLUMN_MAX_WIDTH, NAME_COLUMN_MIN_WIDTH, OperationHistory, OwnerObservation, OwnerWindow,
     OwnershipLookup, PUBLISHER_COLUMN_MAX_WIDTH, PUBLISHER_COLUMN_MIN_WIDTH, Palette, RemovalState,
-    ResolvedAppearance, SIZE_COLUMN_MAX_WIDTH, SIZE_COLUMN_MIN_WIDTH, SortDirection, SortSpec,
-    SurfacePattern, SystemAppearance, ThemePreference, UiSettings, UninstallMode, UninstallPlan,
-    UninstallReceipt, UninstallResult, VERSION_COLUMN_MAX_WIDTH, VERSION_COLUMN_MIN_WIDTH,
-    VisibleColumns, WindowMaterialPreference, material_unavailable_reason, query_app_indices,
-    registry_key_display_path,
+    ResolvedAppearance, SIZE_COLUMN_MAX_WIDTH, SIZE_COLUMN_MIN_WIDTH, SemanticCategory,
+    SlimmingPlan, SortDirection, SortSpec, SurfacePattern, SystemAppearance, ThemePreference,
+    UiSettings, UninstallMode, UninstallPlan, UninstallReceipt, UninstallResult,
+    VERSION_COLUMN_MAX_WIDTH, VERSION_COLUMN_MIN_WIDTH, VisibleColumns, WindowMaterialPreference,
+    material_unavailable_reason, query_app_indices, registry_key_display_path,
 };
 
 use crate::actions::{AppActions, ScanActionError, SystemActions, UninstallProgress};
@@ -632,6 +632,11 @@ pub(crate) enum Modal {
         freshness: ReviewFreshness,
         mode: CleanupMode,
     },
+    SlimConfirm {
+        app_name: String,
+        plan: Box<SlimmingPlan>,
+        mode: CleanupMode,
+    },
     BrokenRefCleanupConfirm {
         candidates: Vec<BrokenRefCandidate>,
         backup: bool,
@@ -675,6 +680,7 @@ fn modal_motion_key(modal: &Modal) -> &'static str {
         Modal::Notice { .. } => "notice",
         Modal::Leftovers { .. } => "leftovers",
         Modal::CleanupConfirm { .. } => "cleanup-confirm",
+        Modal::SlimConfirm { .. } => "slim-confirm",
         Modal::BrokenRefCleanupConfirm { .. } => "broken-ref-cleanup-confirm",
         Modal::Backups { .. } => "backups",
         Modal::RestoreConfirm { .. } => "restore-confirm",
@@ -2151,10 +2157,36 @@ impl InventoryView {
         cx.notify();
     }
 
+    /// Focus the visible search field of the active page, or the page root
+    /// when the page has no search field of its own.
+    fn focus_active_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.page {
+            InventoryPage::Settings => {
+                self.settings_search.update(cx, |input, cx| {
+                    input.focus(window, cx);
+                });
+            }
+            InventoryPage::Cleanup if self.cleanup_section == CleanupSection::Leftovers => {
+                self.scan_target_input.update(cx, |input, cx| {
+                    input.focus(window, cx);
+                });
+            }
+            InventoryPage::Cleanup | InventoryPage::History => {
+                self.page_focus.focus(window, cx);
+            }
+            _ => {
+                self.search.update(cx, |input, cx| {
+                    input.focus(window, cx);
+                });
+            }
+        }
+    }
+
     fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.search.update(cx, |input, cx| {
-            input.focus(window, cx);
-        });
+        if self.modal.is_some() {
+            return;
+        }
+        self.focus_active_search(window, cx);
         cx.notify();
     }
 
@@ -2229,8 +2261,18 @@ impl InventoryView {
     }
 
     fn apply_page(&mut self, page: InventoryPage, window: &mut Window, cx: &mut Context<Self>) {
-        let content_focused = self.search.read(cx).focus_handle(cx).is_focused(window)
+        let list_focused = self.search.read(cx).focus_handle(cx).is_focused(window)
             || self.table.read(cx).focus_handle(cx).is_focused(window);
+        let auxiliary_focused = self
+            .settings_search
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+            || self
+                .scan_target_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window);
         let previous = self.page;
         if previous.category().is_some()
             && let Some(selected) = &self.selected_id
@@ -2260,13 +2302,15 @@ impl InventoryView {
             self.set_selected_id(preferred);
             self.rebuild_rows(cx);
         }
-        // The search field and table unmount on the settings page; hand focus
-        // to the page root so shortcuts keep working without stealing focus
-        // from the tab that was just clicked.
-        if matches!(
+        // Search fields and the table unmount when switching between list and
+        // non-list pages; hand focus to the page root so shortcuts keep
+        // working without stealing focus from the tab that was just clicked.
+        let target_hides_list = matches!(
             page,
             InventoryPage::Settings | InventoryPage::History | InventoryPage::Cleanup
-        ) && content_focused
+        );
+        if (target_hides_list && (list_focused || auxiliary_focused))
+            || (page.category().is_some() && auxiliary_focused)
         {
             self.page_focus.focus(window, cx);
         }
@@ -3394,9 +3438,7 @@ impl InventoryView {
                     .take_if(|review| review.rescan.same_target(&rescan));
             }
         }
-        self.search.update(cx, |input, cx| {
-            input.focus(window, cx);
-        });
+        self.focus_active_search(window, cx);
         cx.notify();
     }
 
@@ -3407,16 +3449,12 @@ impl InventoryView {
         }
         let Some(modal) = self.modal.take() else {
             if self.tasks.outcome().is_some() && self.tasks.dismiss_outcome() {
-                self.search.update(cx, |input, cx| {
-                    input.focus(window, cx);
-                });
+                self.focus_active_search(window, cx);
                 cx.notify();
                 return;
             }
             if self.tasks.hide() {
-                self.search.update(cx, |input, cx| {
-                    input.focus(window, cx);
-                });
+                self.focus_active_search(window, cx);
                 cx.notify();
             }
             return;
@@ -3494,9 +3532,7 @@ impl InventoryView {
         if self.modal.is_some() {
             self.modal_focus.focus(window, cx);
         } else {
-            self.search.update(cx, |input, cx| {
-                input.focus(window, cx);
-            });
+            self.focus_active_search(window, cx);
         }
         cx.notify();
     }
@@ -3504,6 +3540,7 @@ impl InventoryView {
     fn uninstall_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.modal.is_some()
             || self.tasks.active().is_some()
+            || self.page.category().is_none()
             || self.search.read(cx).focus_handle(cx).is_focused(window)
         {
             return;
@@ -4533,13 +4570,18 @@ impl InventoryView {
     }
 
     fn set_cleanup_mode(&mut self, backup: bool, cx: &mut Context<Self>) {
-        if let Some(Modal::CleanupConfirm { mode, .. }) = &mut self.modal {
-            *mode = if backup {
-                CleanupMode::Backup
-            } else {
-                CleanupMode::Permanent
-            };
-            cx.notify();
+        let mode = if backup {
+            CleanupMode::Backup
+        } else {
+            CleanupMode::Permanent
+        };
+        match &mut self.modal {
+            Some(Modal::CleanupConfirm { mode: current, .. })
+            | Some(Modal::SlimConfirm { mode: current, .. }) => {
+                *current = mode;
+                cx.notify();
+            }
+            _ => {}
         }
     }
 
@@ -4577,6 +4619,62 @@ impl InventoryView {
         } else {
             self.locale.strings().leftover_cleaning_title.clone()
         };
+        self.spawn_cleanup_job(window, cx, session, mode, title, move |view, result, cx| {
+            view.finish_cleanup(
+                leftovers.clone(),
+                app_name.clone(),
+                reboot_required,
+                rescan.clone(),
+                result,
+                cx,
+            );
+        });
+    }
+
+    fn cancel_slim_cleanup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.modal, Some(Modal::SlimConfirm { .. })) {
+            self.modal = None;
+            self.focus_active_search(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn confirm_slim_cleanup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Modal::SlimConfirm {
+            app_name,
+            plan,
+            mode,
+        }) = self.modal.take()
+        else {
+            return;
+        };
+        let session = unis_app::slimming_session(&plan);
+        if session.summary().selected_count == 0 {
+            self.modal = None;
+            self.focus_active_search(window, cx);
+            cx.notify();
+            return;
+        }
+        let strings = self.locale.strings();
+        let title = if mode == CleanupMode::Permanent {
+            strings.details_slim_cleaning_permanent_title.clone()
+        } else {
+            strings.details_slim_cleaning_title.clone()
+        };
+        self.spawn_cleanup_job(window, cx, session, mode, title, move |view, result, cx| {
+            view.finish_slim_cleanup(&app_name, result, cx);
+        });
+    }
+
+    fn spawn_cleanup_job(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        session: LeftoverPreviewSession,
+        mode: CleanupMode,
+        title: String,
+        finish: impl Fn(&mut Self, Result<CleanupOutcome, String>, &mut Context<Self>) + 'static,
+    ) {
         let start = self.tasks.start(
             title,
             TaskStage::Cleanup {
@@ -4609,14 +4707,7 @@ impl InventoryView {
                     CleanupFlowEvent::Finished(result) => {
                         let _ = this.update(cx, |view, cx| {
                             if view.tasks.finish(id) {
-                                view.finish_cleanup(
-                                    leftovers,
-                                    app_name,
-                                    reboot_required,
-                                    rescan,
-                                    result,
-                                    cx,
-                                );
+                                finish(view, result, cx);
                             }
                         });
                         break;
@@ -4625,6 +4716,102 @@ impl InventoryView {
             }
         }));
         self.task_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn finish_slim_cleanup(
+        &mut self,
+        app_name: &str,
+        result: Result<CleanupOutcome, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let strings = self.locale.strings();
+        let history_kind = cleanup_history_kind(app_name, &result);
+        match result {
+            Ok(CleanupOutcome::Completed {
+                manifest,
+                skipped_targets,
+            }) => {
+                self.clear_leftover_cache();
+                self.reload(cx);
+                self.refresh_backups(cx);
+                let count = manifest.entries.len().to_string();
+                let size = format_size_bytes(manifest.total_size_bytes());
+                let skipped = skipped_targets.to_string();
+                let mut values = vec![
+                    ("backup", manifest.id.as_str()),
+                    ("count", count.as_str()),
+                    ("size", size.as_str()),
+                ];
+                let template = if skipped_targets == 0 {
+                    &strings.details_slim_done_body
+                } else {
+                    values.push(("skipped", skipped.as_str()));
+                    &strings.details_slim_done_body_skipped
+                };
+                let outcome = TaskOutcome::new(
+                    NoticeTone::Success,
+                    strings.details_slim_done_title.clone(),
+                    Strings::fill(template, &values),
+                )
+                .with_backups();
+                self.tasks.show_outcome(outcome);
+            }
+            Ok(CleanupOutcome::Deleted {
+                deleted_targets,
+                skipped_targets,
+            }) => {
+                self.clear_leftover_cache();
+                self.reload(cx);
+                let count = deleted_targets.to_string();
+                let skipped = skipped_targets.to_string();
+                let mut values = vec![("count", count.as_str())];
+                let template = if skipped_targets == 0 {
+                    &strings.details_slim_permanent_done_body
+                } else {
+                    values.push(("skipped", skipped.as_str()));
+                    &strings.details_slim_permanent_done_body_skipped
+                };
+                let outcome = TaskOutcome::new(
+                    NoticeTone::Success,
+                    strings.details_slim_permanent_done_title.clone(),
+                    Strings::fill(template, &values),
+                );
+                self.tasks.show_outcome(outcome);
+            }
+            Ok(CleanupOutcome::NothingToDo) => {
+                self.clear_leftover_cache();
+                self.tasks.show_outcome(TaskOutcome::new(
+                    NoticeTone::Info,
+                    strings.details_slim_nothing_title.clone(),
+                    strings.details_slim_nothing_body.clone(),
+                ));
+            }
+            Ok(CleanupOutcome::Cancelled(cancellation)) => {
+                let tone =
+                    if cancellation.mode == CleanupMode::Permanent || !cancellation.rolled_back {
+                        NoticeTone::Warning
+                    } else {
+                        NoticeTone::Info
+                    };
+                self.tasks.show_outcome(TaskOutcome::new(
+                    tone,
+                    strings.leftover_cleanup_cancelled_title.clone(),
+                    cleanup_cancelled_message(&cancellation, strings),
+                ));
+            }
+            Err(error) => {
+                let body = Strings::fill(&strings.details_slim_error, &[("detail", &error)]);
+                self.tasks.show_outcome(TaskOutcome::new(
+                    NoticeTone::Error,
+                    strings.details_slim_failed_title.clone(),
+                    body,
+                ));
+            }
+        }
+        if let Some(kind) = history_kind {
+            self.record_history(kind, cx);
+        }
         cx.notify();
     }
 
@@ -5592,7 +5779,7 @@ impl InventoryView {
         content.into_any_element()
     }
 
-    fn default_cleanup_mode(&self) -> CleanupMode {
+    pub(crate) fn default_cleanup_mode(&self) -> CleanupMode {
         if self.settings.default_backup_before_cleanup {
             CleanupMode::Backup
         } else {
@@ -5816,32 +6003,42 @@ impl InventoryView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let tokens = theme::tokens(cx);
-        let searching = !self.filter.query.trim().is_empty()
-            || self.filter.quick != unis_core::QuickFilter::All;
-        let state = state_view(
-            IconName::Search,
-            tokens.text_muted,
-            &tokens,
-            if searching {
-                strings.no_results_title.clone()
-            } else {
-                strings.empty_category_title.clone()
-            },
-            if searching {
-                strings.no_results_body.clone()
-            } else {
-                strings.empty_category_body.clone()
-            },
-        );
-        state.when(searching, |this| {
+        let searching = !self.filter.query.trim().is_empty();
+        let filtering = self.filter.quick != unis_core::QuickFilter::All;
+        let (title, body) = if searching {
+            (
+                strings.no_results_title.clone(),
+                strings.no_results_body.clone(),
+            )
+        } else if filtering {
+            (
+                strings.filter_no_results_title.clone(),
+                strings.filter_no_results_body.clone(),
+            )
+        } else {
+            (
+                strings.empty_category_title.clone(),
+                strings.empty_category_body.clone(),
+            )
+        };
+        let state = state_view(IconName::Search, tokens.text_muted, &tokens, title, body);
+        state.when(searching || filtering, |this| {
             this.child(
                 action_button(
                     "clear-filters",
-                    strings.clear_filters.clone(),
+                    if searching {
+                        strings.clear_filters.clone()
+                    } else {
+                        strings.filter_clear_quick.clone()
+                    },
                     ActionTone::Secondary,
                 )
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.clear_filters(window, cx);
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if searching {
+                        this.clear_filters(window, cx);
+                    } else {
+                        this.set_quick_filter(unis_core::QuickFilter::All, cx);
+                    }
                 })),
             )
         })
@@ -6381,6 +6578,14 @@ impl InventoryView {
                     cx,
                 ),
             ),
+            Modal::SlimConfirm {
+                app_name,
+                plan,
+                mode,
+            } => (
+                px(540.),
+                self.render_slim_confirm(app_name, plan, *mode, strings, &tokens, cx),
+            ),
             Modal::BrokenRefCleanupConfirm { candidates, backup } => (
                 px(560.),
                 self.render_broken_ref_cleanup_confirm(candidates, *backup, strings, &tokens, cx),
@@ -6538,6 +6743,28 @@ impl InventoryView {
     fn render_history_page(&self, strings: &'static Strings, cx: &mut Context<Self>) -> AnyElement {
         let tokens = theme::tokens(cx);
         let offset = self.history.utc_offset_seconds;
+        let entries = &self.history.history.entries;
+        let uninstalls = entries
+            .iter()
+            .filter(|entry| matches!(&entry.kind, HistoryKind::Uninstall { .. }))
+            .count();
+        let cleanups = entries
+            .iter()
+            .filter(|entry| matches!(&entry.kind, HistoryKind::Cleanup { .. }))
+            .count();
+        let restores = entries
+            .iter()
+            .filter(|entry| matches!(&entry.kind, HistoryKind::Restore { .. }))
+            .count();
+        let history_summary = Strings::fill(
+            &strings.history_summary,
+            &[
+                ("total", &entries.len().to_string()),
+                ("uninstalls", &uninstalls.to_string()),
+                ("cleanups", &cleanups.to_string()),
+                ("restores", &restores.to_string()),
+            ],
+        );
         let header = h_flex()
             .flex_shrink_0()
             .w_full()
@@ -6548,10 +6775,10 @@ impl InventoryView {
             .child(
                 v_flex()
                     .w_full()
-                    .max_w(metrics::SETTINGS_CONTENT_WIDTH)
+                    .max_w(metrics::SETTINGS_CONTENT_WIDTH + metrics::SPACE_5 + metrics::SPACE_5)
                     .gap(metrics::SPACE_1)
                     .px(metrics::SPACE_5)
-                    .py(metrics::SPACE_4)
+                    .py(metrics::SPACE_3)
                     .child(
                         h_flex()
                             .items_center()
@@ -6574,7 +6801,15 @@ impl InventoryView {
                             .text_size(metrics::FONT_SM)
                             .text_color(tokens.text_muted)
                             .child(strings.history_intro.clone()),
-                    ),
+                    )
+                    .when(self.history.loaded && !entries.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .text_size(metrics::FONT_XS)
+                                .text_color(tokens.text_muted)
+                                .child(history_summary.clone()),
+                        )
+                    }),
             );
         let footer = h_flex()
             .id("history-footer")
@@ -6588,7 +6823,7 @@ impl InventoryView {
             .child(
                 h_flex()
                     .w_full()
-                    .max_w(metrics::SETTINGS_CONTENT_WIDTH)
+                    .max_w(metrics::SETTINGS_CONTENT_WIDTH + metrics::SPACE_5 + metrics::SPACE_5)
                     .justify_end()
                     .px(metrics::SPACE_5)
                     .py(metrics::SPACE_3)
@@ -6708,90 +6943,37 @@ impl InventoryView {
             .max_w(metrics::SETTINGS_CONTENT_WIDTH)
             .gap(metrics::SPACE_2);
         if let Some(error) = &self.history.error {
-            list = list.child(
-                h_flex()
-                    .id("history-error-banner")
-                    .test_support()
-                    .items_start()
-                    .gap(metrics::SPACE_2)
-                    .rounded(metrics::RADIUS_MD)
-                    .border_1()
-                    .border_color(tokens.danger)
-                    .px(metrics::SPACE_3)
-                    .py(metrics::SPACE_2)
-                    .child(
-                        Icon::new(IconName::CircleAlert)
-                            .with_size(metrics::ICON_SM)
-                            .text_color(tokens.danger),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(metrics::FONT_SM)
-                            .text_color(tokens.danger)
-                            .child(error.clone()),
-                    ),
-            );
+            list = list.child(history_notice(
+                "history-error-banner",
+                IconName::CircleAlert,
+                tokens.danger,
+                error.clone(),
+                &tokens,
+            ));
         }
         if let Some(error) = &self.history.save_error {
-            list = list.child(
-                h_flex()
-                    .id("history-save-error")
-                    .test_support()
-                    .items_start()
-                    .gap(metrics::SPACE_2)
-                    .rounded(metrics::RADIUS_MD)
-                    .border_1()
-                    .border_color(tokens.warning)
-                    .px(metrics::SPACE_3)
-                    .py(metrics::SPACE_2)
-                    .child(
-                        Icon::new(IconName::TriangleAlert)
-                            .with_size(metrics::ICON_SM)
-                            .text_color(tokens.warning),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(metrics::FONT_SM)
-                            .text_color(tokens.warning)
-                            .child(Strings::fill(
-                                &strings.history_save_error,
-                                &[("detail", error)],
-                            )),
-                    ),
-            );
+            list = list.child(history_notice(
+                "history-save-error",
+                IconName::TriangleAlert,
+                tokens.warning,
+                Strings::fill(&strings.history_save_error, &[("detail", error)]),
+                &tokens,
+            ));
         }
         let pending = self.history.history.pending_rechecks().len();
         if pending > 0 {
-            list = list.child(
-                h_flex()
-                    .id("history-reboot-hint")
-                    .test_support()
-                    .items_start()
-                    .gap(metrics::SPACE_2)
-                    .rounded(metrics::RADIUS_MD)
-                    .border_1()
-                    .border_color(tokens.warning)
-                    .px(metrics::SPACE_3)
-                    .py(metrics::SPACE_2)
-                    .child(
-                        Icon::new(IconName::Clock)
-                            .with_size(metrics::ICON_SM)
-                            .text_color(tokens.warning),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(metrics::FONT_SM)
-                            .child(Strings::fill(
-                                &strings.history_reboot_pending,
-                                &[("count", &pending.to_string())],
-                            )),
-                    ),
-            );
+            list = list.child(history_notice(
+                "history-reboot-hint",
+                IconName::Clock,
+                tokens.warning,
+                Strings::fill(
+                    &strings.history_reboot_pending,
+                    &[("count", &pending.to_string())],
+                ),
+                &tokens,
+            ));
         }
-        for (index, entry) in self.history.history.entries.iter().enumerate() {
+        for (index, entry) in entries.iter().enumerate() {
             let summary = summarize_history_entry(entry, strings, offset);
             let (tone_background, tone_foreground) = history_tone_colors(summary.tone, &tokens);
             let icon = match &entry.kind {
@@ -6804,12 +6986,12 @@ impl InventoryView {
                 .id(format!("history-entry-{index}"))
                 .test_support()
                 .w_full()
-                .gap(metrics::SPACE_1)
+                .gap(metrics::SPACE_2)
                 .rounded(metrics::RADIUS_MD)
                 .border_1()
                 .border_color(tokens.border)
                 .bg(tokens.raised)
-                .px(metrics::SPACE_3)
+                .px(metrics::SPACE_4)
                 .py(metrics::SPACE_3)
                 .child(
                     h_flex()
@@ -6817,9 +6999,19 @@ impl InventoryView {
                         .items_start()
                         .gap(metrics::SPACE_3)
                         .child(
-                            Icon::new(icon)
-                                .with_size(metrics::ICON_MD)
-                                .text_color(tokens.accent),
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(32.))
+                                .flex_shrink_0()
+                                .rounded(metrics::RADIUS_MD)
+                                .bg(tone_background)
+                                .child(
+                                    Icon::new(icon)
+                                        .with_size(metrics::ICON_MD)
+                                        .text_color(tone_foreground),
+                                ),
                         )
                         .child(
                             v_flex()
@@ -6862,7 +7054,7 @@ impl InventoryView {
             for note in &summary.notes {
                 card = card.child(
                     div()
-                        .pl(px(28.))
+                        .pl(px(44.))
                         .text_size(metrics::FONT_XS)
                         .text_color(tokens.text_muted)
                         .child(note.clone()),
@@ -6880,7 +7072,7 @@ impl InventoryView {
                     }));
                 card = card.child(
                     h_flex()
-                        .pl(px(28.))
+                        .pl(px(44.))
                         .pt(metrics::SPACE_1)
                         .child(restore_button),
                 );
@@ -6907,7 +7099,13 @@ impl InventoryView {
                     .items_center()
                     .px(metrics::SPACE_5)
                     .py(metrics::SPACE_5)
-                    .child(list),
+                    .child(theme::with_entrance(
+                        list,
+                        "history-list-entrance",
+                        cx,
+                        theme::MOTION_FAST,
+                        px(4.),
+                    )),
                 smooth,
             ));
         page.child(header)
@@ -7245,6 +7443,14 @@ impl InventoryView {
             .w_full()
             .gap(metrics::SPACE_3)
             .child(tiles)
+            .when(custom_selected && !high_contrast, |this| {
+                this.child(settings_color_field(
+                    strings.base_palette_custom.clone(),
+                    &self.base_picker,
+                    strings.base_palette_custom.clone(),
+                    tokens,
+                ))
+            })
             .child(
                 v_flex()
                     .w_full()
@@ -7264,14 +7470,6 @@ impl InventoryView {
                             .child(pattern_current),
                     ),
             )
-            .when(custom_selected && !high_contrast, |this| {
-                this.child(
-                    ColorPicker::new(&self.base_picker)
-                        .small()
-                        .label(strings.base_palette_custom.clone())
-                        .accessibility_label(strings.base_palette_custom.clone()),
-                )
-            })
             .into_any_element();
         settings_option_block(
             "settings-base-current",
@@ -7396,12 +7594,12 @@ impl InventoryView {
             .gap(metrics::SPACE_3)
             .child(swatches)
             .when(custom_selected && !high_contrast, |this| {
-                this.child(
-                    ColorPicker::new(&self.accent_picker)
-                        .small()
-                        .label(strings.accent_custom.clone())
-                        .accessibility_label(strings.accent_custom.clone()),
-                )
+                this.child(settings_color_field(
+                    strings.accent_custom.clone(),
+                    &self.accent_picker,
+                    strings.accent_custom.clone(),
+                    tokens,
+                ))
             })
             .into_any_element();
         let actual_accent = resolved.resolved_accent.to_string();
@@ -8632,6 +8830,210 @@ impl InventoryView {
         )
     }
 
+    fn render_slim_confirm(
+        &self,
+        app_name: &str,
+        plan: &SlimmingPlan,
+        mode: CleanupMode,
+        strings: &'static Strings,
+        tokens: &theme::Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mono_font = cx.theme().mono_font_family.clone();
+        let permanent = mode == CleanupMode::Permanent;
+        let selected: Vec<_> = plan
+            .items
+            .iter()
+            .filter(|item| item.selected && item.blocked_reason.is_none())
+            .collect();
+        let count = selected.len();
+        let size = format_size_bytes(selected.iter().map(|item| item.size_bytes).sum());
+        let protected = plan.protected_user_data_skipped;
+        let config_kept = plan
+            .items
+            .iter()
+            .filter(|item| item.category == SemanticCategory::Config && !item.selected)
+            .count();
+        let mut body = v_flex()
+            .id("slim-confirm-body")
+            .test_support()
+            .w_full()
+            .gap(metrics::SPACE_3)
+            .child(
+                div()
+                    .text_size(metrics::FONT_MD)
+                    .text_color(tokens.text)
+                    .child(Strings::fill(
+                        if permanent {
+                            &strings.details_slim_confirm_permanent_body
+                        } else {
+                            &strings.details_slim_confirm_body
+                        },
+                        &[("count", &count.to_string()), ("size", &size)],
+                    )),
+            );
+        if protected > 0 {
+            body = body.child(
+                div()
+                    .text_size(metrics::FONT_SM)
+                    .text_color(tokens.text_muted)
+                    .child(Strings::fill(
+                        &strings.details_slim_confirm_protected,
+                        &[("count", &protected.to_string())],
+                    )),
+            );
+        }
+        if config_kept > 0 {
+            body = body.child(
+                div()
+                    .text_size(metrics::FONT_SM)
+                    .text_color(tokens.text_muted)
+                    .child(Strings::fill(
+                        &strings.details_slim_confirm_config_kept,
+                        &[("count", &config_kept.to_string())],
+                    )),
+            );
+        }
+        let listed: Vec<String> = selected
+            .iter()
+            .take(5)
+            .map(|item| item.path.clone())
+            .collect();
+        if !listed.is_empty() {
+            let mut targets = v_flex()
+                .w_full()
+                .gap(metrics::SPACE_1)
+                .rounded(metrics::RADIUS_MD)
+                .border_1()
+                .border_color(tokens.border)
+                .bg(tokens.muted)
+                .px(metrics::SPACE_3)
+                .py(metrics::SPACE_2);
+            for target in listed {
+                targets = targets.child(
+                    div()
+                        .w_full()
+                        .font_family(mono_font.clone())
+                        .text_size(metrics::FONT_SM)
+                        .truncate()
+                        .child(target),
+                );
+            }
+            let remaining = count.saturating_sub(5);
+            if remaining > 0 {
+                targets = targets.child(
+                    div()
+                        .text_size(metrics::FONT_XS)
+                        .text_color(tokens.text_muted)
+                        .child(Strings::fill(
+                            &strings.leftover_cleanup_more,
+                            &[("count", &remaining.to_string())],
+                        )),
+                );
+            }
+            body = body.child(targets);
+        }
+        body = body.child(
+            Checkbox::new("slim-cleanup-backup")
+                .label(strings.leftover_cleanup_backup_option.clone())
+                .checked(!permanent)
+                .on_click(cx.listener(|this, checked, _window, cx| {
+                    this.set_cleanup_mode(*checked, cx);
+                })),
+        );
+        let (hint_icon, hint_color, hint_text) = if permanent {
+            (
+                IconName::OctagonAlert,
+                tokens.danger,
+                strings.leftover_cleanup_permanent_warning.clone(),
+            )
+        } else {
+            (
+                IconName::ShieldCheck,
+                tokens.accent,
+                strings.leftover_cleanup_confirm_backup_hint.clone(),
+            )
+        };
+        body = body.child(
+            h_flex()
+                .id("slim-cleanup-backup-hint")
+                .test_support()
+                .items_start()
+                .gap(metrics::SPACE_2)
+                .rounded(metrics::RADIUS_MD)
+                .border_1()
+                .border_color(if permanent {
+                    tokens.danger
+                } else {
+                    tokens.border
+                })
+                .px(metrics::SPACE_3)
+                .py(metrics::SPACE_2)
+                .child(
+                    Icon::new(hint_icon)
+                        .with_size(metrics::ICON_SM)
+                        .text_color(hint_color),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(metrics::FONT_SM)
+                        .text_color(if permanent {
+                            tokens.danger
+                        } else {
+                            tokens.text_muted
+                        })
+                        .child(hint_text),
+                ),
+        );
+        let footer = h_flex()
+            .gap(metrics::SPACE_2)
+            .child(
+                action_button(
+                    "slim-cleanup-cancel",
+                    strings.details_slim_confirm_cancel.clone(),
+                    ActionTone::Secondary,
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.cancel_slim_cleanup(window, cx))),
+            )
+            .child(
+                action_button(
+                    "slim-cleanup-confirm",
+                    if permanent {
+                        strings.leftover_cleanup_permanent_action.clone()
+                    } else {
+                        strings.leftover_cleanup_confirm_action.clone()
+                    },
+                    if permanent {
+                        ActionTone::Danger
+                    } else {
+                        ActionTone::Warning
+                    },
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.confirm_slim_cleanup(window, cx))),
+            )
+            .into_any_element();
+        modal_frame(
+            Strings::fill(&strings.details_slim_cache_title, &[("app", app_name)]),
+            if permanent {
+                IconName::OctagonAlert
+            } else {
+                IconName::TriangleAlert
+            },
+            if permanent {
+                tokens.danger
+            } else {
+                tokens.warning
+            },
+            tokens,
+            true,
+            strings.close.clone(),
+            self.scroll_body(body.into_any_element(), tokens),
+            footer,
+            cx,
+        )
+    }
+
     fn render_broken_ref_cleanup_confirm(
         &self,
         candidates: &[BrokenRefCandidate],
@@ -9429,9 +9831,7 @@ impl InventoryView {
 
     fn hide_task_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.tasks.hide() {
-            self.search.update(cx, |input, cx| {
-                input.focus(window, cx);
-            });
+            self.focus_active_search(window, cx);
             cx.notify();
         }
     }
@@ -9454,9 +9854,7 @@ impl InventoryView {
 
     fn dismiss_task_outcome(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.tasks.dismiss_outcome() {
-            self.search.update(cx, |input, cx| {
-                input.focus(window, cx);
-            });
+            self.focus_active_search(window, cx);
             cx.notify();
         }
     }
@@ -10195,6 +10593,8 @@ impl InventoryView {
             strings.settings.clone()
         } else if self.page == InventoryPage::Cleanup {
             strings.page_cleanup.clone()
+        } else if self.page == InventoryPage::History {
+            strings.page_history.clone()
         } else if self.loading && self.snapshot.is_none() {
             strings.status_loading.clone()
         } else {
@@ -10884,6 +11284,42 @@ fn history_tone_colors(tone: HistoryTone, tokens: &theme::Tokens) -> (Hsla, Hsla
     }
 }
 
+fn history_notice(
+    id: &'static str,
+    icon: IconName,
+    color: Hsla,
+    message: String,
+    tokens: &theme::Tokens,
+) -> AnyElement {
+    h_flex()
+        .id(id)
+        .test_support()
+        .w_full()
+        .items_start()
+        .gap(metrics::SPACE_2)
+        .rounded(metrics::RADIUS_MD)
+        .border_1()
+        .border_color(tokens.border)
+        .bg(tokens.muted)
+        .px(metrics::SPACE_3)
+        .py(metrics::SPACE_2)
+        .child(
+            Icon::new(icon)
+                .with_size(metrics::ICON_SM)
+                .flex_shrink_0()
+                .text_color(color),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(metrics::FONT_SM)
+                .text_color(tokens.text)
+                .child(message),
+        )
+        .into_any_element()
+}
+
 fn summarize_history_entry(
     entry: &HistoryEntry,
     strings: &'static Strings,
@@ -11101,7 +11537,7 @@ fn summarize_history_entry(
                 )
             };
             HistoryEntrySummary {
-                title: backup_id.clone(),
+                title: strings.history_restore_title.clone(),
                 kind: strings.history_kind_restore.clone(),
                 timestamp,
                 status: strings.history_status_completed.clone(),
@@ -12197,6 +12633,31 @@ fn settings_choice_chip(
                 }),
         )
         .child(label)
+}
+
+fn settings_color_field(
+    label: String,
+    state: &Entity<ColorPickerState>,
+    accessibility_label: String,
+    tokens: &theme::Tokens,
+) -> impl IntoElement {
+    v_flex()
+        .w_full()
+        .max_w(px(280.))
+        .gap(metrics::SPACE_1)
+        .child(
+            div()
+                .text_size(metrics::FONT_XS)
+                .font_medium()
+                .text_color(tokens.text_muted)
+                .child(label),
+        )
+        .child(
+            ColorSelect::new(state)
+                .small()
+                .w_full()
+                .accessibility_label(accessibility_label),
+        )
 }
 
 fn settings_group(

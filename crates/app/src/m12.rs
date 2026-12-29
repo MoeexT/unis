@@ -9,11 +9,12 @@ use std::sync::atomic::AtomicBool;
 
 use unis_core::{
     BackupManifest, BrokenRefBackupSnapshot, BrokenRefCandidate, BrokenRefCleanupOutcome,
-    BrokenRefKind, BrokenRefSweepReport, ELEVATION_PROTOCOL_VERSION, ElevatedCleanupMode,
-    ElevatedCleanupRequest, ElevatedCleanupResponse, InstalledApp, LeftoverTarget,
-    PortableAppEntry, RegistryHive, RegistryKeyRef, RegistryView, RuntimeAdvisory, SlimmingPlan,
-    UiSettings, VolumeDisposition, build_slimming_plan, normalize_backup_targets,
-    validate_portable_root_registration,
+    BrokenRefKind, BrokenRefSweepReport, ClassifiedLeftover, ELEVATION_PROTOCOL_VERSION,
+    ElevatedCleanupMode, ElevatedCleanupRequest, ElevatedCleanupResponse, InstalledApp,
+    LeftoverCandidate, LeftoverClass, LeftoverReason, LeftoverReport, LeftoverSource,
+    LeftoverTarget, OwnershipEvidence, PathFacts, PortableAppEntry, RegistryHive, RegistryKeyRef,
+    RegistryView, RuntimeAdvisory, SemanticCategory, SlimmingPlan, UiSettings, VolumeDisposition,
+    build_slimming_plan, normalize_backup_targets, validate_portable_root_registration,
 };
 use unis_platform::{
     BackupRequest, BackupRunOutcome, BackupStore, CleanupElevationBroker, DirectDeleteOutcome,
@@ -25,6 +26,7 @@ use unis_platform::{
 };
 
 use crate::AppError;
+use crate::leftover::LeftoverPreviewSession;
 
 /// Scan the PC read-only for dead `PATH`, Shell verb, URL protocol, and optional Firewall refs.
 pub fn scan_broken_refs(include_firewall: bool, skip_offline_drives: bool) -> BrokenRefSweepReport {
@@ -624,6 +626,61 @@ pub fn plan_app_slimming(app: &InstalledApp, include_config: bool) -> SlimmingPl
     build_slimming_plan(&app.id, &app.name, &discovered, include_config)
 }
 
+/// Build a leftover-style review session for a slimming plan so verified cache
+/// and log folders flow through the standard quarantine backup and cleanup
+/// pipeline.
+///
+/// Cache and log candidates map to `SafeToClean`, configuration candidates to
+/// `NeedsReview`, and suspected user data to `Protected`. The resulting
+/// selection mirrors each candidate's `selected` flag in the plan, so
+/// configuration items are only selected when the plan opted into them.
+pub fn slimming_session(plan: &SlimmingPlan) -> LeftoverPreviewSession {
+    let mut items = Vec::with_capacity(plan.items.len());
+    for item in &plan.items {
+        let classification = match item.category {
+            SemanticCategory::CacheOrTemp | SemanticCategory::LogsOrDumps => {
+                LeftoverClass::SafeToClean
+            }
+            SemanticCategory::Config => LeftoverClass::NeedsReview,
+            SemanticCategory::UserDataOrSaves => LeftoverClass::Protected,
+            SemanticCategory::ProgramBinary
+            | SemanticCategory::SystemIntegration
+            | SemanticCategory::Other => continue,
+        };
+        let reason = if classification == LeftoverClass::Protected {
+            LeftoverReason::ProtectedApplicationData
+        } else {
+            LeftoverReason::OwnedApplicationData
+        };
+        items.push(ClassifiedLeftover {
+            candidate: LeftoverCandidate {
+                target: LeftoverTarget::FileSystem(PathBuf::from(&item.path)),
+                source: LeftoverSource::ApplicationData,
+                ownership: OwnershipEvidence::NameMatch,
+                path_facts: Some(PathFacts::default()),
+            },
+            classification,
+            reason,
+            observed_size_bytes: Some(item.size_bytes),
+        });
+    }
+    let report = LeftoverReport {
+        app_id: plan.app_id.clone(),
+        app_name: plan.app_name.clone(),
+        items,
+        diff: None,
+    };
+    let mut session = LeftoverPreviewSession::from_report(&report);
+    for item in &plan.items {
+        if !item.selected || item.blocked_reason.is_some() {
+            continue;
+        }
+        let key = LeftoverTarget::FileSystem(PathBuf::from(&item.path)).sort_key();
+        let _ = session.set_selected(&key, true);
+    }
+    session
+}
+
 fn collect_slimming_children(
     root: &Path,
     limits: &SizeLimits,
@@ -676,6 +733,7 @@ pub fn analyze_shared_runtimes(apps: &[InstalledApp]) -> Vec<RuntimeAdvisory> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use unis_core::SlimmingCandidate;
 
     fn candidate(
         id: &str,
@@ -917,5 +975,86 @@ mod tests {
                 .expect("record");
         assert!(record.contains("shell:contoso"));
         assert!(!record.contains("path:0"));
+    }
+
+    #[test]
+    fn slimming_session_maps_categories_and_mirrors_plan_selection() {
+        let candidate =
+            |path: &str, category, size_bytes, selected, blocked: Option<&str>| SlimmingCandidate {
+                path: path.to_string(),
+                category,
+                size_bytes,
+                selected,
+                blocked_reason: blocked.map(str::to_string),
+            };
+        let plan = SlimmingPlan {
+            app_id: "contoso-editor".to_string(),
+            app_name: "Contoso Editor".to_string(),
+            include_config: true,
+            backup_by_default: true,
+            items: vec![
+                candidate(
+                    r"C:\Users\Contoso\AppData\Local\Contoso\Cache",
+                    SemanticCategory::CacheOrTemp,
+                    2048,
+                    true,
+                    None,
+                ),
+                candidate(
+                    r"C:\Users\Contoso\AppData\Local\Contoso\logs",
+                    SemanticCategory::LogsOrDumps,
+                    512,
+                    true,
+                    None,
+                ),
+                candidate(
+                    r"C:\Users\Contoso\AppData\Roaming\Contoso\config",
+                    SemanticCategory::Config,
+                    256,
+                    true,
+                    None,
+                ),
+                candidate(
+                    r"C:\Users\Contoso\AppData\Roaming\Contoso\saves",
+                    SemanticCategory::UserDataOrSaves,
+                    4096,
+                    false,
+                    Some("Suspected user data or saves are never selected."),
+                ),
+            ],
+            protected_user_data_skipped: 1,
+        };
+
+        let session = slimming_session(&plan);
+        let counts = session.preview().counts();
+        assert_eq!(counts.safe_to_clean, 2);
+        assert_eq!(counts.needs_review, 1);
+        assert_eq!(counts.protected, 1);
+        let summary = session.summary();
+        assert_eq!(summary.selected_count, 3);
+        assert_eq!(summary.selected_safe, 2);
+        assert_eq!(summary.selected_review, 1);
+        assert_eq!(summary.selected_bytes, 2048 + 512 + 256);
+
+        let saves_key = LeftoverTarget::FileSystem(PathBuf::from(
+            r"C:\Users\Contoso\AppData\Roaming\Contoso\saves",
+        ))
+        .sort_key();
+        assert!(
+            session
+                .preview()
+                .item(&saves_key)
+                .is_some_and(|item| !item.is_selectable())
+        );
+
+        let mut without_config = plan.clone();
+        without_config.include_config = false;
+        without_config.items[2].selected = false;
+        let session = slimming_session(&without_config);
+        let summary = session.summary();
+        assert_eq!(summary.selected_count, 2);
+        assert_eq!(summary.selected_safe, 2);
+        assert_eq!(summary.selected_review, 0);
+        assert_eq!(summary.selected_bytes, 2048 + 512);
     }
 }

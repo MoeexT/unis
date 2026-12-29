@@ -390,13 +390,7 @@ impl LeftoverPreviewView {
         strings: &'static Strings,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let selected_text = Strings::fill(
-            &strings.leftover_selected_summary,
-            &[
-                ("count", &summary.selected_count.to_string()),
-                ("size", &format_size_bytes(summary.selected_bytes)),
-            ],
-        );
+        let selected_text = selected_summary_text(summary, strings);
         h_flex()
             .id("leftover-selection-bar")
             .test_support()
@@ -722,7 +716,12 @@ impl LeftoverPreviewView {
                 metrics::SPACE_2
             })
             .border_color(tokens.border)
-            .bg(tokens.surface)
+            .bg(if checked {
+                tokens.selection
+            } else {
+                tokens.surface
+            })
+            .when(!checked, |this| this.hover(|hover| hover.bg(tokens.hover)))
             .when(self.embedded, |this| this.border_b_1())
             .when(!self.embedded, |this| {
                 this.border_l_1()
@@ -1004,13 +1003,7 @@ impl LeftoverPreviewView {
                 ],
             )
         });
-        let selected_text = Strings::fill(
-            &strings.leftover_selected_summary,
-            &[
-                ("count", &summary.selected_count.to_string()),
-                ("size", &format_size_bytes(summary.selected_bytes)),
-            ],
-        );
+        let selected_text = selected_summary_text(&summary, strings);
         let (header, selection_bar) = if self.embedded {
             let detail = if empty {
                 summary_text.clone()
@@ -1062,6 +1055,13 @@ impl LeftoverPreviewView {
                                     .font_semibold()
                                     .text_color(tokens.text)
                                     .child(selected_text),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(metrics::FONT_SM)
+                                    .text_color(tokens.text_muted)
+                                    .child("·"),
                             )
                         })
                         .child(detail_span),
@@ -1237,6 +1237,20 @@ impl LeftoverPreviewView {
 impl Render for LeftoverPreviewView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.render_panel(window, cx)
+    }
+}
+
+fn selected_summary_text(summary: &LeftoverSelectionSummary, strings: &'static Strings) -> String {
+    if summary.selected_count == 0 {
+        strings.leftover_no_selection.clone()
+    } else {
+        Strings::fill(
+            &strings.leftover_selected_summary,
+            &[
+                ("count", &summary.selected_count.to_string()),
+                ("size", &format_size_bytes(summary.selected_bytes)),
+            ],
+        )
     }
 }
 
@@ -1538,9 +1552,9 @@ mod tests {
     };
 
     use super::{
-        LeftoverPreviewItem, LeftoverPreviewView, LeftoverReason, LeftoverReport, LeftoverSource,
-        LeftoverTarget, Locale, RegistryHive, RegistryView, reason_label, source_label,
-        target_label,
+        LeftoverPreviewItem, LeftoverPreviewView, LeftoverReason, LeftoverReport,
+        LeftoverSelectionSummary, LeftoverSource, LeftoverTarget, Locale, RegistryHive,
+        RegistryView, reason_label, selected_summary_text, source_label, target_label,
     };
 
     fn all_sources() -> [LeftoverSource; 10] {
@@ -2056,5 +2070,32 @@ mod tests {
             assert_eq!(window.find_all("leftover-item-0").len(), 1);
             assert_eq!(window.simulate_next_frame(cx), 0);
         });
+    }
+
+    #[test]
+    fn selection_summary_switches_to_no_selection_copy() {
+        let mut summary = LeftoverSelectionSummary {
+            selected_count: 0,
+            selected_safe: 0,
+            selected_review: 0,
+            total_safe: 2,
+            total_review: 1,
+            total_protected: 0,
+            selected_bytes: 0,
+        };
+        assert_eq!(
+            selected_summary_text(&summary, Locale::En.strings()),
+            "No items selected"
+        );
+        summary.selected_count = 1;
+        summary.selected_bytes = 2048;
+        assert_eq!(
+            selected_summary_text(&summary, Locale::En.strings()),
+            "1 selected, about 2 KB"
+        );
+        assert_eq!(
+            selected_summary_text(&summary, Locale::ZhCn.strings()),
+            "已选择 1 项，约 2 KB"
+        );
     }
 }

@@ -170,6 +170,8 @@
   "empty_category_body": "This category has no entries on this PC.",
   "no_results_title": "No matching apps",
   "no_results_body": "Try a different search, or clear the search to see everything in this category.",
+  "filter_no_results_title": "No apps match this filter",
+  "filter_no_results_body": "No apps in this category match the active filter. Clear the filter to see everything in this category.",
   "clear_filters": "Clear search",
   "status_counts": "Apps: {shown} of {total}",
   "status_loading": "Refreshing…",
@@ -371,6 +373,7 @@
   "leftover_summary": "{recommended} recommended · {needs_decision} need confirmation · {untouched} left untouched",
   "leftover_snapshot_compared": "Compared with the pre-uninstall snapshot: {removed} removed, {added} added, {changed} changed",
   "leftover_selected_summary": "{count} selected, about {size}",
+  "leftover_no_selection": "No items selected",
   "leftover_reset_selection": "Reset selection",
   "leftover_reset_selection_tooltip": "Select recommended items and clear items that need confirmation",
   "leftover_clear_selection": "Clear selection",
@@ -447,6 +450,7 @@
   ,"page_cleanup": "Cleanup"
   ,"history_title": "Operation history"
   ,"history_intro": "A local timeline of uninstalls, leftover cleanups, and restores on this PC. All entries are stored only on this PC."
+  ,"history_summary": "Entries: {total} · Uninstall {uninstalls} · Cleanup {cleanups} · Restore {restores}"
   ,"history_loading": "Loading history…"
   ,"history_error": "Could not load history: {detail}"
   ,"history_retry": "Retry"
@@ -459,6 +463,7 @@
   ,"history_kind_uninstall": "Uninstall"
   ,"history_kind_cleanup": "Leftover cleanup"
   ,"history_kind_restore": "Restore"
+  ,"history_restore_title": "Restored from backup"
   ,"history_status_removed": "Confirmed removed"
   ,"history_status_reboot_pending": "Restart pending"
   ,"history_status_still_present": "Still present"
@@ -577,6 +582,7 @@
   ,"settings_cat_about": "About"
   ,"settings_cat_about_hint": "Version details, app updates, changelog, open-source licenses, and removing unis."
   ,"settings_group_general_startup": "Language & startup"
+  ,"settings_group_about_info": "Release & license details"
   ,"settings_group_general_layout": "Window & list layout"
   ,"settings_group_general_shortcuts": "Keyboard shortcuts"
   ,"settings_startup_page": "Startup tab"
@@ -707,13 +713,13 @@
   ,"shortcuts_group_app": "App actions"
   ,"shortcuts_group_navigation": "Navigation & window"
   ,"settings_no_matches": "No settings match."
-  ,"filter_all": "All"
   ,"filter_large": "Large (≥100 MB)"
   ,"filter_recent": "Recent (30d)"
   ,"filter_msi": "MSI"
   ,"filter_exe": "EXE"
   ,"filter_current_user": "Current user"
   ,"filter_all_users": "All users"
+  ,"filter_clear_quick": "Clear filter"
   ,"export_csv": "Export CSV"
   ,"export_json": "Export JSON"
   ,"export_done_title": "Inventory exported"
@@ -896,10 +902,26 @@
   ,"cleanup_runtimes_shared_dll_ref": "Registered as referenced in the system SharedDLLs reference count."
   ,"cleanup_runtimes_unreferenced_note": "No static reference was found in the import tables or configs of the scanned apps. Plugins loaded at runtime, scripts, or unregistered portable tools may still depend on it."
   ,"cleanup_runtimes_locate": "Show in list"
-  ,"cleanup_runtimes_scope_note": "Only the top level of each app's install folder is checked (up to 48 entries); subfolders and unregistered tools are not included."
+  ,"cleanup_runtimes_scope_note": "Each app is checked up to three folder levels and 96 files. Reparse points are not followed, and unregistered portable tools are not included."
   ,"cleanup_list_separator": ", "
   ,"details_slim_cache_action": "Clean cache…"
-  ,"details_slim_cache_title": "Cache cleanup preview for {app}"
-  ,"details_slim_cache_body": "Cache/log targets found: {count} ({size}). Skipped suspected user-data/save paths: {protected}. Quarantine backup stays on by default."
+  ,"details_slim_cache_title": "Clean cache for {app}"
   ,"details_slim_cache_empty": "No cache or log folders eligible for cleanup were found for {app}."
+  ,"details_slim_confirm_body": "unis will back up the selected cache and log items to quarantine ({count} in total, about {size}), then remove them from their original locations."
+  ,"details_slim_confirm_permanent_body": "unis will permanently delete the selected cache and log items without creating a backup ({count} in total, about {size}). This cannot be undone."
+  ,"details_slim_confirm_protected": "Suspected user data or saves kept untouched: {count}."
+  ,"details_slim_confirm_config_kept": "Configuration files kept: {count}."
+  ,"details_slim_confirm_cancel": "Cancel"
+  ,"details_slim_cleaning_title": "Backing up and cleaning cache…"
+  ,"details_slim_cleaning_permanent_title": "Permanently deleting cache…"
+  ,"details_slim_done_title": "Cache cleaned"
+  ,"details_slim_done_body": "Quarantine backup {backup} created ({size}). Items moved to quarantine: {count}."
+  ,"details_slim_done_body_skipped": "Quarantine backup {backup} created ({size}). Items moved to quarantine: {count}. No longer present before cleanup: {skipped}."
+  ,"details_slim_permanent_done_title": "Cache deleted"
+  ,"details_slim_permanent_done_body": "Items deleted: {count}."
+  ,"details_slim_permanent_done_body_skipped": "Items deleted: {count}. No longer present before cleanup: {skipped}."
+  ,"details_slim_failed_title": "Could not clean cache"
+  ,"details_slim_error": "Could not clean the selected cache items: {detail}"
+  ,"details_slim_nothing_title": "No cache items to clean"
+  ,"details_slim_nothing_body": "These cache or log folders may already have been removed by another program. No changes were made and no backup was created."
 }

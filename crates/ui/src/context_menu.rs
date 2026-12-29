@@ -220,11 +220,16 @@ impl InventoryView {
     }
 
     pub(crate) fn set_quick_filter(&mut self, quick: QuickFilter, cx: &mut Context<Self>) {
-        if self.filter.quick == quick {
+        let next = if self.filter.quick == quick {
+            QuickFilter::All
+        } else {
+            quick
+        };
+        if self.filter.quick == next {
             return;
         }
-        self.filter.quick = quick;
-        if quick == QuickFilter::Recent {
+        self.filter.quick = next;
+        if next == QuickFilter::Recent {
             self.filter.recent_cutoff_yyyymmdd = Some(recent_30_day_cutoff_yyyymmdd());
         }
         self.rebuild_rows(cx);
@@ -409,7 +414,6 @@ impl InventoryView {
     ) -> AnyElement {
         let tokens = theme::tokens(cx);
         let chips = [
-            ("filter-chip-all", QuickFilter::All, &strings.filter_all),
             (
                 "filter-chip-large",
                 QuickFilter::Large,
@@ -450,6 +454,17 @@ impl InventoryView {
                     this.set_quick_filter(quick, cx);
                 }),
             ));
+        }
+        if self.filter.quick != QuickFilter::All {
+            left = left.child(
+                Button::new("clear-quick-filter")
+                    .ghost()
+                    .xsmall()
+                    .label(strings.filter_clear_quick.clone())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_quick_filter(QuickFilter::All, cx);
+                    })),
+            );
         }
 
         let has_apps = self.snapshot.as_ref().is_some_and(|s| !s.is_empty());

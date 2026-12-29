@@ -87,6 +87,7 @@ pub use m8::{
 pub use m12::{
     analyze_shared_runtimes, backup_broken_ref_candidates, backup_broken_refs, clean_broken_refs,
     discover_registered_portable_apps, plan_app_slimming, register_portable_root, scan_broken_refs,
+    slimming_session,
 };
 pub use occupancy::{
     check_occupancy, check_occupancy_with, check_selected_occupancy, check_selected_occupancy_with,

@@ -25,7 +25,7 @@ use crate::components::{
     ActionTone, action_button, icon_input, loading_spinner, notice_presentation, pill, state_view,
 };
 use crate::i18n::Strings;
-use crate::inventory::InventoryView;
+use crate::inventory::{InventoryView, LeftoverRescan};
 use crate::scroll_motion::{SmoothScroll, vertical_scrollbar_overlay};
 use crate::task::NoticeTone;
 use crate::theme::{self, metrics};
@@ -108,7 +108,7 @@ impl InventoryView {
             .border_color(tokens.border)
             .bg(theme::page_background(&self.resolved_appearance, &tokens))
             .px(CLEANUP_SECTION_HEADER_PADDING_X)
-            .py(metrics::SPACE_1)
+            .py(metrics::SPACE_3)
             .child(
                 h_flex()
                     .flex_shrink_0()
@@ -122,7 +122,7 @@ impl InventoryView {
                     )
                     .child(
                         div()
-                            .text_size(metrics::FONT_LG)
+                            .text_size(metrics::FONT_XL)
                             .font_semibold()
                             .text_color(tokens.text)
                             .child(strings.cleanup_title.clone()),
@@ -135,7 +135,7 @@ impl InventoryView {
                     .text_right()
                     .text_size(metrics::FONT_XS)
                     .text_color(tokens.text_muted)
-                    .line_clamp(1)
+                    .line_clamp(2)
                     .child(strings.cleanup_intro.clone()),
             );
 
@@ -319,9 +319,12 @@ impl InventoryView {
         let cached = self.has_cached_global_scan();
         let inline_review = self.cleanup_leftover_review.clone();
         let busy = self.tasks.active().is_some();
-        let global_label = if inline_review.is_some() {
+        let global_review_active = inline_review
+            .as_ref()
+            .is_some_and(|review| matches!(review.rescan, LeftoverRescan::Global));
+        let global_label = if global_review_active {
             strings.scan_global_rescan.clone()
-        } else if cached {
+        } else if inline_review.is_none() && cached {
             strings.scan_global_view_cached.clone()
         } else {
             strings.scan_global_action.clone()
@@ -335,7 +338,7 @@ impl InventoryView {
         let heading = cleanup_section_header(
             IconName::ScanSearch,
             strings.scan_uninstalled.clone(),
-            if cached {
+            if inline_review.is_none() && cached {
                 strings.scan_global_cached_hint.clone()
             } else {
                 strings.scan_dialog_body.clone()
@@ -369,7 +372,7 @@ impl InventoryView {
                     )
                     .child(
                         Button::new("cleanup-scan-exact")
-                            .primary()
+                            .secondary()
                             .small()
                             .icon(IconName::Search)
                             .label(strings.scan_start.clone())
@@ -583,9 +586,7 @@ impl InventoryView {
                     .flex_1()
                     .min_w(px(220.))
                     .rounded(metrics::RADIUS_MD)
-                    .border_1()
-                    .border_color(tokens.border)
-                    .bg(tokens.surface)
+                    .bg(tokens.muted)
                     .px(metrics::SPACE_3)
                     .py(metrics::SPACE_2)
                     .child(
@@ -606,9 +607,7 @@ impl InventoryView {
                     .flex_1()
                     .min_w(px(220.))
                     .rounded(metrics::RADIUS_MD)
-                    .border_1()
-                    .border_color(tokens.border)
-                    .bg(tokens.surface)
+                    .bg(tokens.muted)
                     .px(metrics::SPACE_3)
                     .py(metrics::SPACE_2)
                     .child(
@@ -1043,21 +1042,38 @@ impl InventoryView {
             } else {
                 tokens.surface
             })
-            .child(
-                Checkbox::new(format!("{id_prefix}-check-{index}"))
-                    .small()
-                    .checked(selected)
-                    .disabled(!item.actionable)
-                    .accessibility_label(checkbox_label)
-                    .on_click(cx.listener(move |this, checked, _window, cx| {
-                        if *checked {
-                            this.broken_ref_selection.insert(candidate.id.clone());
-                        } else {
-                            this.broken_ref_selection.remove(&candidate.id);
-                        }
-                        cx.notify();
-                    })),
-            )
+            .when(!selected, |this| this.hover(|hover| hover.bg(tokens.hover)))
+            .when(item.actionable, |this| {
+                this.child(
+                    Checkbox::new(format!("{id_prefix}-check-{index}"))
+                        .small()
+                        .checked(selected)
+                        .accessibility_label(checkbox_label)
+                        .on_click(cx.listener(move |this, checked, _window, cx| {
+                            if *checked {
+                                this.broken_ref_selection.insert(candidate.id.clone());
+                            } else {
+                                this.broken_ref_selection.remove(&candidate.id);
+                            }
+                            cx.notify();
+                        })),
+                )
+            })
+            .when(!item.actionable, |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(16.))
+                        .flex_shrink_0()
+                        .child(
+                            Icon::new(IconName::Info)
+                                .with_size(metrics::ICON_SM)
+                                .text_color(tokens.text_muted),
+                        ),
+                )
+            })
             .child(
                 v_flex()
                     .flex_1()
@@ -1098,6 +1114,7 @@ impl InventoryView {
             .child(
                 h_flex()
                     .flex_shrink_0()
+                    .h_full()
                     .items_center()
                     .gap(metrics::SPACE_1)
                     .child(
@@ -1106,6 +1123,7 @@ impl InventoryView {
                             .xsmall()
                             .icon(IconName::Copy)
                             .tooltip(strings.cleanup_broken_copy_path.clone())
+                            .accessibility_label(strings.cleanup_broken_copy_path.clone())
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(
                                     target_path.clone(),
@@ -1118,6 +1136,7 @@ impl InventoryView {
                             .xsmall()
                             .icon(IconName::ExternalLink)
                             .tooltip(strings.cleanup_broken_open_registry.clone())
+                            .accessibility_label(strings.cleanup_broken_open_registry.clone())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.open_registry_key(registry_key.clone(), cx);
                             })),
@@ -1130,6 +1149,7 @@ impl InventoryView {
                                 .xsmall()
                                 .icon(IconName::Trash)
                                 .tooltip(strings.cleanup_broken_delete_item.clone())
+                                .accessibility_label(strings.cleanup_broken_delete_item.clone())
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.open_broken_ref_cleanup_confirm(
                                         vec![candidate.clone()],
@@ -1348,7 +1368,7 @@ impl InventoryView {
                 .min_h_0()
                 .w_full()
                 .px(CLEANUP_SECTION_HEADER_PADDING_X)
-                .pb(metrics::SPACE_5)
+                .pb(metrics::SPACE_3)
                 .child(result),
         );
         section.into_any_element()
@@ -1370,8 +1390,8 @@ impl InventoryView {
             ),
             RuntimeAdvisoryStatus::NoStaticReferenceFound => (
                 strings.cleanup_runtimes_status_unreferenced.clone(),
-                tokens.warning_subtle,
-                tokens.warning,
+                tokens.muted,
+                tokens.text_muted,
             ),
         };
         let detail = match advisory.status {
@@ -1428,9 +1448,9 @@ impl InventoryView {
                     .when(can_locate, |this| {
                         this.child(
                             Button::new(format!("cleanup-locate-{index}"))
-                                .ghost()
+                                .secondary()
                                 .xsmall()
-                                .icon(IconName::ArrowUpRight)
+                                .icon(IconName::Package)
                                 .label(strings.cleanup_runtimes_locate.clone())
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.locate_app_by_id(&app_id, window, cx);
@@ -1558,8 +1578,9 @@ impl InventoryView {
             .spawn(async move { actions.clean_broken_refs(&action_candidates, backup) });
         self._sweep_task = Some(cx.spawn(async move |this, cx| {
             let result = background.await;
-            let _ = this.update(cx, |view, cx| {
+            let _ = this.update_in(cx, |view, window, cx| {
                 view.finish_broken_ref_cleanup(candidates, backup, result, cx);
+                view.task_focus.focus(window, cx);
             });
         }));
         cx.notify();
@@ -1713,60 +1734,63 @@ fn cleanup_section_header(
     action: AnyElement,
     tokens: &theme::Tokens,
 ) -> AnyElement {
-    h_flex()
+    v_flex()
         .flex_shrink_0()
         .w_full()
         .min_w_0()
-        .items_center()
-        .justify_between()
-        .gap(metrics::SPACE_4)
+        .gap(metrics::SPACE_1)
         .px(CLEANUP_SECTION_HEADER_PADDING_X)
-        .pt(metrics::SPACE_2)
-        .pb(metrics::SPACE_1)
+        .pt(metrics::SPACE_3)
+        .pb(metrics::SPACE_2)
         .child(
             h_flex()
-                .flex_1()
+                .w_full()
                 .min_w_0()
                 .items_center()
-                .gap(metrics::SPACE_2)
+                .justify_between()
+                .gap(metrics::SPACE_4)
                 .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(28.))
-                        .flex_shrink_0()
-                        .rounded(metrics::RADIUS_MD)
-                        .bg(tokens.accent_subtle)
-                        .child(
-                            Icon::new(icon)
-                                .with_size(metrics::ICON_SM)
-                                .text_color(tokens.accent),
-                        ),
-                )
-                .child(
-                    v_flex()
+                    h_flex()
                         .flex_1()
                         .min_w_0()
-                        .gap(px(1.))
+                        .items_center()
+                        .gap(metrics::SPACE_2)
                         .child(
                             div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(28.))
+                                .flex_shrink_0()
+                                .rounded(metrics::RADIUS_MD)
+                                .bg(tokens.accent_subtle)
+                                .child(
+                                    Icon::new(icon)
+                                        .with_size(metrics::ICON_SM)
+                                        .text_color(tokens.accent),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
                                 .text_size(metrics::FONT_MD)
                                 .font_semibold()
                                 .text_color(tokens.text)
                                 .truncate()
                                 .child(title),
-                        )
-                        .child(
-                            div()
-                                .text_size(metrics::FONT_XS)
-                                .text_color(tokens.text_muted)
-                                .truncate()
-                                .child(hint),
                         ),
-                ),
+                )
+                .child(div().flex_shrink_0().child(action)),
         )
-        .child(div().flex_shrink_0().child(action))
+        .child(
+            div()
+                .w_full()
+                .text_size(metrics::FONT_XS)
+                .text_color(tokens.text_muted)
+                .line_clamp(2)
+                .child(hint),
+        )
         .into_any_element()
 }
 
