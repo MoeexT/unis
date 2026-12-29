@@ -11,7 +11,7 @@ This page lists requests that were evaluated and are either out of scope or not 
 | Enterprise batch uninstall, multi-user auditing, remote management | Personal-tool positioning; no server or account system | Script the CLI |
 | Linux / macOS support | Depends on Windows-specific APIs | None |
 | HTTP / RPC service | Resident listeners add authentication and maintenance costs | CLI or an on-demand process |
-| Bypassing Windows kernel protections or deleting structural OS roots | Can destroy Windows immediately and triggers security software | Hard structural roots (`C:\`, `%SystemRoot%`, `System32`/`SysWOW64`, `Program Files` root, user-profile roots) and junction/symlink targets remain unconditionally blocked; planned M8 high-risk opt-in allows informed users to remove system components, non-allow-listed custom paths, or locking processes only after prominent danger warnings and explicit confirmation |
+| Bypassing Windows kernel protections or deleting structural OS roots | Can destroy Windows immediately and triggers security software | Hard structural roots (`C:\`, `%SystemRoot%`, `System32`/`SysWOW64`, `Program Files` root, user-profile roots) and junction/symlink targets remain unconditionally blocked; M8 high-risk opt-in allows informed users to remove system components, non-allow-listed custom paths, or locking processes only after prominent danger warnings and explicit confirmation |
 | Telemetry, ads, accounts | Conflicts with the personal, open-source positioning | None |
 
 ## Not in v1

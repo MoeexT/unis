@@ -6,6 +6,48 @@ All notable user-visible changes to unis, assembled from `changes/` at release t
 
 No unreleased changes.
 
+## [0.2.0] - 2026-12-29
+
+### Added
+
+- Native Windows desktop host: release builds open the interface without a console flash, carry the unis icon and version metadata, ship a synchronous `unis.com` CLI shim, enforce a single window instance, remember window placement and maximized state, and handle per-user RedirectionGuard cleanly.
+- Redesigned **Settings** with a searchable category rail, clear category/section/row hierarchy, and About, Appearance, Safety, and Diagnostics groups with shorter names; application updates moved under **About**, release notes and license notices became full-width expandable rows, and portable-app folders can be registered from **Safety**.
+- Appearance controls for theme, base tone with **Solid** and **Gradient** fills, accent swatches and custom colors, window materials including **Acrylic**, **Mica**, and **Mica Alt**, motion levels, and clearer Segoe UI typography. Theme, base-tone, material, and motion previews apply immediately.
+- Right-click context menus, quick filter chips, CSV/JSON inventory export, customizable columns, Registry Editor jump, keyboard shortcut reference, optional Explorer context-menu integration, and dedicated **Manage in Settings** plus opt-in **Remove package…** actions for Store apps.
+- Mouse **Back** and **Forward** buttons now navigate the window's history across top-level pages, Settings categories, and Cleanup tools; Back also closes an open dialog, and navigation events no longer leak to the page underneath.
+- Motion polish: details pane show/hide animates its width and fade, Settings sub-pages fade and slide in the rail direction, About disclosures fade and rise, and all transitions follow the reduced-motion setting.
+- Uninstall depth: tiered high-risk opt-in with guided force removal, opt-in verified in-app Store/MSIX removal, process termination and delete-on-reboot for locked files, sequential batch uninstall queue, installer-engine fingerprinting with opt-in silent-switch hints, semantic leftover badges, zero-daemon re-appearance alerts, Authenticode status, real disk footprint breakdown, install-cohort bundle hints, ecosystem discovery for Scoop / WinGet portable / Steam / Epic, user exclusions with editable rule overrides, and permission-denied recovery.
+- Verified updater: signed-manifest update checks with Minisign Ed25519 verification, trusted-comment anti-downgrade binding, signed release-notes digest, optional ML-DSA hook, atomic replacement with launch-check rollback, CLI `unis update`, and in-app **Check now**. GitHub download acceleration and the network proxy are independent settings that can be combined; `HTTP_PROXY` / `HTTPS_PROXY` are used only as a fallback, and update failures report the actual HTTP status.
+- Diagnostics and resilience: bounded redacted local logs, panic and SEH crash capture, `.pdb` symbols in releases, the in-app **Report a problem** composer, WARP software-rendering fallback, startup self-healing, an isolated icon worker, and versioned settings/history/backup schema migrations.
+- Distribution: x64 and ARM64 portable executables and installers, combined checksum manifest, GitHub build provenance, SignPath Foundation signing hook, VirusTotal workflow, WinGet and Scoop manifests, localized installer, and Traditional Chinese (`zh-TW`) interface alongside English and Simplified Chinese.
+- Cleanup intelligence: broken-reference sweep and confirmed cleanup for user PATH entries, context-menu commands, URL handlers, and optional firewall rules with quarantine backup by default, explicit permanent deletion, and one-time elevation for machine-scope entries; in-place cache slimming and config reset; user-registered portable-app folders with container-root protection; and a static shared-runtime advisor for VC++, .NET, and Java that never auto-selects runtimes.
+- Cleanup workspace: a fixed left tool rail (**Scan leftovers**, **Broken references**, **Shared runtimes**) beside one right-hand workspace whose active result list is bounded, virtualized, and independently scrollable; **Scan this PC** is primary with exact-name scanning secondary, and broken-reference cleanup supports per-item and batch actions.
+- Cleaner cleanup scans: **Scan this PC** also searches names from up to 16 recently successful uninstalls (review-only, never auto-selected), leftover discovery handles two-level vendor/product folders and version/architecture suffix normalization with bounded walks, broken-reference checks ignore unresolved `%NAME%` variables and quoted PATH entries, and shared-runtime analysis descends into app subfolders and recognizes common runtime display names.
+- Interactive target locator with a screen window/popup picker, drag-and-drop inspection for `.lnk`, `.exe`, and folders, Explorer location reveal, and deeper association scans; CLI additions include `info`, `ecosystems`, `exclusions`, `force-plan`, `sweep`, `slim`, `portable`, `runtimes`, `scan --path`, and the opt-in read-only stdio `unis mcp` server.
+
+### Changed
+
+- Backups restore and deletion now run as non-blocking TaskBoard tasks with outcomes, and the Backups page shows quarantine age and size retention notices.
+- Settings scrolls as a full-height page with its scrollbar at the far right edge while the settings column stays centered; cleanup uses the new left-rail workspace with compact flat rows and consistent bounded result containers.
+- Details, Settings, Cleanup results, and dialog bodies share the same critically damped smooth wheel scrolling with nested containers consuming wheel input only while they can still move.
+- Interface copy across the main window, cleanup tools, dialogs, and Settings now uses formal written wording, with aligned Simplified Chinese, Traditional Chinese, and English labels; search fields share the cleaner input style, the shortcut reference uses a two-column grouped card, and **Scan leftovers** uses a scan icon.
+- Store apps hide the MSI and EXE installer-source filters that cannot match AppX/MSIX packages, and the category layout keeps MSI/EXE filters only where registry-backed entries can appear.
+- The GitHub download-acceleration route and the network proxy are presented separately so they are no longer mistaken for competing options; older proxy values stored in the route field migrate automatically.
+
+### Fixed
+
+- The app details pane and Settings now smooth-scroll, and the Settings scrollbar no longer shrinks or detaches from the right edge while scrolling.
+- Opening a registry key in Registry Editor now shows the standard Windows elevation prompt instead of failing with `process could not be started` (Windows error 740).
+- Update checks no longer surface a generic IPC error; non-200 responses report their HTTP status, and a missing signed stable manifest reports an accurate error instead of offering an unusable update.
+- Broken-reference cleanup deletes only targets captured in the published quarantine manifest, rechecks candidates immediately before changing anything, skips entries that became valid again or still contain unresolved environment variables, and requests elevation only for machine-scope targets.
+- Failed, cancelled, timed-out, or receipt-less uninstall attempts no longer feed names into global leftover scans, and recent uninstall hints are deduplicated case-insensitively and capped at 16.
+- Shared-runtime scanning no longer wanders through reparse points, is bounded to three folder levels and 96 files per app, and no longer misclassifies Java development kits or .NET Framework entries.
+
+### Performance
+
+- A freshly completed leftover scan now opens cleanup confirmation directly without a redundant full rescan, while cached or stale reviews verify only the selected targets first.
+- Leftover, broken-reference, and shared-runtime results render only visible rows inside bounded virtual lists, so large reviews, long scans, and reopen-from-cache stay responsive.
+
 ## [0.1.0] - 2026-12-26
 
 First public release.
