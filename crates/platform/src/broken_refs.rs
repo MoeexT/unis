@@ -153,9 +153,8 @@ fn collect_shell_and_url_observations(out: &mut Vec<BrokenRefObservation>) {
         for verb in enum_subkeys(HKEY_CURRENT_USER, base, 256) {
             let cmd_subkey = format!(r"{base}\{verb}\command");
             if let Some(cmd) = read_reg_string(HKEY_CURRENT_USER, &cmd_subkey, "")
-                && let Some(exe) = extract_command_executable(&cmd)
+                && let Some(expanded) = extract_command_executable(&expand_env(&cmd))
             {
-                let expanded = expand_env(&exe);
                 out.push(BrokenRefObservation {
                     id: format!("shell:{base}:{verb}"),
                     kind: BrokenRefKind::ShellContextVerb,
@@ -180,9 +179,8 @@ fn collect_shell_and_url_observations(out: &mut Vec<BrokenRefObservation>) {
         }
         let cmd_key = format!(r"{scheme_key}\shell\open\command");
         if let Some(cmd) = read_reg_string(HKEY_CURRENT_USER, &cmd_key, "")
-            && let Some(exe) = extract_command_executable(&cmd)
+            && let Some(expanded) = extract_command_executable(&expand_env(&cmd))
         {
-            let expanded = expand_env(&exe);
             out.push(BrokenRefObservation {
                 id: format!("url:{scheme}"),
                 kind: BrokenRefKind::UrlProtocolHandler,

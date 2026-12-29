@@ -88,6 +88,22 @@ pub struct BrokenRefCleanupOutcome {
 /// Extract the leading executable path from a Windows Shell/URL command string
 /// (handles quoted paths, unquoted `.exe` paths, and ignores `%1` / flags).
 pub fn extract_command_executable(command: &str) -> Option<String> {
+    let mut current = command.trim();
+    for _ in 0..4 {
+        let Some(inner) = cmd_inner_command(current) else {
+            return extract_leaf_executable(current);
+        };
+        let inner = inner.trim();
+        current = if inner.starts_with("\"\"") && inner.ends_with('"') && inner.len() >= 2 {
+            &inner[1..inner.len() - 1]
+        } else {
+            inner
+        };
+    }
+    extract_leaf_executable(current)
+}
+
+fn extract_leaf_executable(command: &str) -> Option<String> {
     let trimmed = command.trim();
     if trimmed.is_empty() {
         return None;
@@ -97,14 +113,37 @@ pub fn extract_command_executable(command: &str) -> Option<String> {
         let path = rest[..end].trim();
         return (!path.is_empty()).then(|| path.to_string());
     }
+    let mut quoted = trimmed;
+    while let Some(start) = quoted.find('"') {
+        let after = &quoted[start + 1..];
+        let Some(end) = after.find('"') else {
+            break;
+        };
+        let inner = after[..end].trim();
+        if inner.contains(['\\', ':', '/'])
+            && let Some(path) = extract_leaf_executable(inner)
+        {
+            return Some(path);
+        }
+        quoted = &after[end + 1..];
+    }
     let lower = trimmed.to_ascii_lowercase();
     for ext in [".exe", ".com", ".bat", ".cmd", ".msc"] {
-        if let Some(pos) = lower.find(ext) {
-            let end = pos + ext.len();
-            let candidate = trimmed[..end].trim();
-            if !candidate.is_empty() {
-                return Some(candidate.to_string());
+        let mut search_from = 0;
+        while let Some(relative) = lower[search_from..].find(ext) {
+            let end = search_from + relative + ext.len();
+            let boundary_ok = trimmed[end..]
+                .chars()
+                .next()
+                .is_none_or(|ch| ch.is_whitespace() || matches!(ch, '"' | ','));
+            if boundary_ok {
+                let candidate = trimmed[..end].trim();
+                let candidate = drive_path_suffix(candidate).unwrap_or(candidate);
+                if !candidate.is_empty() && candidate.contains(['\\', ':', '/']) {
+                    return Some(candidate.to_string());
+                }
             }
+            search_from = end;
         }
     }
     trimmed
@@ -112,6 +151,58 @@ pub fn extract_command_executable(command: &str) -> Option<String> {
         .next()
         .filter(|s| s.contains('\\') || s.contains(':'))
         .map(ToString::to_string)
+}
+
+fn drive_path_suffix(value: &str) -> Option<&str> {
+    let bytes = value.as_bytes();
+    for index in 0..bytes.len().saturating_sub(2) {
+        if bytes[index].is_ascii_alphabetic()
+            && bytes[index + 1] == b':'
+            && matches!(bytes[index + 2], b'\\' | b'/')
+            && (index == 0 || bytes[index - 1].is_ascii_whitespace())
+        {
+            return Some(&value[index..]);
+        }
+    }
+    None
+}
+
+fn cmd_inner_command(command: &str) -> Option<&str> {
+    let (first, rest) = split_first_token(command)?;
+    let executable = first.trim_matches('"');
+    let lower = executable.to_ascii_lowercase();
+    let is_cmd = lower == "cmd"
+        || lower == "cmd.exe"
+        || lower.ends_with("\\cmd.exe")
+        || lower.ends_with("/cmd.exe");
+    if !is_cmd {
+        return None;
+    }
+    let mut rest = rest.trim_start();
+    loop {
+        let (token, after) = split_first_token(rest)?;
+        if token.eq_ignore_ascii_case("/c") {
+            let inner = after.trim_start();
+            return (!inner.is_empty()).then_some(inner);
+        }
+        if !token.starts_with('/') {
+            return None;
+        }
+        rest = after.trim_start();
+    }
+}
+
+fn split_first_token(value: &str) -> Option<(&str, &str)> {
+    let value = value.trim_start();
+    if value.is_empty() {
+        return None;
+    }
+    if let Some(rest) = value.strip_prefix('"') {
+        let end = rest.find('"')?;
+        return Some((&value[..end + 2], &rest[end + 1..]));
+    }
+    let end = value.find(char::is_whitespace).unwrap_or(value.len());
+    Some((&value[..end], &value[end..]))
 }
 
 /// Extract the `App=<path>` field from a Windows Firewall rule registry value (`v2.31|Action=Allow|...|App=C:\...|`).
@@ -224,6 +315,30 @@ mod tests {
         assert_eq!(
             extract_command_executable(r"C:\Tools\Contoso Tool\run.exe /open %1").as_deref(),
             Some(r"C:\Tools\Contoso Tool\run.exe")
+        );
+        assert_eq!(
+            extract_command_executable(r#"cmd.exe /c "C:\Program Files\Contoso\app.exe" "%1""#)
+                .as_deref(),
+            Some(r"C:\Program Files\Contoso\app.exe")
+        );
+        assert_eq!(
+            extract_command_executable(
+                r#"C:\Windows\System32\cmd.exe /d /s /c ""C:\Tools\Contoso Tool\run.exe" --open""#
+            )
+            .as_deref(),
+            Some(r"C:\Tools\Contoso Tool\run.exe")
+        );
+        assert_eq!(
+            extract_command_executable(r"C:\Tools\my.exe.tools\run.exe --flag").as_deref(),
+            Some(r"C:\Tools\my.exe.tools\run.exe")
+        );
+        assert_eq!(
+            extract_command_executable(r#"start "" "C:\Tools\Contoso\gone.exe" "%1""#).as_deref(),
+            Some(r"C:\Tools\Contoso\gone.exe")
+        );
+        assert_eq!(
+            extract_command_executable(r"start C:\Tools\Contoso\gone.exe --open").as_deref(),
+            Some(r"C:\Tools\Contoso\gone.exe")
         );
         assert_eq!(
             parse_firewall_rule_app_path(
