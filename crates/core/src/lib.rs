@@ -50,9 +50,9 @@ pub use backup::{
     render_registry_value_export, validate_backup_target, validate_manifest,
 };
 pub use broken_refs::{
-    BrokenRefBackupSnapshot, BrokenRefCandidate, BrokenRefKind, BrokenRefObservation,
-    BrokenRefSweepReport, VolumeDisposition, evaluate_broken_ref_candidates,
-    extract_command_executable, parse_firewall_rule_app_path,
+    BrokenRefBackupSnapshot, BrokenRefCandidate, BrokenRefCleanupOutcome, BrokenRefKind,
+    BrokenRefObservation, BrokenRefSweepReport, VolumeDisposition, evaluate_broken_ref_candidates,
+    extract_command_executable, has_unresolved_environment_reference, parse_firewall_rule_app_path,
 };
 pub use export::{ExportFormat, export_apps_csv, export_apps_json};
 pub use fingerprint::{

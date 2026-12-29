@@ -1198,11 +1198,15 @@ pub fn scan_global_leftovers_observed(
 ) -> Result<LeftoverPreviewSession, AppError> {
     let installed = crate::list_installed()?;
     let locations = current_system_locations();
-    scan_global_leftovers_observed_with(
+    let history_hints = crate::load_history()
+        .map(|history| history.uninstalled_app_name_hints())
+        .unwrap_or_default();
+    scan_global_leftovers_observed_with_hints(
         &installed,
         &locations,
         &WindowsLeftoverLocationDiscovery::new(),
         &WindowsSnapshotSource::new(),
+        &history_hints,
         observer,
     )
 }
@@ -1226,6 +1230,24 @@ pub fn scan_global_leftovers_observed_with(
     locations: &SystemLocations,
     discovery: &(impl LeftoverLocationDiscovery + ?Sized),
     snapshotter: &(impl SnapshotSource + ?Sized),
+    observer: &mut dyn LeftoverScanObserver,
+) -> Result<LeftoverPreviewSession, AppError> {
+    scan_global_leftovers_observed_with_hints(
+        installed,
+        locations,
+        discovery,
+        snapshotter,
+        &[],
+        observer,
+    )
+}
+
+fn scan_global_leftovers_observed_with_hints(
+    installed: &[InstalledApp],
+    locations: &SystemLocations,
+    discovery: &(impl LeftoverLocationDiscovery + ?Sized),
+    snapshotter: &(impl SnapshotSource + ?Sized),
+    history_hints: &[String],
     observer: &mut dyn LeftoverScanObserver,
 ) -> Result<LeftoverPreviewSession, AppError> {
     let mut reporter = ScanReporter::new(observer);
@@ -1271,6 +1293,7 @@ pub fn scan_global_leftovers_observed_with(
         discovered.extend(names);
         reporter.advance(1)?;
     }
+    discovered.extend(history_hints.iter().cloned());
     let names = select_global_scan_names(installed, &discovered);
     reporter.candidates_found = names.len();
     reporter.complete_phase();
@@ -2341,6 +2364,65 @@ mod tests {
             plan.paths
                 .iter()
                 .all(|root| !root.path.ends_with("Contoso") && !root.path.ends_with("Fabrikam"))
+        );
+    }
+
+    #[test]
+    fn global_scan_uses_uninstall_history_hints_as_review_only_name_matches() {
+        let locations = locations();
+        let discovery = FakeDiscovery {
+            directories: HashMap::new(),
+            registry_keys: HashMap::new(),
+            candidates: Vec::new(),
+            terms: Mutex::new(Vec::new()),
+            fail: false,
+        };
+        let mut snapshot = UninstallSnapshot::default();
+        for path in [r"C:\Program Files\OldApp", r"C:\Program Files (x86)\OldApp"] {
+            let item = entry(path, "root", false);
+            snapshot.files.insert(item.normalized_path.clone(), item);
+        }
+        let snapshotter = FakeSnapshotter::with_snapshot(snapshot);
+        let hints = vec!["OldApp".to_string()];
+
+        let session = scan_global_leftovers_observed_with_hints(
+            &[],
+            &locations,
+            &discovery,
+            &snapshotter,
+            &hints,
+            &mut NoopLeftoverScanObserver,
+        )
+        .expect("global scan with history hints");
+        assert_eq!(session.preview().items.len(), 2);
+        assert_eq!(session.preview().counts().needs_review, 2);
+        assert_eq!(session.preview().counts().safe_to_clean, 0);
+        assert_eq!(session.summary().selected_count, 0);
+        assert!(session.preview().items.iter().all(|item| {
+            item.classification == LeftoverClass::NeedsReview
+                && matches!(
+                    &item.target,
+                    LeftoverTarget::FileSystem(path)
+                        if path == Path::new(r"C:\Program Files\OldApp")
+                            || path == Path::new(r"C:\Program Files (x86)\OldApp")
+                )
+        }));
+
+        let mut installed = app();
+        installed.name = "OldApp".to_string();
+        installed.install_location = Some(PathBuf::from(r"C:\Program Files\OldApp"));
+        let session = scan_global_leftovers_observed_with_hints(
+            &[installed],
+            &locations,
+            &discovery,
+            &snapshotter,
+            &hints,
+            &mut NoopLeftoverScanObserver,
+        )
+        .expect("global scan with installed app");
+        assert!(
+            session.preview().items.is_empty(),
+            "history hints for an app that is installed again must not surface leftovers"
         );
     }
 

@@ -3294,7 +3294,10 @@ pub(crate) fn backup_target_protection_reason(
         }
         LeftoverTarget::RegistryValue { key, name } => {
             let normalized = key.normalized_path()?;
-            if normalized.split('\\').count() < 2 {
+            let allowed_user_path = key.hive == RegistryHive::CurrentUser
+                && normalized == "environment"
+                && name.eq_ignore_ascii_case("path");
+            if normalized.split('\\').count() < 2 && !allowed_user_path {
                 return Some(LeftoverReason::ProtectedRegistryRoot);
             }
             let allowed_startup_value = !name.trim().is_empty() && is_startup_run_key(&normalized);

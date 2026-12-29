@@ -431,6 +431,9 @@ fn validate_registry_key(key: &RegistryKeyRef) -> Result<(), ManifestError> {
     let Some(normalized) = key.normalized_path() else {
         return Err(ManifestError::InvalidTarget);
     };
+    if key.hive == RegistryHive::CurrentUser && normalized == "environment" {
+        return Ok(());
+    }
     if normalized.split('\\').count() < 2 {
         return Err(ManifestError::InvalidTarget);
     }
@@ -1046,6 +1049,15 @@ mod tests {
         assert!(validate_backup_target(&value(run, "Contoso"), &locations).is_ok());
         assert_eq!(
             validate_backup_target(&value(run, ""), &locations),
+            Err(ManifestError::UnsafeTarget)
+        );
+        assert!(validate_backup_target(&value("Environment", "Path"), &locations).is_ok());
+        assert_eq!(
+            validate_backup_target(&value("Environment", "TEMP"), &locations),
+            Err(ManifestError::UnsafeTarget)
+        );
+        assert_eq!(
+            validate_backup_target(&key("Environment"), &locations),
             Err(ManifestError::UnsafeTarget)
         );
     }

@@ -76,6 +76,15 @@ pub struct BrokenRefBackupSnapshot {
     pub items: Vec<BrokenRefCandidate>,
 }
 
+/// Result of removing selected broken references after optional quarantine backup.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct BrokenRefCleanupOutcome {
+    pub removed: usize,
+    pub skipped: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_id: Option<String>,
+}
+
 /// Extract the leading executable path from a Windows Shell/URL command string
 /// (handles quoted paths, unquoted `.exe` paths, and ignores `%1` / flags).
 pub fn extract_command_executable(command: &str) -> Option<String> {
@@ -134,6 +143,9 @@ pub fn evaluate_broken_ref_candidates(
         if obs.target_exists || obs.target_path.trim().is_empty() {
             continue;
         }
+        if has_unresolved_environment_reference(&obs.target_path) {
+            continue;
+        }
         let locations = SystemLocations {
             windows_dir: Some(PathBuf::from(r"C:\Windows")),
             program_files: Some(PathBuf::from(r"C:\Program Files")),
@@ -178,6 +190,25 @@ pub fn evaluate_broken_ref_candidates(
     }
 
     report
+}
+
+/// Whether `value` still contains a `%NAME%` placeholder that was not expanded.
+///
+/// The environment variable may be defined only in another logon session, so a
+/// sweep must skip the entry rather than report a missing target.
+pub fn has_unresolved_environment_reference(value: &str) -> bool {
+    let mut rest = value;
+    while let Some(start) = rest.find('%') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('%') else {
+            return false;
+        };
+        if end > 0 {
+            return true;
+        }
+        rest = &after[end + 1..];
+    }
+    false
 }
 
 #[cfg(test)]
@@ -245,5 +276,31 @@ mod tests {
         assert!(report.broken[0].actionable);
         assert_eq!(report.skipped_offline_or_removable.len(), 1);
         assert!(!report.skipped_offline_or_removable[0].actionable);
+    }
+
+    #[test]
+    fn skips_unresolved_environment_references_instead_of_reporting_them_broken() {
+        let unresolved = BrokenRefObservation {
+            id: "path:env".to_string(),
+            kind: BrokenRefKind::UserPathEntry,
+            source_location: r"HKCU\Environment\Path".to_string(),
+            raw_value: r"%ContosoHome%\bin".to_string(),
+            target_path: r"%ContosoHome%\bin".to_string(),
+            target_exists: false,
+            volume: VolumeDisposition::FixedLocal,
+        };
+        let report = evaluate_broken_ref_candidates(&[unresolved], true);
+        assert!(report.broken.is_empty());
+        assert!(report.skipped_offline_or_removable.is_empty());
+
+        assert!(has_unresolved_environment_reference(r"%ContosoHome%\bin"));
+        assert!(has_unresolved_environment_reference(
+            r"%ProgramFiles(x86)%\Contoso"
+        ));
+        assert!(!has_unresolved_environment_reference(r"C:\Tools\Contoso"));
+        assert!(!has_unresolved_environment_reference(
+            r"C:\100% Complete\bin"
+        ));
+        assert!(!has_unresolved_environment_reference(""));
     }
 }

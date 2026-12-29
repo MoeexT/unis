@@ -4,6 +4,8 @@
 //! what is needed to explain an outcome and to offer recovery: app identity,
 //! verification state, quarantine identifiers, and counts.
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{InstalledApp, RemovalState, UninstallReceipt, UninstallVerification};
@@ -12,6 +14,8 @@ use crate::{InstalledApp, RemovalState, UninstallReceipt, UninstallVerification}
 pub const HISTORY_VERSION: u32 = 1;
 /// Oldest entries are dropped once the timeline reaches this length.
 pub const MAX_HISTORY_ENTRIES: usize = 200;
+/// Most recent successful uninstall names offered as extra global-scan hints.
+pub const MAX_UNINSTALL_NAME_HINTS: usize = 16;
 
 /// Persisted timeline of uninstall, cleanup, and restore outcomes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +134,48 @@ impl OperationHistory {
         self.entries.iter().find(|entry| entry.id == id)
     }
 
+    /// Names of recently uninstalled applications, newest first.
+    ///
+    /// A global leftover scan uses these as additional name-match hints so
+    /// shortcuts, registry keys, and scheduled tasks that no longer share a
+    /// folder name with a discovered directory are still searched. Failed
+    /// uninstall attempts are skipped because the app is usually still
+    /// installed and would only add noise.
+    pub fn uninstalled_app_name_hints(&self) -> Vec<String> {
+        let mut entries: Vec<&HistoryEntry> = self.entries.iter().collect();
+        entries.sort_by_key(|entry| std::cmp::Reverse(entry.timestamp));
+        let mut seen = BTreeSet::new();
+        let mut names = Vec::new();
+        for entry in entries {
+            let HistoryKind::Uninstall {
+                app_name,
+                receipt: Some(receipt),
+                error: None,
+                ..
+            } = &entry.kind
+            else {
+                continue;
+            };
+            if !matches!(
+                receipt.outcome,
+                crate::ExitOutcome::Success | crate::ExitOutcome::SuccessRebootRequired
+            ) {
+                continue;
+            }
+            let name = app_name.trim();
+            if name.chars().count() < 3 {
+                continue;
+            }
+            if seen.insert(name.to_lowercase()) {
+                names.push(name.to_string());
+                if names.len() >= MAX_UNINSTALL_NAME_HINTS {
+                    break;
+                }
+            }
+        }
+        names
+    }
+
     pub fn remove(&mut self, id: &str) -> bool {
         let before = self.entries.len();
         self.entries.retain(|entry| entry.id != id);
@@ -226,10 +272,10 @@ mod tests {
         UninstallResult,
     };
 
-    fn uninstall_kind(outcome: ExitOutcome) -> HistoryKind {
+    fn uninstall_kind_for(app_name: &str, outcome: ExitOutcome) -> HistoryKind {
         let app = InstalledApp {
-            id: "registry:hkcu:64:Contoso".to_string(),
-            name: "Contoso Editor".to_string(),
+            id: format!("registry:hkcu:64:{app_name}"),
+            name: app_name.to_string(),
             version: None,
             publisher: None,
             install_location: Some(r"C:\Program Files\Contoso".into()),
@@ -258,12 +304,16 @@ mod tests {
         };
         let receipt = UninstallReceipt::after_vendor(&app, &result, Some(&[]), Some(false));
         HistoryKind::Uninstall {
-            app_id: "registry:hkcu:64:Contoso".to_string(),
-            app_name: "Contoso Editor".to_string(),
+            app_id: app.id,
+            app_name: app.name,
             receipt: Some(receipt),
             error: None,
             rechecked_at: None,
         }
+    }
+
+    fn uninstall_kind(outcome: ExitOutcome) -> HistoryKind {
+        uninstall_kind_for("Contoso Editor", outcome)
     }
 
     #[test]
@@ -395,5 +445,66 @@ mod tests {
         let json = serde_json::to_string(&history).expect("serialize");
         let parsed: OperationHistory = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(parsed.normalized(), history);
+    }
+
+    #[test]
+    fn uninstalled_name_hints_use_successful_recent_names_case_insensitively() {
+        let mut history = OperationHistory::default();
+        history.push(
+            1_700_000_100,
+            uninstall_kind_for("Failed App", ExitOutcome::Failed),
+        );
+        history.push(
+            1_700_000_200,
+            uninstall_kind_for("ab", ExitOutcome::Success),
+        );
+        history.push(
+            1_700_000_300,
+            uninstall_kind_for("Contoso Editor", ExitOutcome::Success),
+        );
+        history.push(
+            1_700_000_400,
+            uninstall_kind_for("contoso editor", ExitOutcome::Success),
+        );
+        history.push(
+            1_700_000_500,
+            HistoryKind::Cleanup {
+                app_name: Some("Fabrikam Viewer".to_string()),
+                backup_id: None,
+                quarantined_targets: 0,
+                permanently_deleted_targets: 1,
+                skipped_targets: 0,
+                cancelled: false,
+                rolled_back: false,
+            },
+        );
+        history.push(
+            1_700_000_600,
+            uninstall_kind_for("Fabrikam Viewer", ExitOutcome::SuccessRebootRequired),
+        );
+        history.push(
+            1_700_000_700,
+            uninstall_kind_for("Cancelled App", ExitOutcome::UserCancelled),
+        );
+
+        assert_eq!(
+            history.uninstalled_app_name_hints(),
+            vec!["Fabrikam Viewer".to_string(), "contoso editor".to_string()]
+        );
+    }
+
+    #[test]
+    fn uninstalled_name_hints_are_capped_to_the_newest_entries() {
+        let mut history = OperationHistory::default();
+        for index in 0..(MAX_UNINSTALL_NAME_HINTS + 5) {
+            history.push(
+                1_700_000_000 + index as u64,
+                uninstall_kind_for(&format!("Contoso App {index}"), ExitOutcome::Success),
+            );
+        }
+        let hints = history.uninstalled_app_name_hints();
+        assert_eq!(hints.len(), MAX_UNINSTALL_NAME_HINTS);
+        let newest = format!("Contoso App {}", MAX_UNINSTALL_NAME_HINTS + 4);
+        assert_eq!(hints.first().map(String::as_str), Some(newest.as_str()));
     }
 }

@@ -107,11 +107,27 @@ pub fn classify_installed_runtime_name(app_name: &str) -> Option<RuntimeFamily> 
             return Some(RuntimeFamily::VcRedist2010);
         }
     }
-    if lower.contains(".net") && (lower.contains("runtime") || lower.contains("desktop runtime")) {
+    if lower.contains(".net framework") {
+        return Some(RuntimeFamily::DotNetFramework);
+    }
+    if (lower.contains(".net") || lower.contains("asp.net core"))
+        && (lower.contains("runtime")
+            || lower.contains("desktop runtime")
+            || lower.contains("shared framework"))
+    {
         return Some(RuntimeFamily::DotNetModern);
     }
-    if lower.contains("java") && (lower.contains("runtime") || lower.contains("jre")) {
-        return Some(RuntimeFamily::JavaRuntime);
+    if lower.contains("java") {
+        if lower.contains("development kit") || lower.contains("jdk") {
+            return None;
+        }
+        if lower.contains("runtime")
+            || lower.contains("jre")
+            || lower.contains("update")
+            || lower.contains("platform se")
+        {
+            return Some(RuntimeFamily::JavaRuntime);
+        }
     }
     None
 }
@@ -364,5 +380,43 @@ mod tests {
         );
         assert!(!advisories[1].auto_selected);
         assert!(advisories[1].note.contains("No static reference found"));
+    }
+
+    #[test]
+    fn classifies_common_runtime_display_names_and_skips_development_kits() {
+        for (name, expected) in [
+            (
+                "Microsoft Visual C++ 2015-2022 Redistributable (x64) - 14.44.35211",
+                Some(RuntimeFamily::VcRedist2015To2022),
+            ),
+            (
+                "Microsoft Visual C++ 2013 Redistributable (x86) - 12.0.40664",
+                Some(RuntimeFamily::VcRedist2013),
+            ),
+            (
+                "Microsoft .NET Framework 4.8.1",
+                Some(RuntimeFamily::DotNetFramework),
+            ),
+            (
+                "Microsoft .NET Runtime - 8.0.11 (x64)",
+                Some(RuntimeFamily::DotNetModern),
+            ),
+            (
+                "Microsoft ASP.NET Core 8.0.11 Shared Framework (x64)",
+                Some(RuntimeFamily::DotNetModern),
+            ),
+            (
+                "Java 8 Update 411 (64-bit)",
+                Some(RuntimeFamily::JavaRuntime),
+            ),
+            (
+                "Java(TM) SE Runtime Environment 8",
+                Some(RuntimeFamily::JavaRuntime),
+            ),
+            ("Java(TM) SE Development Kit 8 Update 411 (64-bit)", None),
+            ("Contoso Editor", None),
+        ] {
+            assert_eq!(classify_installed_runtime_name(name), expected, "{name}");
+        }
     }
 }

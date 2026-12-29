@@ -45,8 +45,9 @@ pub use backup::{
     RestoreReport, WindowsBackupStore, backup_root_with, default_backup_root,
 };
 pub use broken_refs::{
-    classify_volume_disposition, load_broken_ref_backup, remove_broken_user_path_entry,
-    save_broken_ref_backup, scan_broken_references,
+    classify_volume_disposition, load_broken_ref_backup, read_broken_user_path,
+    remove_broken_user_path_entry, save_broken_ref_backup, scan_broken_references,
+    write_broken_user_path,
 };
 pub use crash::{install_crash_handlers, record_crash_summary};
 pub use discovery::{

@@ -12,7 +12,8 @@ use unis_core::{
 };
 
 const MAX_PE_SCAN_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_FILES_PER_APP: usize = 48;
+const MAX_FILES_PER_APP: usize = 96;
+const MAX_SCAN_DEPTH: usize = 3;
 
 /// Run a bounded static runtime dependency analysis across `apps`.
 /// Unreferenced runtimes are explicitly labeled with [`unis_core::RUNTIME_STATIC_DISCLAIMER`]
@@ -44,15 +45,51 @@ pub fn analyze_installed_runtimes(apps: &[InstalledApp]) -> Vec<RuntimeAdvisory>
     build_runtime_advisories(&installed_runtimes, &app_references)
 }
 
-/// Inspect up to `MAX_FILES_PER_APP` executables/configs in `dir` read-only for static runtime refs.
+/// Inspect up to `MAX_FILES_PER_APP` executables/configs under `dir` read-only
+/// for static runtime refs, bounded to `MAX_SCAN_DEPTH` directory levels.
+///
+/// Many installers keep their real binaries in `bin`, `app`, or versioned
+/// subdirectories, so scanning only the top level misses references and makes
+/// a runtime look unused. Reparse points are skipped so the walk never leaves
+/// the install directory, and the shared file budget bounds I/O.
 pub fn scan_app_folder_for_runtime_refs(dir: &Path) -> BTreeSet<RuntimeFamily> {
     let mut found = BTreeSet::new();
+    let mut budget = MAX_FILES_PER_APP;
+    scan_folder_recursive(dir, 0, &mut budget, &mut found);
+    found
+}
+
+fn scan_folder_recursive(
+    dir: &Path,
+    depth: usize,
+    budget: &mut usize,
+    found: &mut BTreeSet<RuntimeFamily>,
+) {
+    if *budget == 0 {
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
-        return found;
+        return;
     };
-    for entry in entries.flatten().take(MAX_FILES_PER_APP) {
+    let mut subdirectories = Vec::new();
+    for entry in entries.flatten() {
+        if *budget == 0 {
+            break;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
         let path = entry.path();
-        if !path.is_file() {
+        if file_type.is_dir() {
+            if depth + 1 < MAX_SCAN_DEPTH {
+                subdirectories.push(path);
+            }
+            continue;
+        }
+        if !file_type.is_file() {
             continue;
         }
         let name = path
@@ -61,25 +98,32 @@ pub fn scan_app_folder_for_runtime_refs(dir: &Path) -> BTreeSet<RuntimeFamily> {
             .unwrap_or_default()
             .to_ascii_lowercase();
         if name.ends_with(".runtimeconfig.json") {
+            *budget = budget.saturating_sub(1);
             if let Ok(raw) = fs::read_to_string(&path) {
                 for fam in parse_runtimeconfig_json(&raw) {
                     found.insert(fam);
                 }
             }
-        } else if (name.ends_with(".exe") || name.ends_with(".dll"))
-            && let Ok(file) = File::open(&path)
-        {
-            let mut bytes = Vec::new();
-            if file.take(MAX_PE_SCAN_BYTES).read_to_end(&mut bytes).is_ok() {
-                for dll in parse_pe_imported_dlls(&bytes) {
-                    if let Some(fam) = classify_imported_dll(&dll) {
-                        found.insert(fam);
+        } else if name.ends_with(".exe") || name.ends_with(".dll") {
+            *budget = budget.saturating_sub(1);
+            if let Ok(file) = File::open(&path) {
+                let mut bytes = Vec::new();
+                if file.take(MAX_PE_SCAN_BYTES).read_to_end(&mut bytes).is_ok() {
+                    for dll in parse_pe_imported_dlls(&bytes) {
+                        if let Some(fam) = classify_imported_dll(&dll) {
+                            found.insert(fam);
+                        }
                     }
                 }
             }
         }
     }
-    found
+    for subdirectory in subdirectories {
+        if *budget == 0 {
+            break;
+        }
+        scan_folder_recursive(&subdirectory, depth + 1, budget, found);
+    }
 }
 
 #[cfg(test)]
@@ -172,5 +216,38 @@ mod tests {
         let vc = advisories.iter().find(|a| a.app_id == "rt:vc2013").unwrap();
         assert_eq!(vc.status, RuntimeAdvisoryStatus::NoStaticReferenceFound);
         assert!(!vc.auto_selected);
+    }
+
+    #[test]
+    fn scans_nested_folders_within_depth_and_file_bounds() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let app_dir = temp.path().join("ContosoApp");
+        let nested = app_dir.join("bin").join("x64");
+        fs::create_dir_all(&nested).expect("mkdir");
+        fs::write(
+            nested.join("Contoso.runtimeconfig.json"),
+            r#"{"runtimeOptions":{"framework":{"name":"Microsoft.NETCore.App","version":"8.0.0"}}}"#,
+        )
+        .expect("write runtimeconfig");
+        assert!(
+            scan_app_folder_for_runtime_refs(&app_dir).contains(&RuntimeFamily::DotNetModern),
+            "nested runtimeconfig files are found"
+        );
+
+        let deep_only = temp.path().join("DeepOnly");
+        fs::create_dir_all(deep_only.join("a").join("b").join("c")).expect("mkdir deep only");
+        fs::write(
+            deep_only
+                .join("a")
+                .join("b")
+                .join("c")
+                .join("Contoso.runtimeconfig.json"),
+            r#"{"runtimeOptions":{"framework":{"name":"Microsoft.NETCore.App","version":"8.0.0"}}}"#,
+        )
+        .expect("write deep runtimeconfig");
+        assert!(
+            scan_app_folder_for_runtime_refs(&deep_only).is_empty(),
+            "the bounded depth keeps the walk from descending indefinitely"
+        );
     }
 }

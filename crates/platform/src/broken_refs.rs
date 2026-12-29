@@ -111,7 +111,11 @@ fn collect_user_path_observations(out: &mut Vec<BrokenRefObservation>) {
             if trimmed.is_empty() {
                 continue;
             }
-            let expanded = expand_env(trimmed);
+            let cleaned = trim_path_entry(trimmed);
+            if cleaned.is_empty() {
+                continue;
+            }
+            let expanded = expand_env(cleaned);
             let exists = Path::new(&expanded).exists();
             out.push(BrokenRefObservation {
                 id: format!("path:{idx}"),
@@ -123,6 +127,16 @@ fn collect_user_path_observations(out: &mut Vec<BrokenRefObservation>) {
                 volume: classify_volume_disposition(&expanded),
             });
         }
+    }
+}
+
+/// Strip matching quotes some installers write around a PATH entry.
+fn trim_path_entry(entry: &str) -> &str {
+    let trimmed = entry.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        trimmed[1..trimmed.len() - 1].trim()
+    } else {
+        trimmed
     }
 }
 
@@ -414,29 +428,77 @@ fn enum_string_values(
     results
 }
 
-/// Remove a user `PATH` entry via the existing reversible `integration` helper after backup.
-pub fn remove_broken_user_path_entry(dir: &str) -> Result<bool, PlatformError> {
-    let path = PathBuf::from(dir);
-    let _ = path;
-    // Only modifies HKCU\Environment\Path using pure string matching, never touches system PATH.
+/// Read the current user's `PATH` value (`HKCU\Environment\Path`) or the sandbox copy.
+pub fn read_broken_user_path(sandbox_root: Option<&Path>) -> Result<Option<String>, PlatformError> {
+    if let Some(sandbox) = sandbox_root {
+        let file = sandbox.join("broken-refs").join("user-path.txt");
+        return match fs::read_to_string(&file) {
+            Ok(value) => Ok(Some(value)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(PlatformError::Ipc {
+                reason: "read sandbox user PATH",
+            }),
+        };
+    }
+    // Only reads HKCU\Environment\Path, never the machine PATH.
     #[cfg(windows)]
     {
         use windows::Win32::System::Registry::HKEY_CURRENT_USER;
-        let Some(current) = read_reg_string(HKEY_CURRENT_USER, "Environment", "Path") else {
-            return Ok(false);
-        };
-        let (updated, changed) = crate::remove_dir_from_path_value(&current, Path::new(dir));
-        if !changed {
-            return Ok(false);
-        }
-        // Write back updated HKCU PATH using existing safe helper style.
-        write_hkcu_user_path(&updated)?;
-        Ok(true)
+        Ok(read_reg_string(HKEY_CURRENT_USER, "Environment", "Path"))
     }
     #[cfg(not(windows))]
     {
-        Ok(false)
+        Ok(None)
     }
+}
+
+/// Write the current user's `PATH` value, or the sandbox copy.
+pub fn write_broken_user_path(
+    sandbox_root: Option<&Path>,
+    value: &str,
+) -> Result<(), PlatformError> {
+    if let Some(sandbox) = sandbox_root {
+        let dir = sandbox.join("broken-refs");
+        fs::create_dir_all(&dir).map_err(|_| PlatformError::Ipc {
+            reason: "create sandbox broken-refs",
+        })?;
+        return fs::write(dir.join("user-path.txt"), value).map_err(|_| PlatformError::Ipc {
+            reason: "write sandbox user PATH",
+        });
+    }
+    // Only modifies HKCU\Environment\Path, never the machine PATH.
+    #[cfg(windows)]
+    {
+        write_hkcu_user_path(value)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = value;
+        Err(PlatformError::Unsupported)
+    }
+}
+
+/// Remove a user `PATH` entry after backup.
+pub fn remove_broken_user_path_entry(dir: &str) -> Result<bool, PlatformError> {
+    let sandbox = std::env::var_os("UNIS_SANDBOX_ROOT")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    remove_broken_user_path_entry_in(sandbox.as_deref(), dir)
+}
+
+fn remove_broken_user_path_entry_in(
+    sandbox_root: Option<&Path>,
+    dir: &str,
+) -> Result<bool, PlatformError> {
+    let Some(current) = read_broken_user_path(sandbox_root)? else {
+        return Ok(false);
+    };
+    let (updated, changed) = crate::remove_dir_from_path_value(&current, Path::new(dir));
+    if !changed {
+        return Ok(false);
+    }
+    write_broken_user_path(sandbox_root, &updated)?;
+    Ok(true)
 }
 
 #[cfg(windows)]
@@ -517,5 +579,39 @@ mod tests {
         let saved = save_broken_ref_backup(temp.path(), std::slice::from_ref(&item)).expect("save");
         let loaded = load_broken_ref_backup(temp.path(), &saved.backup_id).expect("load");
         assert_eq!(loaded.items, vec![item]);
+    }
+
+    #[test]
+    fn sandbox_user_path_read_write_and_remove_round_trip() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let sandbox = Some(temp.path());
+
+        assert_eq!(read_broken_user_path(sandbox).expect("read"), None);
+        write_broken_user_path(sandbox, r"C:\Tools\Gone;C:\Tools\Keep").expect("write");
+        assert_eq!(
+            read_broken_user_path(sandbox).expect("read").as_deref(),
+            Some(r"C:\Tools\Gone;C:\Tools\Keep")
+        );
+
+        assert!(remove_broken_user_path_entry_in(sandbox, r"C:\Tools\Gone").expect("remove"));
+        assert_eq!(
+            read_broken_user_path(sandbox).expect("read").as_deref(),
+            Some(r"C:\Tools\Keep")
+        );
+        assert!(!remove_broken_user_path_entry_in(sandbox, r"C:\Tools\Gone").expect("idempotent"));
+    }
+
+    #[test]
+    fn trims_quotes_around_path_entries_before_checking_them() {
+        assert_eq!(
+            trim_path_entry(r#"  "C:\Tools\Contoso"  "#),
+            r"C:\Tools\Contoso"
+        );
+        assert_eq!(trim_path_entry(r"%ContosoHome%\bin"), r"%ContosoHome%\bin");
+        assert_eq!(
+            trim_path_entry(r#""C:\Tools\Contoso"#),
+            r#""C:\Tools\Contoso"#
+        );
+        assert_eq!(trim_path_entry(r#""""#), "");
     }
 }
