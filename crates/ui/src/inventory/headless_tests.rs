@@ -8,9 +8,9 @@ use std::time::Duration;
 use gpui_kit::component::{ActiveTheme as _, Theme, TitleBar, table::TableDelegate as _};
 use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AppContext as _, Focusable as _, KeyDownEvent, KeyUpEvent, Keystroke, MouseButton,
-    ParentElement as _, Pixels, ScrollDelta, Styled as _, TestAppContext, TextAlign, point, px,
-    rems, size,
+    AppContext as _, Focusable as _, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton,
+    NavigationDirection, ParentElement as _, Pixels, ScrollDelta, Styled as _, TestAppContext,
+    TextAlign, point, px, rems, size,
 };
 use parking_lot::Mutex;
 use unis_app::{
@@ -21,9 +21,9 @@ use unis_app::{
 use unis_core::{
     AccentPreference, AccentPreset, AppLanguage, AppSource, AppearanceSettings, BackupEntry,
     BackupManifest, BackupPayload, BackupSummary, BasePalettePreference, BrokenRefCandidate,
-    BrokenRefKind, BrokenRefSweepReport, ClassifiedLeftover, ColorHex, ColumnWidths,
-    EffectiveMotion, EffectiveWindowMaterial, ExitOutcome, HistoryKind, InstallScope, InstalledApp,
-    LeftoverCandidate, LeftoverClass, LeftoverReason, LeftoverReport, LeftoverSource,
+    BrokenRefCleanupOutcome, BrokenRefKind, BrokenRefSweepReport, ClassifiedLeftover, ColorHex,
+    ColumnWidths, EffectiveMotion, EffectiveWindowMaterial, ExitOutcome, HistoryKind, InstallScope,
+    InstalledApp, LeftoverCandidate, LeftoverClass, LeftoverReason, LeftoverReport, LeftoverSource,
     LeftoverTarget, MaterialCapabilities, MaterialUnavailableReason, MotionPreference,
     OperationHistory, OwnerMatch, OwnerObservation, OwnerWindow, OwnershipEvidence,
     OwnershipLookup, PathFacts, PlannedUninstallCommand, RegistryHive, RegistryKeyRef,
@@ -96,6 +96,7 @@ struct FakeActionState {
     open_appx_management: Result<(), String>,
     has_installed_uninstaller: bool,
     self_uninstall_result: Result<bool, String>,
+    broken_ref_cleanups: Vec<(Vec<String>, bool)>,
 }
 
 struct FakeActions {
@@ -152,6 +153,7 @@ impl FakeActions {
                 open_appx_management: Ok(()),
                 has_installed_uninstaller: false,
                 self_uninstall_result: Ok(false),
+                broken_ref_cleanups: Vec::new(),
             }),
         }
     }
@@ -263,6 +265,10 @@ impl FakeActions {
 
     fn set_open_appx_management(&self, result: Result<(), String>) {
         self.state.lock().open_appx_management = result;
+    }
+
+    fn broken_ref_cleanups(&self) -> Vec<(Vec<String>, bool)> {
+        self.state.lock().broken_ref_cleanups.clone()
     }
 }
 
@@ -666,6 +672,29 @@ impl AppActions for FakeActions {
             "scan_broken_refs:{include_firewall}:{skip_offline_drives}"
         ));
         fake_broken_ref_report()
+    }
+
+    fn clean_broken_refs(
+        &self,
+        candidates: &[BrokenRefCandidate],
+        backup: bool,
+    ) -> Result<BrokenRefCleanupOutcome, String> {
+        let mut state = self.state.lock();
+        state.broken_ref_cleanups.push((
+            candidates
+                .iter()
+                .map(|candidate| candidate.id.clone())
+                .collect(),
+            backup,
+        ));
+        state
+            .calls
+            .push(format!("clean_broken_refs:{}:{}", candidates.len(), backup));
+        Ok(BrokenRefCleanupOutcome {
+            removed: candidates.len(),
+            skipped: 0,
+            backup_id: backup.then(|| "1700000300-broken-refs".to_string()),
+        })
     }
 
     fn analyze_shared_runtimes(&self, apps: &[InstalledApp]) -> Vec<RuntimeAdvisory> {
@@ -4894,6 +4923,33 @@ fn open_scan_from_cleanup_page(cx: &mut gpui_kit::VisualTestContext) {
     });
 }
 
+fn assert_cleanup_controls_visible(
+    window: &impl gpui_kit::test::TestWindowExt,
+    ids: &[&str],
+    scale: f32,
+) {
+    let page = window.find("cleanup-page").bounds();
+    assert!(page.origin.x >= px(0.) && page.origin.y >= px(0.));
+    assert!(page.origin.x + page.size.width <= px(901.));
+    assert!(page.origin.y + page.size.height <= px(561.));
+    for id in ids {
+        let control = window.find((*id).to_string()).bounds();
+        assert!(
+            control.size.width > px(0.) && control.size.height > px(0.),
+            "{id} visible at {scale}"
+        );
+        assert!(
+            control.origin.x >= page.origin.x
+                && control.origin.y >= page.origin.y
+                && control.origin.x + control.size.width
+                    <= page.origin.x + page.size.width + px(1.)
+                && control.origin.y + control.size.height
+                    <= page.origin.y + page.size.height + px(1.),
+            "{id} stays inside the cleanup page at {scale}: {control:?} vs {page:?}"
+        );
+    }
+}
+
 fn settle_scroll(cx: &mut gpui_kit::VisualTestContext) {
     for _ in 0..40 {
         cx.executor().advance_clock(Duration::from_millis(16));
@@ -4902,6 +4958,26 @@ fn settle_scroll(cx: &mut gpui_kit::VisualTestContext) {
             window.render_frame(cx);
         });
     }
+}
+
+fn settle_cleanup_motion(cx: &mut gpui_kit::VisualTestContext) {
+    cx.executor().advance_clock(Duration::from_millis(250));
+    cx.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+    });
+}
+
+fn reveal_leftover_items(cx: &mut gpui_kit::VisualTestContext) {
+    cx.update(|window, cx| {
+        window.scroll(
+            "leftover-preview-list-frame",
+            ScrollDelta::Pixels(point(px(0.), px(-260.))),
+            cx,
+        );
+        window.render_frame(cx);
+    });
+    settle_scroll(cx);
 }
 
 fn submit_manual_scan(cx: &mut gpui_kit::VisualTestContext, target: &str) {
@@ -4917,6 +4993,12 @@ fn close_leftover_preview(cx: &mut gpui_kit::VisualTestContext) {
         window.click("leftover-done", cx);
         window.render_frame(cx);
     });
+}
+
+fn inline_review(view: &super::InventoryView) -> &super::CleanupLeftoverReview {
+    view.cleanup_leftover_review
+        .as_ref()
+        .expect("expected inline cleanup leftover review")
 }
 
 fn scan_global_calls(actions: &FakeActions) -> usize {
@@ -5101,17 +5183,12 @@ fn scans_uninstalled_leftovers_from_cleanup_page(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     cx.update(|window, cx| window.render_frame(cx));
-    view.read_with(cx, |view, cx| match &view.modal {
-        Some(Modal::Leftovers {
-            view: preview,
-            app_name,
-            reboot_required,
-            cleanup,
-            ..
-        }) => {
-            assert_eq!(app_name, "Contoso");
-            assert!(!reboot_required);
-            assert!(matches!(cleanup, CleanupState::Idle));
+    view.read_with(cx, |view, cx| match &view.cleanup_leftover_review {
+        Some(review) => {
+            let preview = &review.view;
+            assert_eq!(review.app_name, "Contoso");
+            assert!(!review.reboot_required);
+            assert!(matches!(review.cleanup, CleanupState::Idle));
             assert_eq!(preview.read(cx).session().summary().selected_count, 2);
         }
         _ => panic!("expected manual leftover preview"),
@@ -5615,6 +5692,7 @@ fn cancelled_cleanup_rescan_keeps_preview_without_confirming_cleanup(cx: &mut Te
     cx.update(|window, cx| window.click("scan-global", cx));
     cx.run_until_parked();
     cx.update(|window, cx| window.render_frame(cx));
+    reveal_leftover_items(cx);
     cx.update(|window, cx| {
         window.click("leftover-item-0", cx);
         window.click("leftover-item-1", cx);
@@ -5625,6 +5703,7 @@ fn cancelled_cleanup_rescan_keeps_preview_without_confirming_cleanup(cx: &mut Te
     cx.update(|window, cx| window.click("scan-global", cx));
     cx.run_until_parked();
     cx.update(|window, cx| window.render_frame(cx));
+    reveal_leftover_items(cx);
     actions.push_verify_action_result(Err(ScanActionError::Cancelled(
         LeftoverScanPhase::SearchingRegistry,
     )));
@@ -5645,16 +5724,13 @@ fn cancelled_cleanup_rescan_keeps_preview_without_confirming_cleanup(cx: &mut Te
     });
     cx.run_until_parked();
     cx.update(|window, cx| window.render_frame(cx));
-    view.read_with(cx, |view, cx| match &view.modal {
-        Some(Modal::Leftovers {
-            view: preview,
-            cleanup: CleanupState::ScanCancelled(phase),
-            ..
-        }) => {
-            assert_eq!(*phase, LeftoverScanPhase::SearchingRegistry);
-            assert_eq!(preview.read(cx).session().summary().selected_count, 2);
-        }
-        _ => panic!("expected cancelled cleanup verify to return to preview"),
+    view.read_with(cx, |view, cx| {
+        let review = inline_review(view);
+        let CleanupState::ScanCancelled(phase) = &review.cleanup else {
+            panic!("expected cancelled cleanup verify to return to preview");
+        };
+        assert_eq!(*phase, LeftoverScanPhase::SearchingRegistry);
+        assert_eq!(review.view.read(cx).session().summary().selected_count, 2);
     });
     cx.update(|window, _| {
         assert!(window.try_find("leftover-scan-cancelled").is_some());
@@ -5709,20 +5785,16 @@ fn cancelled_global_rescan_keeps_cached_results(cx: &mut TestAppContext) {
     cx.run_until_parked();
     cx.update(|window, cx| window.render_frame(cx));
     assert_eq!(scan_global_calls(&actions), 2);
-    view.read_with(cx, |view, cx| match &view.modal {
-        Some(Modal::Leftovers {
-            view: preview,
-            cleanup: CleanupState::ScanCancelled(phase),
-            rescan,
-            ..
-        }) => {
-            assert_eq!(*phase, LeftoverScanPhase::ScanningFiles);
-            assert!(matches!(rescan, LeftoverRescan::Global));
-            let session = preview.read(cx).session();
-            assert_eq!(session.preview().counts().needs_review, 2);
-            assert_eq!(session.summary().selected_count, 1);
-        }
-        _ => panic!("expected cancelled global rescan to keep previous preview"),
+    view.read_with(cx, |view, cx| {
+        let review = inline_review(view);
+        let CleanupState::ScanCancelled(phase) = &review.cleanup else {
+            panic!("expected cancelled global rescan to keep previous preview");
+        };
+        assert_eq!(*phase, LeftoverScanPhase::ScanningFiles);
+        assert!(matches!(review.rescan, LeftoverRescan::Global));
+        let session = review.view.read(cx).session();
+        assert_eq!(session.preview().counts().needs_review, 2);
+        assert_eq!(session.summary().selected_count, 1);
     });
     cx.update(|window, _| {
         assert!(window.try_find("leftover-scan-cancelled").is_some());
@@ -5744,19 +5816,19 @@ fn cancelled_global_rescan_keeps_cached_results(cx: &mut TestAppContext) {
         2,
         "a cancelled rescan must not invalidate the cached global results"
     );
-    view.read_with(cx, |view, cx| match &view.modal {
-        Some(Modal::Leftovers {
-            view: preview,
-            cleanup,
-            ..
-        }) => {
-            assert!(matches!(cleanup, CleanupState::Idle));
-            assert_eq!(
-                preview.read(cx).session().preview().counts().needs_review,
-                2
-            );
-        }
-        _ => panic!("expected cached global leftover preview"),
+    view.read_with(cx, |view, cx| {
+        let review = inline_review(view);
+        assert!(matches!(review.cleanup, CleanupState::Idle));
+        assert_eq!(
+            review
+                .view
+                .read(cx)
+                .session()
+                .preview()
+                .counts()
+                .needs_review,
+            2
+        );
     });
 }
 
@@ -5861,12 +5933,10 @@ fn manual_leftover_scan_runs_fresh_and_preserves_review_selection(cx: &mut TestA
         window.click("leftover-clear-selection", cx);
         window.render_frame(cx);
     });
-    let review_id = view.read_with(cx, |view, cx| match &view.modal {
-        Some(Modal::Leftovers { view: preview, .. }) => {
-            assert_eq!(preview.read(cx).session().summary().selected_count, 0);
-            preview.entity_id()
-        }
-        _ => panic!("expected manual leftover preview"),
+    let review_id = view.read_with(cx, |view, cx| {
+        let review = inline_review(view);
+        assert_eq!(review.view.read(cx).session().summary().selected_count, 0);
+        review.view.entity_id()
     });
     close_leftover_preview(cx);
 
@@ -5880,21 +5950,15 @@ fn manual_leftover_scan_runs_fresh_and_preserves_review_selection(cx: &mut TestA
         ],
         "explicitly clicking scan by exact name must always run a fresh backend scan"
     );
-    view.read_with(cx, |view, cx| match &view.modal {
-        Some(Modal::Leftovers {
-            view: preview,
-            app_name,
-            ..
-        }) => {
-            assert_eq!(app_name, "contoso");
-            assert_eq!(preview.entity_id(), review_id);
-            assert_eq!(
-                preview.read(cx).session().summary().selected_count,
-                0,
-                "re-running a scan for a parked target still preserves the user's selection"
-            );
-        }
-        _ => panic!("expected refreshed manual leftover preview"),
+    view.read_with(cx, |view, cx| {
+        let review = inline_review(view);
+        assert_eq!(review.app_name, "contoso");
+        assert_eq!(review.view.entity_id(), review_id);
+        assert_eq!(
+            review.view.read(cx).session().summary().selected_count,
+            0,
+            "re-running a scan for a parked target still preserves the user's selection"
+        );
     });
 
     actions.push_scan_result(Ok(leftover_session_filtered(|target| {
@@ -5913,17 +5977,15 @@ fn manual_leftover_scan_runs_fresh_and_preserves_review_selection(cx: &mut TestA
             "scan_target:contoso".to_string(),
         ]
     );
-    view.read_with(cx, |view, cx| match &view.modal {
-        Some(Modal::Leftovers { view: preview, .. }) => {
-            let session = preview.read(cx).session();
-            assert_eq!(session.preview().counts().total(), 1);
-            assert_eq!(
-                session.summary().selected_count,
-                0,
-                "an explicit rescan keeps both selected and cleared choices"
-            );
-        }
-        _ => panic!("expected rescanned manual leftover preview"),
+    view.read_with(cx, |view, cx| {
+        let review = inline_review(view);
+        let session = review.view.read(cx).session();
+        assert_eq!(session.preview().counts().total(), 1);
+        assert_eq!(
+            session.summary().selected_count,
+            0,
+            "an explicit rescan keeps both selected and cleared choices"
+        );
     });
     close_leftover_preview(cx);
 
@@ -5936,7 +5998,6 @@ fn manual_leftover_scan_runs_fresh_and_preserves_review_selection(cx: &mut TestA
             "empty scan results must never be cached"
         );
     });
-    close_leftover_preview(cx);
     open_scan_from_cleanup_page(cx);
     submit_manual_scan(cx, "Fabrikam Viewer");
     assert_eq!(
@@ -6002,7 +6063,8 @@ fn successful_cleanup_invalidates_cached_leftover_scans(cx: &mut TestAppContext)
         "a successful cleanup clears cached scan results"
     );
     view.read_with(cx, |view, _| {
-        assert!(matches!(view.modal, Some(Modal::Leftovers { .. })));
+        assert!(view.cleanup_leftover_review.is_some());
+        assert!(view.modal.is_none());
     });
 }
 
@@ -6028,27 +6090,18 @@ fn global_leftover_scan_shows_review_only_preview(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     cx.update(|window, cx| window.render_frame(cx));
-    view.read_with(cx, |view, cx| match &view.modal {
-        Some(Modal::Leftovers {
-            view: preview,
-            app_name,
-            reboot_required,
-            rescan,
-            cleanup,
-            ..
-        }) => {
-            assert_eq!(app_name, "This PC");
-            assert!(!reboot_required);
-            assert!(matches!(rescan, LeftoverRescan::Global));
-            assert!(matches!(cleanup, CleanupState::Idle));
-            let session = preview.read(cx).session();
-            let counts = session.preview().counts();
-            assert_eq!(counts.safe_to_clean, 0);
-            assert_eq!(counts.needs_review, 2);
-            assert_eq!(counts.protected, 0);
-            assert_eq!(session.summary().selected_count, 0);
-        }
-        _ => panic!("expected global leftover preview"),
+    view.read_with(cx, |view, cx| {
+        let review = inline_review(view);
+        assert_eq!(review.app_name, "This PC");
+        assert!(!review.reboot_required);
+        assert!(matches!(review.rescan, LeftoverRescan::Global));
+        assert!(matches!(review.cleanup, CleanupState::Idle));
+        let session = review.view.read(cx).session();
+        let counts = session.preview().counts();
+        assert_eq!(counts.safe_to_clean, 0);
+        assert_eq!(counts.needs_review, 2);
+        assert_eq!(counts.protected, 0);
+        assert_eq!(session.summary().selected_count, 0);
     });
     cx.update(|window, _| {
         assert!(window.try_find("leftover-global-notice").is_some());
@@ -6123,18 +6176,11 @@ fn global_leftover_scan_verifies_selected_items_when_reopened_from_cache(cx: &mu
     cx.update(|window, cx| window.click("scan-global", cx));
     cx.run_until_parked();
     cx.update(|window, cx| window.render_frame(cx));
-    view.read_with(cx, |view, cx| match &view.modal {
-        Some(Modal::Leftovers {
-            view: preview,
-            rescan,
-            freshness,
-            ..
-        }) => {
-            assert!(matches!(rescan, LeftoverRescan::Global));
-            assert_eq!(*freshness, ReviewFreshness::CachedOrStale);
-            assert_eq!(preview.read(cx).session().summary().selected_count, 2);
-        }
-        _ => panic!("expected cached global leftover preview"),
+    view.read_with(cx, |view, cx| {
+        let review = inline_review(view);
+        assert!(matches!(review.rescan, LeftoverRescan::Global));
+        assert_eq!(review.freshness, ReviewFreshness::CachedOrStale);
+        assert_eq!(review.view.read(cx).session().summary().selected_count, 2);
     });
 
     let kept = PathBuf::from(r"C:\Users\Contoso\AppData\Local\OldApp");
@@ -6192,9 +6238,8 @@ fn global_leftover_scan_uses_localized_scope(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     cx.update(|window, cx| window.render_frame(cx));
-    view.read_with(cx, |view, _| match &view.modal {
-        Some(Modal::Leftovers { app_name, .. }) => assert_eq!(app_name, "本机"),
-        _ => panic!("expected global leftover preview"),
+    view.read_with(cx, |view, _| {
+        assert_eq!(inline_review(view).app_name, "本机");
     });
 }
 
@@ -6220,11 +6265,9 @@ fn global_leftover_scan_reuses_cache_until_rescan(cx: &mut TestAppContext) {
         window.click("leftover-item-0", cx);
         window.render_frame(cx);
     });
-    view.read_with(cx, |view, cx| match &view.modal {
-        Some(Modal::Leftovers { view: preview, .. }) => {
-            assert_eq!(preview.read(cx).session().summary().selected_count, 1);
-        }
-        _ => panic!("expected global leftover preview"),
+    view.read_with(cx, |view, cx| {
+        let review = inline_review(view);
+        assert_eq!(review.view.read(cx).session().summary().selected_count, 1);
     });
     close_leftover_preview(cx);
     view.read_with(cx, |view, _| assert!(view.modal.is_none()));
@@ -6245,19 +6288,23 @@ fn global_leftover_scan_reuses_cache_until_rescan(cx: &mut TestAppContext) {
         1,
         "reopening a cached global scan must not rescan"
     );
-    view.read_with(cx, |view, cx| match &view.modal {
-        Some(Modal::Leftovers { view: preview, .. }) => {
-            assert_eq!(
-                preview.read(cx).session().summary().selected_count,
-                1,
-                "the cached review keeps the user's selection"
-            );
-            assert_eq!(
-                preview.read(cx).session().preview().counts().needs_review,
-                2
-            );
-        }
-        _ => panic!("expected cached global leftover preview"),
+    view.read_with(cx, |view, cx| {
+        let review = inline_review(view);
+        assert_eq!(
+            review.view.read(cx).session().summary().selected_count,
+            1,
+            "the cached review keeps the user's selection"
+        );
+        assert_eq!(
+            review
+                .view
+                .read(cx)
+                .session()
+                .preview()
+                .counts()
+                .needs_review,
+            2
+        );
     });
 
     let kept = PathBuf::from(r"C:\Program Files\OldApp");
@@ -6270,22 +6317,16 @@ fn global_leftover_scan_reuses_cache_until_rescan(cx: &mut TestAppContext) {
     cx.run_until_parked();
     cx.update(|window, cx| window.render_frame(cx));
     assert_eq!(scan_global_calls(&actions), 2);
-    view.read_with(cx, |view, cx| match &view.modal {
-        Some(Modal::Leftovers {
-            view: preview,
-            cleanup,
-            ..
-        }) => {
-            assert!(matches!(cleanup, CleanupState::Idle));
-            let session = preview.read(cx).session();
-            assert_eq!(session.preview().counts().needs_review, 1);
-            assert_eq!(
-                session.summary().selected_count,
-                1,
-                "explicit rescan keeps the user's choice for surviving items"
-            );
-        }
-        _ => panic!("expected rescanned global leftover preview"),
+    view.read_with(cx, |view, cx| {
+        let review = inline_review(view);
+        assert!(matches!(review.cleanup, CleanupState::Idle));
+        let session = review.view.read(cx).session();
+        assert_eq!(session.preview().counts().needs_review, 1);
+        assert_eq!(
+            session.summary().selected_count,
+            1,
+            "explicit rescan keeps the user's choice for surviving items"
+        );
     });
 
     actions.push_scan_result(Err("Contoso discovery failed".to_string()));
@@ -6295,20 +6336,15 @@ fn global_leftover_scan_reuses_cache_until_rescan(cx: &mut TestAppContext) {
     cx.run_until_parked();
     cx.update(|window, cx| window.render_frame(cx));
     assert_eq!(scan_global_calls(&actions), 3);
-    view.read_with(cx, |view, cx| match &view.modal {
-        Some(Modal::Leftovers {
-            view: preview,
-            cleanup: CleanupState::RefreshFailed(error),
-            ..
-        }) => {
-            assert!(error.contains("Contoso discovery failed"));
-            assert_eq!(
-                preview.read(cx).session().preview().counts().needs_review,
-                1
-            );
-            assert_eq!(preview.read(cx).session().summary().selected_count, 1);
-        }
-        _ => panic!("expected rescan failure to keep previous results"),
+    view.read_with(cx, |view, cx| {
+        let review = inline_review(view);
+        let CleanupState::RefreshFailed(error) = &review.cleanup else {
+            panic!("expected rescan failure to keep previous results");
+        };
+        assert!(error.contains("Contoso discovery failed"));
+        let session = review.view.read(cx).session();
+        assert_eq!(session.preview().counts().needs_review, 1);
+        assert_eq!(session.summary().selected_count, 1);
     });
     cx.update(|window, _| assert!(window.try_find("leftover-refresh-error").is_some()));
     close_leftover_preview(cx);
@@ -6318,14 +6354,18 @@ fn global_leftover_scan_reuses_cache_until_rescan(cx: &mut TestAppContext) {
     cx.run_until_parked();
     cx.update(|window, cx| window.render_frame(cx));
     assert_eq!(scan_global_calls(&actions), 3);
-    view.read_with(cx, |view, cx| match &view.modal {
-        Some(Modal::Leftovers { view: preview, .. }) => {
-            assert_eq!(
-                preview.read(cx).session().preview().counts().needs_review,
-                1
-            );
-        }
-        _ => panic!("expected cached refreshed global preview"),
+    view.read_with(cx, |view, cx| {
+        let review = inline_review(view);
+        assert_eq!(
+            review
+                .view
+                .read(cx)
+                .session()
+                .preview()
+                .counts()
+                .needs_review,
+            1
+        );
     });
 }
 
@@ -7725,6 +7765,7 @@ fn cleanup_scan_card_fits_at_supported_scales(cx: &mut TestAppContext) {
         window.click("nav-cleanup", cx);
         window.render_frame(cx);
     });
+    settle_cleanup_motion(cx);
     let handle = cx.windows()[0];
     for scale in [1.0_f32, 1.25, 1.5, 2.0] {
         cx.simulate_window_scale_factor_change(handle, scale);
@@ -7789,33 +7830,37 @@ fn global_leftover_preview_scrolls_with_long_results(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     cx.update(|window, cx| window.render_frame(cx));
-    let (initial_range, total_rows) = view.read_with(cx, |view, cx| match &view.modal {
-        Some(Modal::Leftovers { view: preview, .. }) => {
-            let preview = preview.read(cx);
-            (
-                preview.visible_row_range(),
-                preview.session().preview().items.len() + 1,
-            )
-        }
-        _ => panic!("expected the global review"),
+    let (initial_range, total_rows) = view.read_with(cx, |view, cx| {
+        let preview = inline_review(view).view.read(cx);
+        (
+            preview.visible_row_range(),
+            preview.session().preview().items.len() + 1,
+        )
     });
     assert!(
         !initial_range.is_empty() && initial_range.end - initial_range.start < 32,
         "only the visible rows are built for a long review: {initial_range:?}"
     );
     cx.update(|window, cx| {
-        let card = window.find("modal-card").bounds();
-        let body = window.find("leftover-modal-body").bounds();
-        let host = window.find("leftover-preview-host").bounds();
+        let container = window.find("cleanup-leftover-result").bounds();
         let preview = window.find("leftover-preview").bounds();
         let row0 = window.find("leftover-row-0").bounds();
+        let page = window.find("cleanup-page").bounds();
         assert!(
-            preview.size.height <= card.size.height,
-            "long global results must stay constrained inside the dialog: {preview:?} vs {card:?}"
+            container.size.height > px(140.),
+            "the result list should use the available cleanup workspace: {container:?}"
         );
         assert!(
-            host.origin.y + host.size.height <= body.origin.y + body.size.height + px(1.),
-            "preview host stays inside the modal body: {host:?} vs {body:?}"
+            container.origin.y >= page.origin.y
+                && container.origin.y + container.size.height
+                    <= page.origin.y + page.size.height + px(1.),
+            "the result list stays inside the cleanup page: {container:?} vs {page:?}"
+        );
+        assert!(
+            preview.origin.y >= container.origin.y
+                && preview.origin.y + preview.size.height
+                    <= container.origin.y + container.size.height + px(1.),
+            "the preview stays inside the cleanup container: {preview:?} vs {container:?}"
         );
         assert!(row0.size.height > px(0.), "first result row is rendered");
         window.scroll(
@@ -7826,19 +7871,16 @@ fn global_leftover_preview_scrolls_with_long_results(cx: &mut TestAppContext) {
         window.render_frame(cx);
     });
     settle_scroll(cx);
-    let (scrolled_range, first_visible) = view.read_with(cx, |view, cx| match &view.modal {
-        Some(Modal::Leftovers { view: preview, .. }) => {
-            let preview = preview.read(cx);
-            assert!(
-                preview.scroll_top() > px(0.),
-                "the virtual list scrolls through long results"
-            );
-            (
-                preview.visible_row_range(),
-                preview.first_visible_item().expect("visible item"),
-            )
-        }
-        _ => panic!("expected the global review"),
+    let (scrolled_range, first_visible) = view.read_with(cx, |view, cx| {
+        let preview = inline_review(view).view.read(cx);
+        assert!(
+            preview.scroll_top() > px(0.),
+            "the virtual list scrolls through long results"
+        );
+        (
+            preview.visible_row_range(),
+            preview.first_visible_item().expect("visible item"),
+        )
     });
     assert!(
         scrolled_range.start > initial_range.start,
@@ -7856,7 +7898,8 @@ fn global_leftover_preview_scrolls_with_long_results(cx: &mut TestAppContext) {
         );
     });
     view.read_with(cx, |view, _| {
-        assert!(matches!(view.modal, Some(Modal::Leftovers { .. })));
+        assert!(view.cleanup_leftover_review.is_some());
+        assert!(view.modal.is_none());
     });
 }
 
@@ -8509,8 +8552,25 @@ fn closed_review_stays_available_with_selection_and_scroll(cx: &mut TestAppConte
     });
     cx.run_until_parked();
     cx.update(|window, cx| window.render_frame(cx));
+    cx.update(|window, _| {
+        for id in [
+            "cleanup-page",
+            "cleanup-scan-card",
+            "cleanup-leftover-result",
+            "leftover-selection-bar",
+            "cleanup-leftover-footer",
+            "leftover-preview-list-frame",
+        ] {
+            eprintln!("{id}: {:?}", window.find(id).bounds());
+        }
+    });
+    reveal_leftover_items(cx);
+    let first_visible_item = view.read_with(cx, |view, cx| {
+        let items = inline_review(view).view.read(cx).visible_items();
+        items[items.len() / 2]
+    });
     cx.update(|window, cx| {
-        window.click("leftover-item-0", cx);
+        window.click(format!("leftover-item-{first_visible_item}"), cx);
         window.render_frame(cx);
         window.scroll(
             "leftover-preview-list-frame",
@@ -8521,19 +8581,17 @@ fn closed_review_stays_available_with_selection_and_scroll(cx: &mut TestAppConte
     });
     settle_scroll(cx);
     let (review_id, saved_scroll, saved_range, saved_first_item) =
-        view.read_with(cx, |view, cx| match &view.modal {
-            Some(Modal::Leftovers { view: preview, .. }) => {
-                let review_id = preview.entity_id();
-                let preview = preview.read(cx);
-                assert_eq!(preview.session().summary().selected_count, 1);
-                (
-                    review_id,
-                    preview.scroll_top(),
-                    preview.visible_row_range(),
-                    preview.first_visible_item().expect("visible item"),
-                )
-            }
-            _ => panic!("expected the global review"),
+        view.read_with(cx, |view, cx| {
+            let preview = inline_review(view).view.clone();
+            let review_id = preview.entity_id();
+            let preview = preview.read(cx);
+            assert_eq!(preview.session().summary().selected_count, 1);
+            (
+                review_id,
+                preview.scroll_top(),
+                preview.visible_row_range(),
+                preview.first_visible_item().expect("visible item"),
+            )
         });
     assert!(
         saved_scroll > px(0.),
@@ -8554,6 +8612,7 @@ fn closed_review_stays_available_with_selection_and_scroll(cx: &mut TestAppConte
     cx.update(|window, cx| window.render_frame(cx));
     view.read_with(cx, |view, cx| {
         assert!(view.modal.is_none());
+        assert!(view.cleanup_leftover_review.is_none());
         assert!(!view.tasks.has_bar());
         let review = view.detached_review.as_ref().expect("detached review");
         assert_eq!(review.view.entity_id(), review_id);
@@ -8570,16 +8629,14 @@ fn closed_review_stays_available_with_selection_and_scroll(cx: &mut TestAppConte
         window.click("review-resume", cx);
         window.render_frame(cx);
     });
-    view.read_with(cx, |view, cx| match &view.modal {
-        Some(Modal::Leftovers { view: preview, .. }) => {
-            assert_eq!(preview.entity_id(), review_id);
-            let preview = preview.read(cx);
-            assert_eq!(preview.session().summary().selected_count, 1);
-            assert_eq!(preview.scroll_top(), saved_scroll);
-            assert_eq!(preview.visible_row_range(), saved_range);
-            assert_eq!(preview.first_visible_item(), Some(saved_first_item));
-        }
-        _ => panic!("expected the same review to resume"),
+    view.read_with(cx, |view, cx| {
+        let preview = inline_review(view).view.clone();
+        assert_eq!(preview.entity_id(), review_id);
+        let preview = preview.read(cx);
+        assert_eq!(preview.session().summary().selected_count, 1);
+        assert_eq!(preview.scroll_top(), saved_scroll);
+        assert_eq!(preview.visible_row_range(), saved_range);
+        assert_eq!(preview.first_visible_item(), Some(saved_first_item));
     });
     cx.update(|window, _| {
         assert!(window.try_find("leftover-row-0").is_none());
@@ -8591,10 +8648,10 @@ fn closed_review_stays_available_with_selection_and_scroll(cx: &mut TestAppConte
         );
     });
 
-    cx.simulate_keystrokes("escape");
-    cx.update(|window, cx| window.render_frame(cx));
+    close_leftover_preview(cx);
     view.read_with(cx, |view, _| {
         assert!(view.modal.is_none());
+        assert!(view.cleanup_leftover_review.is_none());
         assert!(view.detached_review.is_some());
     });
     cx.update(|window, cx| {
@@ -8653,15 +8710,13 @@ fn large_global_review_stays_virtualized_and_reopens_from_view_last_results(
     cx.run_until_parked();
     cx.update(|window, cx| window.render_frame(cx));
 
-    let (review_id, first_range) = view.read_with(cx, |view, cx| match &view.modal {
-        Some(Modal::Leftovers { view: preview, .. }) => {
-            let review_id = preview.entity_id();
-            let preview = preview.read(cx);
-            assert_eq!(preview.counts().needs_review, ITEM_COUNT);
-            assert_eq!(preview.summary().selected_count, 0);
-            (review_id, preview.visible_row_range())
-        }
-        _ => panic!("expected the global review"),
+    let (review_id, first_range) = view.read_with(cx, |view, cx| {
+        let preview = inline_review(view).view.clone();
+        let review_id = preview.entity_id();
+        let preview = preview.read(cx);
+        assert_eq!(preview.counts().needs_review, ITEM_COUNT);
+        assert_eq!(preview.summary().selected_count, 0);
+        (review_id, preview.visible_row_range())
     });
     assert_eq!(first_range.start, 0);
     assert!(
@@ -8673,8 +8728,13 @@ fn large_global_review_stays_virtualized_and_reopens_from_view_last_results(
         assert!(window.try_find("leftover-row-5000").is_none());
     });
 
+    reveal_leftover_items(cx);
+    let first_visible_item = view.read_with(cx, |view, cx| {
+        let items = inline_review(view).view.read(cx).visible_items();
+        items[items.len() / 2]
+    });
     cx.update(|window, cx| {
-        window.click("leftover-item-0", cx);
+        window.click(format!("leftover-item-{first_visible_item}"), cx);
         window.render_frame(cx);
         window.scroll(
             "leftover-preview-list-frame",
@@ -8684,16 +8744,13 @@ fn large_global_review_stays_virtualized_and_reopens_from_view_last_results(
         window.render_frame(cx);
     });
     settle_scroll(cx);
-    let (scrolled_range, visible_item) = view.read_with(cx, |view, cx| match &view.modal {
-        Some(Modal::Leftovers { view: preview, .. }) => {
-            let preview = preview.read(cx);
-            assert!(preview.scroll_top() > px(4_500.));
-            assert_eq!(preview.summary().selected_count, 1);
-            let items = preview.visible_items();
-            assert!(items.len() >= 2, "several rows fit in the viewport");
-            (preview.visible_row_range(), items[items.len() / 2])
-        }
-        _ => panic!("expected the global review"),
+    let (scrolled_range, visible_item) = view.read_with(cx, |view, cx| {
+        let preview = inline_review(view).view.read(cx);
+        assert!(preview.scroll_top() > px(4_500.));
+        assert_eq!(preview.summary().selected_count, 1);
+        let items = preview.visible_items();
+        assert!(items.len() >= 2, "several rows fit in the viewport");
+        (preview.visible_row_range(), items[items.len() / 2])
     });
     assert!(visible_item > 0);
     assert!(scrolled_range.start > first_range.start);
@@ -8702,11 +8759,11 @@ fn large_global_review_stays_virtualized_and_reopens_from_view_last_results(
         window.click(format!("leftover-item-{visible_item}"), cx);
         window.render_frame(cx);
     });
-    view.read_with(cx, |view, cx| match &view.modal {
-        Some(Modal::Leftovers { view: preview, .. }) => {
-            assert_eq!(preview.read(cx).summary().selected_count, 2);
-        }
-        _ => panic!("expected the global review"),
+    view.read_with(cx, |view, cx| {
+        assert_eq!(
+            inline_review(view).view.read(cx).summary().selected_count,
+            2
+        );
     });
 
     cx.update(|window, cx| {
@@ -8718,12 +8775,9 @@ fn large_global_review_stays_virtualized_and_reopens_from_view_last_results(
         window.render_frame(cx);
     });
     settle_scroll(cx);
-    let (last_range, last_scroll) = view.read_with(cx, |view, cx| match &view.modal {
-        Some(Modal::Leftovers { view: preview, .. }) => {
-            let preview = preview.read(cx);
-            (preview.visible_row_range(), preview.scroll_top())
-        }
-        _ => panic!("expected the global review"),
+    let (last_range, last_scroll) = view.read_with(cx, |view, cx| {
+        let preview = inline_review(view).view.read(cx);
+        (preview.visible_row_range(), preview.scroll_top())
     });
     assert_eq!(last_range.end, ITEM_COUNT + 2);
     assert!(last_range.end - last_range.start < 32);
@@ -8759,15 +8813,13 @@ fn large_global_review_stays_virtualized_and_reopens_from_view_last_results(
         "reopening the cached global result must not scan again"
     );
 
-    view.read_with(cx, |view, cx| match &view.modal {
-        Some(Modal::Leftovers { view: preview, .. }) => {
-            assert_eq!(preview.entity_id(), review_id);
-            let preview = preview.read(cx);
-            assert_eq!(preview.summary().selected_count, 2);
-            assert_eq!(preview.scroll_top(), last_scroll);
-            assert_eq!(preview.visible_row_range(), last_range);
-        }
-        _ => panic!("expected the cached review to reopen"),
+    view.read_with(cx, |view, cx| {
+        let preview = inline_review(view).view.clone();
+        assert_eq!(preview.entity_id(), review_id);
+        let preview = preview.read(cx);
+        assert_eq!(preview.summary().selected_count, 2);
+        assert_eq!(preview.scroll_top(), last_scroll);
+        assert_eq!(preview.visible_row_range(), last_range);
     });
     cx.update(|window, _| {
         assert!(window.try_find("leftover-row-0").is_none());
@@ -9189,7 +9241,8 @@ fn review_strip_fits_long_names_at_supported_scales_themes_and_languages(cx: &mu
         "Contoso Workspace Companion for Enterprise Teams and Shared Projects",
     );
     view.read_with(cx, |view, _| {
-        assert!(matches!(view.modal, Some(Modal::Leftovers { .. })));
+        assert!(view.cleanup_leftover_review.is_some());
+        assert!(view.modal.is_none());
     });
     close_leftover_preview(cx);
     cx.update(|window, cx| window.render_frame(cx));
@@ -10507,7 +10560,8 @@ fn dropping_file_while_review_is_open_parks_review_instead_of_discarding_it(
     open_scan_from_cleanup_page(cx);
     submit_manual_scan(cx, "Contoso");
     view.read_with(cx, |view, _| {
-        assert!(matches!(view.modal, Some(Modal::Leftovers { .. })));
+        assert!(view.cleanup_leftover_review.is_some());
+        assert!(view.modal.is_none());
         assert!(view.detached_review.is_none());
     });
 
@@ -10554,6 +10608,8 @@ fn backing_out_of_cached_cleanup_confirm_re_verifies_newly_checked_cached_items(
     open_scan_from_cleanup_page(cx);
     cx.update(|window, cx| window.click("scan-global", cx));
     cx.run_until_parked();
+    cx.update(|window, cx| window.render_frame(cx));
+    reveal_leftover_items(cx);
     cx.update(|window, cx| {
         window.render_frame(cx);
         window.click("leftover-item-0", cx);
@@ -10565,6 +10621,7 @@ fn backing_out_of_cached_cleanup_confirm_re_verifies_newly_checked_cached_items(
     cx.update(|window, cx| window.click("scan-global", cx));
     cx.run_until_parked();
     cx.update(|window, cx| window.render_frame(cx));
+    reveal_leftover_items(cx);
 
     // First Clean click verifies selected item 0 (item 1 remains unselected & unverified).
     open_cleanup_confirm(cx);
@@ -10581,6 +10638,9 @@ fn backing_out_of_cached_cleanup_confirm_re_verifies_newly_checked_cached_items(
     cx.update(|window, cx| {
         window.click("leftover-cleanup-back", cx);
         window.render_frame(cx);
+    });
+    reveal_leftover_items(cx);
+    cx.update(|window, cx| {
         window.click("leftover-item-1", cx);
         window.render_frame(cx);
     });
@@ -11303,7 +11363,8 @@ fn m12_sweep_runtimes_portable_and_cache_slimming_flows_work(cx: &mut TestAppCon
         window.render_frame(cx);
     });
 
-    // 2. The Cleanup page hosts the broken-reference audit and the runtime advisor.
+    // 2. Cleanup uses one workspace with independent leftover, broken-reference,
+    // and runtime sub-pages.
     cx.update(|window, cx| {
         window.click("nav-cleanup", cx);
         window.render_frame(cx);
@@ -11311,6 +11372,12 @@ fn m12_sweep_runtimes_portable_and_cache_slimming_flows_work(cx: &mut TestAppCon
         assert!(window.try_find("cleanup-scan-card").is_some());
         assert!(window.try_find("scan-global").is_some());
         assert!(window.try_find("cleanup-scan-exact").is_some());
+        assert!(window.try_find("cleanup-broken-card").is_none());
+        assert!(window.try_find("cleanup-runtimes-card").is_none());
+        window.click("cleanup-section-broken", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("cleanup-broken-card").is_some());
+        assert!(window.try_find("cleanup-scan-card").is_none());
         window.click("cleanup-firewall", cx);
         window.click("cleanup-scan-broken", cx);
         window.render_frame(cx);
@@ -11321,15 +11388,30 @@ fn m12_sweep_runtimes_portable_and_cache_slimming_flows_work(cx: &mut TestAppCon
         assert!(window.try_find("cleanup-sweep-result").is_some());
         assert!(window.try_find("cleanup-broken-item-0").is_some());
         assert!(window.try_find("cleanup-broken-item-1").is_some());
-        assert!(window.try_find("cleanup-broken-skipped-0").is_some());
+        assert!(window.try_find("cleanup-broken-skipped-item-0").is_some());
         assert!(window.try_find("cleanup-broken-empty").is_none());
-        // Changing a scan option clears a report produced with the old options.
+        assert!(
+            window.find("cleanup-broken-result").bounds().size.height > px(120.),
+            "the broken-reference list should use the available workspace"
+        );
+        assert!(
+            window
+                .find("cleanup-broken-skipped-result")
+                .bounds()
+                .size
+                .height
+                < px(160.),
+            "the skipped-reference panel remains compact"
+        );
+        // Changing a scan option keeps the report and marks it stale.
         window.click("cleanup-skip-offline", cx);
         window.render_frame(cx);
-        assert!(window.try_find("cleanup-sweep-result").is_none());
+        assert!(window.try_find("cleanup-sweep-result").is_some());
+        assert!(window.try_find("cleanup-broken-stale").is_some());
         assert!(window.try_find("cleanup-scan-broken").is_some());
         window.click("cleanup-skip-offline", cx);
         window.render_frame(cx);
+        assert!(window.try_find("cleanup-broken-stale").is_none());
         // Re-run the scan so the report and its per-item actions exist again.
         window.click("cleanup-scan-broken", cx);
         window.render_frame(cx);
@@ -11338,20 +11420,9 @@ fn m12_sweep_runtimes_portable_and_cache_slimming_flows_work(cx: &mut TestAppCon
     cx.update(|window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("cleanup-broken-item-0").is_some());
-        loop {
-            let current = view.read(cx).cleanup_scroll.offset().y;
-            let bottom = view.read(cx).cleanup_scroll.max_offset().y;
-            if current <= -bottom {
-                break;
-            }
-            let next = (current - px(40.)).max(-bottom);
-            view.update(cx, |view, cx| {
-                view.cleanup_scroll.set_offset(point(px(0.), next));
-                cx.notify();
-            });
-            window.render_frame(cx);
-        }
-        window.click("cleanup-open-registry-0", cx);
+        window.click("cleanup-broken-open-registry-0", cx);
+        window.click("cleanup-section-runtimes", cx);
+        window.render_frame(cx);
         window.click("cleanup-scan-runtimes", cx);
         window.render_frame(cx);
     });
@@ -11363,20 +11434,10 @@ fn m12_sweep_runtimes_portable_and_cache_slimming_flows_work(cx: &mut TestAppCon
         assert!(window.try_find("cleanup-runtime-item-1").is_some());
         assert!(window.try_find("cleanup-locate-0").is_some());
         assert!(window.try_find("cleanup-locate-1").is_none());
-        // Step below the smooth-scroll jump threshold so the button scrolls into view.
-        loop {
-            let current = view.read(cx).cleanup_scroll.offset().y;
-            let bottom = view.read(cx).cleanup_scroll.max_offset().y;
-            if current <= -bottom {
-                break;
-            }
-            let next = (current - px(40.)).max(-bottom);
-            view.update(cx, |view, cx| {
-                view.cleanup_scroll.set_offset(point(px(0.), next));
-                cx.notify();
-            });
-            window.render_frame(cx);
-        }
+        assert!(
+            window.find("cleanup-runtimes-result").bounds().size.height > px(120.),
+            "the runtime list should use the available workspace"
+        );
         window.click("cleanup-locate-0", cx);
         window.render_frame(cx);
     });
@@ -11452,8 +11513,8 @@ fn cleanup_page_fits_at_supported_scales_and_both_languages(cx: &mut TestAppCont
     cx.update(|window, cx| {
         window.click("nav-cleanup", cx);
         window.render_frame(cx);
-    });
-    cx.update(|window, cx| {
+        window.click("cleanup-section-broken", cx);
+        window.render_frame(cx);
         window.click("cleanup-firewall", cx);
         window.click("cleanup-scan-broken", cx);
         window.render_frame(cx);
@@ -11461,19 +11522,8 @@ fn cleanup_page_fits_at_supported_scales_and_both_languages(cx: &mut TestAppCont
     cx.run_until_parked();
     cx.update(|window, cx| {
         window.render_frame(cx);
-        loop {
-            let current = view.read(cx).cleanup_scroll.offset().y;
-            let bottom = view.read(cx).cleanup_scroll.max_offset().y;
-            if current <= -bottom {
-                break;
-            }
-            let next = (current - px(40.)).max(-bottom);
-            view.update(cx, |view, cx| {
-                view.cleanup_scroll.set_offset(point(px(0.), next));
-                cx.notify();
-            });
-            window.render_frame(cx);
-        }
+        window.click("cleanup-section-runtimes", cx);
+        window.render_frame(cx);
         window.click("cleanup-scan-runtimes", cx);
         window.render_frame(cx);
     });
@@ -11511,36 +11561,280 @@ fn cleanup_page_fits_at_supported_scales_and_both_languages(cx: &mut TestAppCont
             cx.simulate_window_resize(handle, size(px(900.), px(560.)));
             cx.update(|window, cx| {
                 window.render_frame(cx);
-                let page = window.find("cleanup-page").bounds();
-                assert!(page.origin.x >= px(0.) && page.origin.y >= px(0.));
-                assert!(page.origin.x + page.size.width <= px(901.));
-                assert!(page.origin.y + page.size.height <= px(561.));
-                for id in [
-                    "cleanup-scan-card",
-                    "scan-global",
-                    "scan-target-input",
-                    "cleanup-scan-exact",
-                    "cleanup-broken-card",
-                    "cleanup-scan-broken",
-                    "cleanup-broken-item-0",
-                    "cleanup-copy-0",
-                    "cleanup-open-registry-0",
-                    "cleanup-runtimes-card",
-                    "cleanup-scan-runtimes",
-                    "cleanup-locate-0",
-                ] {
-                    let control = window.find(id).bounds();
-                    assert!(control.size.width > px(0.), "{id} visible at {scale}");
-                    assert!(control.origin.x >= px(0.), "{id} starts inside at {scale}");
-                    assert!(
-                        control.origin.x + control.size.width <= px(901.),
-                        "{id} stays inside width at {scale}: {control:?}"
-                    );
-                }
+                window.click("cleanup-section-leftovers", cx);
+            });
+            settle_cleanup_motion(cx);
+            cx.update(|window, cx| {
+                window.render_frame(cx);
+                assert_cleanup_controls_visible(
+                    window,
+                    &[
+                        "cleanup-scan-card",
+                        "scan-global",
+                        "scan-target-input",
+                        "cleanup-scan-exact",
+                        "cleanup-leftover-result",
+                    ],
+                    scale,
+                );
+                window.click("cleanup-section-broken", cx);
+            });
+            settle_cleanup_motion(cx);
+            cx.update(|window, cx| {
+                window.render_frame(cx);
+                assert_cleanup_controls_visible(
+                    window,
+                    &[
+                        "cleanup-broken-card",
+                        "cleanup-scan-broken",
+                        "cleanup-firewall",
+                        "cleanup-skip-offline",
+                        "cleanup-broken-item-0",
+                        "cleanup-broken-copy-0",
+                        "cleanup-broken-open-registry-0",
+                    ],
+                    scale,
+                );
+                window.click("cleanup-section-runtimes", cx);
+            });
+            settle_cleanup_motion(cx);
+            cx.update(|window, cx| {
+                window.render_frame(cx);
+                assert_cleanup_controls_visible(
+                    window,
+                    &[
+                        "cleanup-runtimes-card",
+                        "cleanup-scan-runtimes",
+                        "cleanup-runtime-item-0",
+                        "cleanup-locate-0",
+                    ],
+                    scale,
+                );
             });
         }
     }
     view.read_with(cx, |view, _| {
         assert_eq!(view.page, super::InventoryPage::Cleanup);
+    });
+}
+
+#[gpui_kit::test]
+fn cleanup_broken_refs_support_single_and_batch_cleanup_with_backup_choice(
+    cx: &mut TestAppContext,
+) {
+    let actions = Arc::new(FakeActions::new());
+    let (view, cx) = open_view_with_actions(
+        cx,
+        FakeSource::ok(fixture_apps()),
+        actions.clone(),
+        Locale::En,
+    );
+    cx.run_until_parked();
+    cx.update(|window, cx| window.render_frame(cx));
+    cx.update(|window, cx| {
+        window.click("nav-cleanup", cx);
+        window.render_frame(cx);
+        window.click("cleanup-section-broken", cx);
+        window.render_frame(cx);
+        window.click("cleanup-scan-broken", cx);
+        window.render_frame(cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("cleanup-broken-delete-0", cx);
+        window.render_frame(cx);
+    });
+    view.read_with(cx, |view, _| match &view.modal {
+        Some(Modal::BrokenRefCleanupConfirm { candidates, backup }) => {
+            assert_eq!(candidates.len(), 1);
+            assert_eq!(candidates[0].id, "path:3");
+            assert!(*backup);
+        }
+        _ => panic!("expected broken-reference confirmation"),
+    });
+    cx.update(|window, cx| {
+        window.click("broken-ref-cleanup-backup", cx);
+        window.render_frame(cx);
+        window.click("broken-ref-cleanup-confirm", cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| window.render_frame(cx));
+    view.read_with(cx, |view, _| {
+        assert!(view.modal.is_none());
+        let report = view.sweep_report.as_ref().expect("report");
+        assert_eq!(report.broken.len(), 1);
+        assert_eq!(report.broken[0].id, "shell:contoso");
+    });
+    assert_eq!(
+        actions.broken_ref_cleanups(),
+        vec![(vec!["path:3".to_string()], false)]
+    );
+
+    cx.update(|window, cx| {
+        window.click("cleanup-broken-select-all", cx);
+        window.render_frame(cx);
+        window.click("cleanup-broken-cleanup-selected", cx);
+        window.render_frame(cx);
+    });
+    view.read_with(cx, |view, _| match &view.modal {
+        Some(Modal::BrokenRefCleanupConfirm { candidates, backup }) => {
+            assert_eq!(candidates.len(), 1);
+            assert_eq!(candidates[0].id, "shell:contoso");
+            assert!(*backup);
+        }
+        _ => panic!("expected batch confirmation"),
+    });
+    cx.update(|window, cx| {
+        window.click("broken-ref-cleanup-confirm", cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| window.render_frame(cx));
+    view.read_with(cx, |view, _| {
+        assert!(view.modal.is_none());
+        let report = view.sweep_report.as_ref().expect("report");
+        assert!(report.broken.is_empty());
+    });
+    assert_eq!(
+        actions.broken_ref_cleanups(),
+        vec![
+            (vec!["path:3".to_string()], false),
+            (vec!["shell:contoso".to_string()], true),
+        ]
+    );
+}
+
+#[gpui_kit::test]
+fn mouse_back_and_forward_navigate_pages_settings_and_modals(cx: &mut TestAppContext) {
+    let (view, cx) = open_view(cx, FakeSource::ok(fixture_apps()), Locale::En);
+    cx.run_until_parked();
+    cx.update(|window, cx| window.render_frame(cx));
+
+    cx.update(|window, cx| {
+        window.click("nav-cleanup", cx);
+        window.render_frame(cx);
+    });
+    cx.update(|window, cx| {
+        window.click("nav-settings", cx);
+        window.render_frame(cx);
+    });
+    cx.update(|window, cx| {
+        window.click("settings-cat-appearance", cx);
+        window.render_frame(cx);
+    });
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.page, super::InventoryPage::Settings);
+        assert_eq!(view.settings_category, super::SettingsCategory::Appearance);
+    });
+
+    let back = |cx: &mut gpui_kit::VisualTestContext| {
+        cx.simulate_mouse_down(
+            point(px(400.), px(300.)),
+            MouseButton::Navigate(NavigationDirection::Back),
+            Modifiers::none(),
+        );
+        cx.update(|window, cx| window.render_frame(cx));
+    };
+    let forward = |cx: &mut gpui_kit::VisualTestContext| {
+        cx.simulate_mouse_down(
+            point(px(400.), px(300.)),
+            MouseButton::Navigate(NavigationDirection::Forward),
+            Modifiers::none(),
+        );
+        cx.update(|window, cx| window.render_frame(cx));
+    };
+
+    back(cx);
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.page, super::InventoryPage::Settings);
+        assert_eq!(view.settings_category, super::SettingsCategory::General);
+    });
+    back(cx);
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.page, super::InventoryPage::Cleanup);
+    });
+    forward(cx);
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.page, super::InventoryPage::Settings);
+        assert_eq!(view.settings_category, super::SettingsCategory::General);
+    });
+    forward(cx);
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.page, super::InventoryPage::Settings);
+        assert_eq!(view.settings_category, super::SettingsCategory::Appearance);
+    });
+
+    // A new navigation truncates forward history.
+    back(cx);
+    back(cx);
+    forward(cx);
+    cx.update(|window, cx| {
+        window.click("nav-store-apps", cx);
+        window.render_frame(cx);
+    });
+    forward(cx);
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.page, super::InventoryPage::StoreApps);
+    });
+    back(cx);
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.page, super::InventoryPage::Settings);
+        assert_eq!(view.settings_category, super::SettingsCategory::General);
+    });
+
+    // Back closes an open modal without changing the page; Forward is ignored.
+    cx.update(|window, cx| {
+        window.click("settings-cat-about", cx);
+        window.render_frame(cx);
+    });
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+        loop {
+            let current = view.read(cx).settings_scroll.offset().y;
+            let bottom = view.read(cx).settings_scroll.max_offset().y;
+            if current <= -bottom {
+                break;
+            }
+            let next = (current - px(40.)).max(-bottom);
+            view.update(cx, |view, cx| {
+                view.settings_scroll.set_offset(point(px(0.), next));
+                cx.notify();
+            });
+            window.render_frame(cx);
+        }
+        window.click("settings-self-uninstall", cx);
+        window.render_frame(cx);
+    });
+    view.read_with(cx, |view, _| {
+        assert!(matches!(
+            view.modal,
+            Some(Modal::SelfUninstallConfirm { .. })
+        ));
+    });
+    let modal_back = |cx: &mut gpui_kit::VisualTestContext| {
+        cx.simulate_mouse_down(
+            point(px(20.), px(150.)),
+            MouseButton::Navigate(NavigationDirection::Back),
+            Modifiers::none(),
+        );
+        cx.update(|window, cx| window.render_frame(cx));
+    };
+    let modal_forward = |cx: &mut gpui_kit::VisualTestContext| {
+        cx.simulate_mouse_down(
+            point(px(20.), px(150.)),
+            MouseButton::Navigate(NavigationDirection::Forward),
+            Modifiers::none(),
+        );
+        cx.update(|window, cx| window.render_frame(cx));
+    };
+    modal_back(cx);
+    view.read_with(cx, |view, _| {
+        assert!(view.modal.is_none());
+        assert_eq!(view.page, super::InventoryPage::Settings);
+    });
+    modal_forward(cx);
+    view.read_with(cx, |view, _| {
+        assert!(view.modal.is_none());
+        assert_eq!(view.page, super::InventoryPage::Settings);
     });
 }

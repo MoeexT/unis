@@ -26,13 +26,17 @@ use unis_core::{
 use crate::components::{pill, state_icon};
 use crate::format::format_size_bytes;
 use crate::i18n::{Locale, Strings};
+use crate::inventory::InventoryView;
 use crate::row_motion::{self, RowFrame};
 use crate::scroll_motion::SmoothScroll;
 use crate::theme::{self, metrics};
 
-const SECTION_ROW_HEIGHT: f32 = 48.;
-const APP_ROW_HEIGHT: f32 = 68.;
-const ITEM_ROW_HEIGHT: f32 = 108.;
+const SECTION_ROW_HEIGHT: f32 = 56.;
+const APP_ROW_HEIGHT: f32 = 76.;
+const ITEM_ROW_HEIGHT: f32 = 112.;
+const COMPACT_SECTION_ROW_HEIGHT: f32 = 48.;
+const COMPACT_APP_ROW_HEIGHT: f32 = 50.;
+const COMPACT_ITEM_ROW_HEIGHT: f32 = 92.;
 
 #[derive(Clone)]
 enum PreviewRow {
@@ -52,11 +56,29 @@ enum PreviewRow {
 }
 
 impl PreviewRow {
-    fn height(&self) -> Pixels {
+    fn height(&self, embedded: bool) -> Pixels {
         px(match self {
-            Self::Section { .. } => SECTION_ROW_HEIGHT,
-            Self::App { .. } => APP_ROW_HEIGHT,
-            Self::Item { .. } => ITEM_ROW_HEIGHT,
+            Self::Section { .. } => {
+                if embedded {
+                    COMPACT_SECTION_ROW_HEIGHT
+                } else {
+                    SECTION_ROW_HEIGHT
+                }
+            }
+            Self::App { .. } => {
+                if embedded {
+                    COMPACT_APP_ROW_HEIGHT
+                } else {
+                    APP_ROW_HEIGHT
+                }
+            }
+            Self::Item { .. } => {
+                if embedded {
+                    COMPACT_ITEM_ROW_HEIGHT
+                } else {
+                    ITEM_ROW_HEIGHT
+                }
+            }
         })
     }
 }
@@ -98,6 +120,7 @@ pub struct LeftoverPreviewView {
     row_entries: std::collections::HashMap<String, Instant>,
     pending_row_entries: std::collections::HashMap<String, Instant>,
     exit_rows: Vec<LeftoverRowExit>,
+    cleanup_owner: Option<WeakEntity<InventoryView>>,
 }
 
 impl LeftoverPreviewView {
@@ -106,7 +129,7 @@ impl LeftoverPreviewView {
     }
 
     pub fn from_session(session: LeftoverPreviewSession, locale: Locale) -> Self {
-        let (rows, row_sizes) = preview_rows(session.preview());
+        let (rows, row_sizes) = preview_rows(session.preview(), false);
         let counts = session.preview().counts();
         let summary = session.summary();
         Self {
@@ -122,12 +145,21 @@ impl LeftoverPreviewView {
             row_entries: std::collections::HashMap::new(),
             pending_row_entries: std::collections::HashMap::new(),
             exit_rows: Vec::new(),
+            cleanup_owner: None,
         }
     }
 
     /// Omit the heading when the preview is hosted inside a titled dialog.
     pub fn embedded(mut self) -> Self {
         self.embedded = true;
+        let (rows, row_sizes) = preview_rows(self.session.preview(), true);
+        self.rows = rows;
+        self.row_sizes = row_sizes;
+        self
+    }
+
+    pub(crate) fn with_cleanup_owner(mut self, owner: WeakEntity<InventoryView>) -> Self {
+        self.cleanup_owner = Some(owner);
         self
     }
 
@@ -189,7 +221,7 @@ impl LeftoverPreviewView {
                 .collect::<Vec<_>>()
         };
         self.session = session;
-        let (rows, row_sizes) = preview_rows(self.session.preview());
+        let (rows, row_sizes) = preview_rows(self.session.preview(), self.embedded);
         self.rows = rows;
         self.row_sizes = row_sizes;
         let new_keys = self
@@ -365,7 +397,6 @@ impl LeftoverPreviewView {
                 ("size", &format_size_bytes(summary.selected_bytes)),
             ],
         );
-        let selectable_total = counts.total().saturating_sub(counts.protected);
         h_flex()
             .id("leftover-selection-bar")
             .test_support()
@@ -380,31 +411,41 @@ impl LeftoverPreviewView {
                     .font_semibold()
                     .child(selected_text),
             )
+            .child(self.render_selection_controls(summary, counts, strings, cx))
+    }
+
+    fn render_selection_controls(
+        &self,
+        summary: &LeftoverSelectionSummary,
+        counts: LeftoverCounts,
+        strings: &'static Strings,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let selectable_total = counts.total().saturating_sub(counts.protected);
+        h_flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(metrics::SPACE_2)
             .child(
-                h_flex()
-                    .items_center()
-                    .gap(metrics::SPACE_2)
-                    .child(
-                        Button::new("leftover-reset-selection")
-                            .secondary()
-                            .xsmall()
-                            .label(strings.leftover_reset_selection.clone())
-                            .tooltip(strings.leftover_reset_selection_tooltip.clone())
-                            .disabled(selectable_total == 0)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.reset_selection(cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("leftover-clear-selection")
-                            .ghost()
-                            .xsmall()
-                            .label(strings.leftover_clear_selection.clone())
-                            .disabled(summary.selected_count == 0)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.clear_selection(cx);
-                            })),
-                    ),
+                Button::new("leftover-reset-selection")
+                    .secondary()
+                    .xsmall()
+                    .label(strings.leftover_reset_selection.clone())
+                    .tooltip(strings.leftover_reset_selection_tooltip.clone())
+                    .disabled(selectable_total == 0)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.reset_selection(cx);
+                    })),
+            )
+            .child(
+                Button::new("leftover-clear-selection")
+                    .ghost()
+                    .xsmall()
+                    .label(strings.leftover_clear_selection.clone())
+                    .disabled(summary.selected_count == 0)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.clear_selection(cx);
+                    })),
             )
     }
 
@@ -419,66 +460,81 @@ impl LeftoverPreviewView {
         let (label, hint, icon, color) = decision_presentation(decision, strings, tokens);
         let size = (size_bytes > 0).then(|| format_size_bytes(size_bytes));
 
-        v_flex()
+        let row = v_flex()
             .id(format!("leftover-section-{}", decision_slug(decision)))
             .test_support()
             .w_full()
-            .h(px(SECTION_ROW_HEIGHT))
+            .h(if self.embedded {
+                px(COMPACT_SECTION_ROW_HEIGHT)
+            } else {
+                px(SECTION_ROW_HEIGHT)
+            })
             .flex_none()
             .overflow_hidden()
-            .rounded_t(metrics::RADIUS_MD)
-            .border_l_1()
-            .border_r_1()
-            .border_t_1()
-            .border_color(tokens.border)
-            .bg(tokens.surface)
-            .child(
-                v_flex()
-                    .w_full()
-                    .h_full()
-                    .justify_center()
-                    .gap(metrics::SPACE_1)
-                    .px(metrics::SPACE_3)
-                    .py(metrics::SPACE_2)
-                    .bg(tokens.muted)
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap(metrics::SPACE_2)
-                            .child(
-                                Icon::new(icon)
-                                    .with_size(metrics::ICON_SM)
-                                    .text_color(color),
-                            )
-                            .child(
+            .when(self.embedded, |this| {
+                this.border_b_1()
+                    .border_color(tokens.border)
+                    .bg(tokens.background.opacity(0.45))
+            })
+            .when(!self.embedded, |this| {
+                this.rounded_t(metrics::RADIUS_MD)
+                    .border_l_1()
+                    .border_r_1()
+                    .border_t_1()
+                    .border_color(tokens.border)
+                    .bg(tokens.surface)
+            });
+        row.child(
+            v_flex()
+                .w_full()
+                .h_full()
+                .justify_center()
+                .gap(metrics::SPACE_1)
+                .px(metrics::SPACE_3)
+                .py(if self.embedded {
+                    metrics::SPACE_1
+                } else {
+                    metrics::SPACE_2
+                })
+                .when(!self.embedded, |this| this.bg(tokens.muted))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(metrics::SPACE_2)
+                        .child(
+                            Icon::new(icon)
+                                .with_size(metrics::ICON_SM)
+                                .text_color(color),
+                        )
+                        .child(
+                            div()
+                                .text_size(metrics::FONT_SM)
+                                .font_semibold()
+                                .text_color(tokens.text)
+                                .child(label.to_string()),
+                        )
+                        .child(pill(
+                            count.to_string(),
+                            tokens.background,
+                            tokens.text_muted,
+                        ))
+                        .when_some(size, |this, size| {
+                            this.child(
                                 div()
-                                    .text_size(metrics::FONT_SM)
-                                    .font_semibold()
-                                    .text_color(tokens.text)
-                                    .child(label.to_string()),
+                                    .text_size(metrics::FONT_XS)
+                                    .text_color(tokens.text_muted)
+                                    .child(size),
                             )
-                            .child(pill(
-                                count.to_string(),
-                                tokens.background,
-                                tokens.text_muted,
-                            ))
-                            .when_some(size, |this, size| {
-                                this.child(
-                                    div()
-                                        .text_size(metrics::FONT_XS)
-                                        .text_color(tokens.text_muted)
-                                        .child(size),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_size(metrics::FONT_XS)
-                            .text_color(tokens.text_muted)
-                            .child(hint.to_string()),
-                    ),
-            )
-            .into_any_element()
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(metrics::FONT_XS)
+                        .text_color(tokens.text_muted)
+                        .child(hint.to_string()),
+                ),
+        )
+        .into_any_element()
     }
 
     fn render_app_header(
@@ -509,7 +565,7 @@ impl LeftoverPreviewView {
             &[("impact", &impact_text(&group.possible_impacts, strings))],
         );
 
-        v_flex()
+        let mut row = v_flex()
             .id(format!(
                 "leftover-app-{}-{}",
                 decision_slug(decision),
@@ -517,18 +573,33 @@ impl LeftoverPreviewView {
             ))
             .test_support()
             .w_full()
-            .h(px(APP_ROW_HEIGHT))
+            .h(if self.embedded {
+                px(COMPACT_APP_ROW_HEIGHT)
+            } else {
+                px(APP_ROW_HEIGHT)
+            })
             .flex_none()
             .overflow_hidden()
             .justify_center()
             .gap(px(2.))
             .px(metrics::SPACE_3)
-            .py(metrics::SPACE_2)
-            .border_l_1()
-            .border_r_1()
-            .border_t_1()
-            .border_color(tokens.border)
-            .bg(tokens.background.opacity(0.55))
+            .py(if self.embedded {
+                metrics::SPACE_1
+            } else {
+                metrics::SPACE_2
+            })
+            .when(self.embedded, |this| {
+                this.border_b_1()
+                    .border_color(tokens.border)
+                    .bg(tokens.background.opacity(0.25))
+            })
+            .when(!self.embedded, |this| {
+                this.border_l_1()
+                    .border_r_1()
+                    .border_t_1()
+                    .border_color(tokens.border)
+                    .bg(tokens.background.opacity(0.55))
+            })
             .child(
                 h_flex()
                     .w_full()
@@ -555,26 +626,42 @@ impl LeftoverPreviewView {
                             .text_color(tokens.text_muted)
                             .child(meta),
                     ),
-            )
-            .child(
+            );
+        if self.embedded {
+            row = row.child(
                 div()
                     .w_full()
                     .min_w_0()
                     .truncate()
                     .text_size(metrics::FONT_XS)
                     .text_color(tokens.text_muted)
-                    .child(evidence),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(metrics::FONT_XS)
-                    .text_color(tokens.text_muted)
-                    .child(impact),
-            )
-            .into_any_element()
+                    .child(format!(
+                        "{evidence}{}{impact}",
+                        strings.cleanup_list_separator
+                    )),
+            );
+        } else {
+            row = row
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(metrics::FONT_XS)
+                        .text_color(tokens.text_muted)
+                        .child(evidence),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(metrics::FONT_XS)
+                        .text_color(tokens.text_muted)
+                        .child(impact),
+                );
+        }
+        row.into_any_element()
     }
 
     fn render_item(
@@ -612,25 +699,38 @@ impl LeftoverPreviewView {
             LeftoverTarget::FileSystem(_) => item.size_bytes.map(format_size_bytes),
             _ => None,
         };
+        let cleanup_owner = self.cleanup_owner.clone();
+        let item_key = key.clone();
 
         h_flex()
             .id(format!("leftover-row-{index}"))
             .test_support()
             .w_full()
-            .h(px(ITEM_ROW_HEIGHT))
+            .h(if self.embedded {
+                px(COMPACT_ITEM_ROW_HEIGHT)
+            } else {
+                px(ITEM_ROW_HEIGHT)
+            })
             .flex_none()
             .overflow_hidden()
             .items_start()
             .gap(metrics::SPACE_3)
             .px(metrics::SPACE_3)
-            .py(metrics::SPACE_2)
-            .border_l_1()
-            .border_r_1()
-            .border_t_1()
+            .py(if self.embedded {
+                metrics::SPACE_1
+            } else {
+                metrics::SPACE_2
+            })
             .border_color(tokens.border)
             .bg(tokens.surface)
-            .when(last_in_group, |this| {
-                this.border_b_1().rounded_b(metrics::RADIUS_MD)
+            .when(self.embedded, |this| this.border_b_1())
+            .when(!self.embedded, |this| {
+                this.border_l_1()
+                    .border_r_1()
+                    .border_t_1()
+                    .when(last_in_group, |this| {
+                        this.border_b_1().rounded_b(metrics::RADIUS_MD)
+                    })
             })
             .child(
                 Checkbox::new(format!("leftover-item-{index}"))
@@ -682,10 +782,33 @@ impl LeftoverPreviewView {
                             .w_full()
                             .text_size(metrics::FONT_XS)
                             .text_color(tokens.text_muted)
-                            .line_clamp(2)
+                            .line_clamp(if self.embedded { 1 } else { 2 })
                             .child(explanation),
                     ),
             )
+            .when(!protected, |this| {
+                this.child(
+                    Button::new(format!("leftover-clean-item-{index}"))
+                        .warning()
+                        .xsmall()
+                        .flex_shrink_0()
+                        .icon(IconName::Trash)
+                        .label(strings.leftover_cleanup_single.clone())
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            this.session.clear_selection();
+                            if this.session.set_selected(&item_key, true).is_ok() {
+                                this.refresh_summary();
+                            }
+                            let view = cx.entity();
+                            if let Some(owner) = cleanup_owner.as_ref() {
+                                let _ = owner.update_in(cx, move |inventory, window, cx| {
+                                    inventory.request_leftover_cleanup_for(view, window, cx);
+                                });
+                            }
+                            cx.notify();
+                        })),
+                )
+            })
             .into_any_element()
     }
 
@@ -755,7 +878,14 @@ impl LeftoverPreviewView {
                     .gap(metrics::SPACE_3)
                     .bg(tokens.surface)
                     .px(metrics::SPACE_3)
-                    .py(metrics::SPACE_2)
+                    .py(if self.embedded {
+                        metrics::SPACE_1
+                    } else {
+                        metrics::SPACE_2
+                    })
+                    .when(self.embedded, |this| {
+                        this.border_b_1().border_color(tokens.border)
+                    })
                     .child(
                         v_flex()
                             .flex_1()
@@ -797,7 +927,7 @@ impl LeftoverPreviewView {
                                     .w_full()
                                     .text_size(metrics::FONT_XS)
                                     .text_color(tokens.text_muted)
-                                    .line_clamp(2)
+                                    .line_clamp(if self.embedded { 1 } else { 2 })
                                     .child(explanation),
                             ),
                     )
@@ -864,23 +994,6 @@ impl LeftoverPreviewView {
         if exits_animating {
             theme::request_render_frame(window, view_id);
         }
-        let selection_bar = self.render_selection_bar(&summary, counts, strings, cx);
-
-        let mut header = v_flex().flex_none().gap(metrics::SPACE_1);
-        if !self.embedded {
-            header = header.child(
-                div()
-                    .text_size(metrics::FONT_XL)
-                    .font_semibold()
-                    .child(heading),
-            );
-        }
-        let header = header.child(
-            div()
-                .text_size(metrics::FONT_SM)
-                .text_color(tokens.text_muted)
-                .child(summary_text),
-        );
         let snapshot_summary = self.session.diff().map(|diff| {
             Strings::fill(
                 &strings.leftover_snapshot_compared,
@@ -891,16 +1004,106 @@ impl LeftoverPreviewView {
                 ],
             )
         });
-        let header = header.when_some(snapshot_summary, |this, text| {
-            this.child(
-                div()
+        let selected_text = Strings::fill(
+            &strings.leftover_selected_summary,
+            &[
+                ("count", &summary.selected_count.to_string()),
+                ("size", &format_size_bytes(summary.selected_bytes)),
+            ],
+        );
+        let (header, selection_bar) = if self.embedded {
+            let detail = if empty {
+                summary_text.clone()
+            } else if let Some(snapshot) = snapshot_summary.as_ref() {
+                format!("{summary_text}{}{snapshot}", strings.cleanup_list_separator)
+            } else {
+                summary_text.clone()
+            };
+            let detail_span = div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(metrics::FONT_XS)
+                .text_color(tokens.text_muted)
+                .child(detail);
+            let detail_span = if snapshot_summary.is_some() {
+                detail_span
                     .id("leftover-snapshot-summary")
                     .test_support()
-                    .text_size(metrics::FONT_XS)
-                    .text_color(tokens.text_muted)
-                    .child(text),
+                    .into_any_element()
+            } else {
+                detail_span.into_any_element()
+            };
+            let band = h_flex()
+                .id("leftover-selection-bar")
+                .test_support()
+                .flex_none()
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .justify_between()
+                .gap(metrics::SPACE_3)
+                .px(metrics::SPACE_3)
+                .py(metrics::SPACE_1)
+                .bg(tokens.muted)
+                .border_b_1()
+                .border_color(tokens.border)
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap(metrics::SPACE_2)
+                        .when(!empty, |this| {
+                            this.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(metrics::FONT_SM)
+                                    .font_semibold()
+                                    .text_color(tokens.text)
+                                    .child(selected_text),
+                            )
+                        })
+                        .child(detail_span),
+                )
+                .when(!empty, |this| {
+                    this.child(self.render_selection_controls(&summary, counts, strings, cx))
+                });
+            (band.into_any_element(), None)
+        } else {
+            let mut header = v_flex()
+                .flex_none()
+                .gap(metrics::SPACE_1)
+                .child(
+                    div()
+                        .text_size(metrics::FONT_XL)
+                        .font_semibold()
+                        .child(heading),
+                )
+                .child(
+                    div()
+                        .text_size(metrics::FONT_SM)
+                        .text_color(tokens.text_muted)
+                        .child(summary_text),
+                );
+            if let Some(text) = snapshot_summary {
+                header = header.child(
+                    div()
+                        .id("leftover-snapshot-summary")
+                        .test_support()
+                        .text_size(metrics::FONT_XS)
+                        .text_color(tokens.text_muted)
+                        .child(text),
+                );
+            }
+            (
+                header.into_any_element(),
+                Some(
+                    self.render_selection_bar(&summary, counts, strings, cx)
+                        .into_any_element(),
+                ),
             )
-        });
+        };
 
         let rows = self.rows.clone();
         let row_sizes = self.row_sizes.clone();
@@ -929,7 +1132,7 @@ impl LeftoverPreviewView {
                                     .filter_map(|row_index| {
                                         let row = rows.get(row_index)?.clone();
                                         let key = this.row_key(&row)?;
-                                        let height = row.height();
+                                        let height = row.height(this.embedded);
                                         let frame = this.row_frame(&key, motion, now);
                                         if frame.active {
                                             animating = true;
@@ -1006,16 +1209,24 @@ impl LeftoverPreviewView {
             frame
         });
 
-        v_flex()
+        let mut panel = v_flex()
             .id("leftover-preview")
             .test_support()
             .w_full()
             .flex_1()
             .min_h_0()
-            .max_h_full()
-            .gap(metrics::SPACE_3)
-            .child(header)
-            .when(!empty, |this| this.child(selection_bar))
+            .max_h_full();
+        panel = if self.embedded {
+            panel.gap_0().child(header)
+        } else {
+            panel
+                .gap(metrics::SPACE_3)
+                .child(header)
+                .when_some(selection_bar.filter(|_| !empty), |this, bar| {
+                    this.child(bar)
+                })
+        };
+        panel
             .when(empty, |this| {
                 this.child(self.render_empty(strings, &tokens))
             })
@@ -1039,6 +1250,7 @@ fn decision_slug(decision: CleanupDecision) -> &'static str {
 
 fn preview_rows(
     preview: &unis_core::LeftoverPreview,
+    embedded: bool,
 ) -> (Rc<Vec<PreviewRow>>, Rc<Vec<Size<Pixels>>>) {
     let mut rows = Vec::new();
     for section in preview.decision_groups().sections {
@@ -1065,7 +1277,10 @@ fn preview_rows(
             );
         }
     }
-    let sizes = rows.iter().map(|row| size(px(1.), row.height())).collect();
+    let sizes = rows
+        .iter()
+        .map(|row| size(px(1.), row.height(embedded)))
+        .collect();
     (Rc::new(rows), Rc::new(sizes))
 }
 

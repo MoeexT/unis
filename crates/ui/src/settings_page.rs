@@ -407,6 +407,20 @@ impl InventoryView {
         if self.settings_category == category {
             return;
         }
+        self.apply_settings_category(category, cx);
+        if self.page == crate::inventory::InventoryPage::Settings {
+            self.record_navigation(crate::inventory::InventoryLocation::Settings(category));
+        }
+    }
+
+    pub(crate) fn apply_settings_category(
+        &mut self,
+        category: SettingsCategory,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings_category == category {
+            return;
+        }
         let previous_index = SettingsCategory::PRIMARY
             .iter()
             .position(|candidate| *candidate == self.settings_category)

@@ -1,6 +1,7 @@
 //! Installed-application list, search, sorting, and details view.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -10,7 +11,7 @@ use gpui_kit::base::StyledExt as _;
 use gpui_kit::base::{Radio as BaseRadio, Tab, Tabs};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, FocusTrapElement as _, Icon, SelectionKey, Sizable as _,
-    TITLE_BAR_HEIGHT, TitleBar,
+    TITLE_BAR_HEIGHT, TitleBar, VirtualListScrollHandle,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     clipboard::Clipboard,
@@ -32,12 +33,12 @@ use unis_app::{
 };
 use unis_core::{
     AccentPreference, AccentPreset, AppCategory, AppFilter, AppLanguage, AppSortKey, AppSource,
-    AppearanceSettings, BackupSummary, BasePalettePreference, ColumnWidths, EffectiveMotion,
-    EffectiveWindowMaterial, ExitOutcome, HistoryEntry, HistoryKind, INSTALL_DATE_COLUMN_MAX_WIDTH,
-    INSTALL_DATE_COLUMN_MIN_WIDTH, InstallScope, InstalledApp, IrreversibleChange, JobState,
-    LeftoverTarget, MaterialUnavailableReason, MotionPreference, NAME_COLUMN_MAX_WIDTH,
-    NAME_COLUMN_MIN_WIDTH, OperationHistory, OwnerObservation, OwnerWindow, OwnershipLookup,
-    PUBLISHER_COLUMN_MAX_WIDTH, PUBLISHER_COLUMN_MIN_WIDTH, Palette, RemovalState,
+    AppearanceSettings, BackupSummary, BasePalettePreference, BrokenRefCandidate, ColumnWidths,
+    EffectiveMotion, EffectiveWindowMaterial, ExitOutcome, HistoryEntry, HistoryKind,
+    INSTALL_DATE_COLUMN_MAX_WIDTH, INSTALL_DATE_COLUMN_MIN_WIDTH, InstallScope, InstalledApp,
+    IrreversibleChange, JobState, LeftoverTarget, MaterialUnavailableReason, MotionPreference,
+    NAME_COLUMN_MAX_WIDTH, NAME_COLUMN_MIN_WIDTH, OperationHistory, OwnerObservation, OwnerWindow,
+    OwnershipLookup, PUBLISHER_COLUMN_MAX_WIDTH, PUBLISHER_COLUMN_MIN_WIDTH, Palette, RemovalState,
     ResolvedAppearance, SIZE_COLUMN_MAX_WIDTH, SIZE_COLUMN_MIN_WIDTH, SortDirection, SortSpec,
     SurfacePattern, SystemAppearance, ThemePreference, UiSettings, UninstallMode, UninstallPlan,
     UninstallReceipt, UninstallResult, VERSION_COLUMN_MAX_WIDTH, VERSION_COLUMN_MIN_WIDTH,
@@ -46,6 +47,7 @@ use unis_core::{
 };
 
 use crate::actions::{AppActions, ScanActionError, SystemActions, UninstallProgress};
+use crate::cleanup_page::{CleanupSection, CleanupSectionMotion, broken_kind_label};
 use crate::components::{
     ActionTone, action_button, app_icon, disclosure_toggle, fact_line, flag_badge, loading_spinner,
     loading_state_view, notice_panel, notice_presentation, pane_heading, pill, progress_meter,
@@ -267,10 +269,22 @@ pub struct InventoryView {
     pub(crate) diagnostic_preview: Option<unis_app::DiagnosticReport>,
     pub(crate) checking_updates: bool,
     pub(crate) update_status: Option<Result<unis_core::UpdateCheckResult, String>>,
-    pub(crate) sweep_report: Option<unis_core::BrokenRefSweepReport>,
+    pub(crate) sweep_report: Option<Rc<unis_core::BrokenRefSweepReport>>,
+    pub(crate) sweep_report_options: Option<(bool, bool)>,
+    pub(crate) broken_ref_selection: BTreeSet<String>,
     pub(crate) sweep_scanning: bool,
-    pub(crate) runtime_advisories: Option<Vec<unis_core::RuntimeAdvisory>>,
+    pub(crate) runtime_advisories: Option<Rc<Vec<unis_core::RuntimeAdvisory>>>,
     pub(crate) runtime_scanning: bool,
+    pub(crate) cleanup_section: CleanupSection,
+    pub(crate) cleanup_motion: Option<CleanupSectionMotion>,
+    pub(crate) cleanup_leftover_review: Option<CleanupLeftoverReview>,
+    pub(crate) cleanup_leftover_origin_inline: bool,
+    pub(crate) cleanup_broken_scroll: VirtualListScrollHandle,
+    pub(crate) cleanup_broken_skipped_scroll: VirtualListScrollHandle,
+    pub(crate) cleanup_runtime_scroll: VirtualListScrollHandle,
+    pub(crate) cleanup_broken_row_sizes: Rc<Vec<Size<Pixels>>>,
+    pub(crate) cleanup_broken_skipped_row_sizes: Rc<Vec<Size<Pixels>>>,
+    pub(crate) cleanup_runtime_row_sizes: Rc<Vec<Size<Pixels>>>,
     pub(crate) scan_target_input: Entity<InputState>,
     pub(crate) scan_target_error: Option<String>,
     pub(crate) history: HistoryState,
@@ -294,9 +308,11 @@ pub struct InventoryView {
     column_resize: Option<LiveColumnResize>,
     pub(crate) snapshot: Option<Arc<[InstalledApp]>>,
     icons: Arc<BTreeMap<String, Arc<RenderImage>>>,
-    page: InventoryPage,
+    pub(crate) page: InventoryPage,
     page_selection: HashMap<InventoryPage, String>,
     page_motion: Option<PageMotion>,
+    navigation_history: Vec<InventoryLocation>,
+    navigation_index: usize,
     pub(crate) filter: AppFilter,
     pub(crate) selected_id: Option<String>,
     pub(crate) context_menu: Option<AppContextMenu>,
@@ -321,7 +337,6 @@ pub struct InventoryView {
     pub(crate) details_scroll: ScrollHandle,
     details_motion: Option<DetailsPaneMotion>,
     pub(crate) settings_scroll: ScrollHandle,
-    pub(crate) cleanup_scroll: ScrollHandle,
     #[cfg(test)]
     capture_viewport: Option<Size<Pixels>>,
     table_exits: Vec<TableRowExit>,
@@ -343,7 +358,7 @@ pub struct InventoryView {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
-enum InventoryPage {
+pub(crate) enum InventoryPage {
     #[default]
     Software,
     StoreApps,
@@ -521,6 +536,23 @@ struct DetachedReview {
     cleanup: CleanupState,
 }
 
+#[derive(Clone)]
+pub(crate) struct CleanupLeftoverReview {
+    pub(crate) view: Entity<LeftoverPreviewView>,
+    pub(crate) app_name: String,
+    pub(crate) reboot_required: bool,
+    pub(crate) rescan: LeftoverRescan,
+    pub(crate) freshness: ReviewFreshness,
+    pub(crate) cleanup: CleanupState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InventoryLocation {
+    Page(InventoryPage),
+    Settings(SettingsCategory),
+    Cleanup(CleanupSection),
+}
+
 impl LeftoverRescan {
     fn same_target(&self, other: &Self) -> bool {
         match (self, other) {
@@ -600,6 +632,10 @@ pub(crate) enum Modal {
         freshness: ReviewFreshness,
         mode: CleanupMode,
     },
+    BrokenRefCleanupConfirm {
+        candidates: Vec<BrokenRefCandidate>,
+        backup: bool,
+    },
     Backups {
         error: Option<String>,
     },
@@ -639,6 +675,7 @@ fn modal_motion_key(modal: &Modal) -> &'static str {
         Modal::Notice { .. } => "notice",
         Modal::Leftovers { .. } => "leftovers",
         Modal::CleanupConfirm { .. } => "cleanup-confirm",
+        Modal::BrokenRefCleanupConfirm { .. } => "broken-ref-cleanup-confirm",
         Modal::Backups { .. } => "backups",
         Modal::RestoreConfirm { .. } => "restore-confirm",
         Modal::DeleteBackupConfirm { .. } => "delete-backup-confirm",
@@ -1024,9 +1061,21 @@ impl InventoryView {
             checking_updates: false,
             update_status: None,
             sweep_report: None,
+            sweep_report_options: None,
+            broken_ref_selection: BTreeSet::new(),
             sweep_scanning: false,
             runtime_advisories: None,
             runtime_scanning: false,
+            cleanup_section: CleanupSection::default(),
+            cleanup_motion: None,
+            cleanup_leftover_review: None,
+            cleanup_leftover_origin_inline: false,
+            cleanup_broken_scroll: VirtualListScrollHandle::new(),
+            cleanup_broken_skipped_scroll: VirtualListScrollHandle::new(),
+            cleanup_runtime_scroll: VirtualListScrollHandle::new(),
+            cleanup_broken_row_sizes: Rc::new(Vec::new()),
+            cleanup_broken_skipped_row_sizes: Rc::new(Vec::new()),
+            cleanup_runtime_row_sizes: Rc::new(Vec::new()),
             scan_target_input,
             scan_target_error: None,
             history: HistoryState::default(),
@@ -1053,6 +1102,8 @@ impl InventoryView {
             page: InventoryPage::Software,
             page_selection: HashMap::new(),
             page_motion: None,
+            navigation_history: vec![InventoryLocation::Page(InventoryPage::Software)],
+            navigation_index: 0,
             filter: AppFilter::new(),
             selected_id: None,
             context_menu: None,
@@ -1077,7 +1128,6 @@ impl InventoryView {
             details_scroll: ScrollHandle::new(),
             details_motion: None,
             settings_scroll: ScrollHandle::new(),
-            cleanup_scroll: ScrollHandle::new(),
             #[cfg(test)]
             capture_viewport: None,
             table_exits: Vec::new(),
@@ -1265,6 +1315,7 @@ impl InventoryView {
         };
         self.snapshot = Some(snapshot.clone());
         self.runtime_advisories = None;
+        self.cleanup_runtime_row_sizes = Rc::new(Vec::new());
         self.enrichment_cache.clear();
         self.enrichment_in_flight = None;
         self.recompute_intelligence_caches();
@@ -2149,11 +2200,35 @@ impl InventoryView {
         cx.notify();
     }
 
+    pub(crate) fn record_navigation(&mut self, location: InventoryLocation) {
+        if self.navigation_history.get(self.navigation_index) == Some(&location) {
+            return;
+        }
+        self.navigation_history.truncate(self.navigation_index + 1);
+        self.navigation_history.push(location);
+        if self.navigation_history.len() > 128 {
+            self.navigation_history.remove(0);
+        }
+        self.navigation_index = self.navigation_history.len().saturating_sub(1);
+    }
+
     fn select_page(&mut self, page: InventoryPage, window: &mut Window, cx: &mut Context<Self>) {
         self.user_navigated = true;
         if self.page == page {
             return;
         }
+        let location = if page == InventoryPage::Settings {
+            InventoryLocation::Settings(self.settings_category)
+        } else if page == InventoryPage::Cleanup {
+            InventoryLocation::Cleanup(self.cleanup_section)
+        } else {
+            InventoryLocation::Page(page)
+        };
+        self.record_navigation(location);
+        self.apply_page(page, window, cx);
+    }
+
+    fn apply_page(&mut self, page: InventoryPage, window: &mut Window, cx: &mut Context<Self>) {
         let content_focused = self.search.read(cx).focus_handle(cx).is_focused(window)
             || self.table.read(cx).focus_handle(cx).is_focused(window);
         let previous = self.page;
@@ -2198,6 +2273,49 @@ impl InventoryView {
         cx.notify();
     }
 
+    pub(crate) fn navigate_history(
+        &mut self,
+        direction: NavigationDirection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.modal.is_some() {
+            if direction == NavigationDirection::Back {
+                self.dismiss_modal(window, cx);
+            }
+            return;
+        }
+        let next_index = match direction {
+            NavigationDirection::Back => self.navigation_index.checked_sub(1),
+            NavigationDirection::Forward => {
+                let next = self.navigation_index + 1;
+                (next < self.navigation_history.len()).then_some(next)
+            }
+        };
+        let Some(next_index) = next_index else {
+            return;
+        };
+        let Some(location) = self.navigation_history.get(next_index).copied() else {
+            return;
+        };
+        self.navigation_index = next_index;
+        match location {
+            InventoryLocation::Page(page) => self.apply_page(page, window, cx),
+            InventoryLocation::Settings(category) => {
+                if self.page != InventoryPage::Settings {
+                    self.apply_page(InventoryPage::Settings, window, cx);
+                }
+                self.apply_settings_category(category, cx);
+            }
+            InventoryLocation::Cleanup(section) => {
+                if self.page != InventoryPage::Cleanup {
+                    self.apply_page(InventoryPage::Cleanup, window, cx);
+                }
+                self.apply_cleanup_section(section, cx);
+            }
+        }
+    }
+
     fn step_page(&mut self, backwards: bool, window: &mut Window, cx: &mut Context<Self>) {
         let next = self.page.step(backwards);
         self.select_page(next, window, cx);
@@ -2234,6 +2352,8 @@ impl InventoryView {
     pub(crate) fn clear_leftover_cache(&mut self) {
         self.leftover_cache = LeftoverScanCache::default();
         self.detached_review = None;
+        self.cleanup_leftover_review = None;
+        self.cleanup_leftover_origin_inline = false;
     }
 
     pub(crate) fn has_cached_global_scan(&self) -> bool {
@@ -2457,6 +2577,23 @@ impl InventoryView {
         } else {
             None
         };
+        if let Some(review) = self.cleanup_leftover_review.take() {
+            self.cleanup_leftover_origin_inline = false;
+            if Self::should_retain_review(&review.view, &review.cleanup, cx) {
+                self.detach_review(
+                    review.view,
+                    review.app_name,
+                    review.reboot_required,
+                    review.rescan,
+                    review.freshness,
+                    review.cleanup,
+                    cx,
+                );
+            } else {
+                self.detached_review
+                    .take_if(|detached| detached.rescan.same_target(&review.rescan));
+            }
+        }
         if matches!(self.modal, Some(Modal::Leftovers { .. }))
             && let Some(Modal::Leftovers {
                 view,
@@ -2717,7 +2854,30 @@ impl InventoryView {
             Ok(session) => {
                 let rescan = LeftoverRescan::Target(app_name.clone());
                 self.store_leftover_session(&rescan, &session);
-                self.surface_or_store_scan_result(app_name, session, false, rescan, cx);
+                if self.page == InventoryPage::Cleanup {
+                    if session.preview().is_empty() {
+                        self.detached_review
+                            .take_if(|review| review.rescan.same_target(&rescan));
+                        self.cleanup_leftover_review = None;
+                        self.cleanup_leftover_origin_inline = false;
+                        self.tasks.show_outcome(TaskOutcome::new(
+                            NoticeTone::Info,
+                            strings.leftover_empty_title.clone(),
+                            strings.leftover_empty_body.clone(),
+                        ));
+                    } else {
+                        self.show_cleanup_leftover_inline(
+                            app_name,
+                            session,
+                            false,
+                            rescan,
+                            ReviewFreshness::Fresh,
+                            cx,
+                        );
+                    }
+                } else {
+                    self.surface_or_store_scan_result(app_name, session, false, rescan, cx);
+                }
             }
             Err(ScanActionError::Cancelled(phase)) => {
                 let phase = scan_phase_label(strings, phase);
@@ -2744,9 +2904,11 @@ impl InventoryView {
     }
 
     pub(crate) fn submit_global_scan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(session) = self.leftover_cache.global.clone() {
+        if self.cleanup_leftover_review.is_none()
+            && let Some(session) = self.leftover_cache.global.clone()
+        {
             let scope = self.locale.strings().scan_global_scope.clone();
-            self.show_leftover_preview(
+            self.show_cleanup_leftover_inline(
                 scope,
                 session,
                 false,
@@ -2754,8 +2916,6 @@ impl InventoryView {
                 ReviewFreshness::CachedOrStale,
                 cx,
             );
-            self.modal_focus.focus(window, cx);
-            cx.notify();
             return;
         }
         if self.tasks.active().is_some() {
@@ -2786,13 +2946,35 @@ impl InventoryView {
             Ok(session) => {
                 self.store_leftover_session(&LeftoverRescan::Global, &session);
                 let scope = strings.scan_global_scope.clone();
-                self.surface_or_store_scan_result(
-                    scope,
-                    session,
-                    false,
-                    LeftoverRescan::Global,
-                    cx,
-                );
+                if self.page == InventoryPage::Cleanup {
+                    if session.preview().is_empty() {
+                        self.detached_review
+                            .take_if(|review| review.rescan.same_target(&LeftoverRescan::Global));
+                        self.cleanup_leftover_review = None;
+                        self.tasks.show_outcome(TaskOutcome::new(
+                            NoticeTone::Info,
+                            strings.leftover_empty_title.clone(),
+                            strings.leftover_empty_body.clone(),
+                        ));
+                    } else {
+                        self.show_cleanup_leftover_inline(
+                            scope,
+                            session,
+                            false,
+                            LeftoverRescan::Global,
+                            ReviewFreshness::Fresh,
+                            cx,
+                        );
+                    }
+                } else {
+                    self.surface_or_store_scan_result(
+                        scope,
+                        session,
+                        false,
+                        LeftoverRescan::Global,
+                        cx,
+                    );
+                }
             }
             Err(ScanActionError::Cancelled(phase)) => {
                 let phase = scan_phase_label(strings, phase);
@@ -2920,6 +3102,62 @@ impl InventoryView {
         });
     }
 
+    fn show_cleanup_leftover_inline(
+        &mut self,
+        app_name: String,
+        session: LeftoverPreviewSession,
+        reboot_required: bool,
+        rescan: LeftoverRescan,
+        freshness: ReviewFreshness,
+        cx: &mut Context<Self>,
+    ) {
+        if session.preview().is_empty() {
+            self.cleanup_leftover_review = None;
+            return;
+        }
+        let view = self.review_entity(session, &rescan, cx);
+        self.modal = None;
+        self.cleanup_leftover_review = Some(CleanupLeftoverReview {
+            view,
+            app_name,
+            reboot_required,
+            rescan,
+            freshness,
+            cleanup: CleanupState::Idle,
+        });
+        self.apply_cleanup_section(CleanupSection::Leftovers, cx);
+        cx.notify();
+    }
+
+    fn restore_inline_cleanup_review(
+        &mut self,
+        view: Entity<LeftoverPreviewView>,
+        app_name: String,
+        reboot_required: bool,
+        rescan: LeftoverRescan,
+        freshness: ReviewFreshness,
+        cleanup: CleanupState,
+    ) -> bool {
+        if self.page != InventoryPage::Cleanup {
+            return false;
+        }
+        let view_id = view.entity_id();
+        self.detached_review
+            .take_if(|detached| detached.view.entity_id() == view_id);
+        self.cleanup_leftover_review = Some(CleanupLeftoverReview {
+            view,
+            app_name,
+            reboot_required,
+            rescan,
+            freshness,
+            cleanup,
+        });
+        self.cleanup_leftover_origin_inline = false;
+        self.cleanup_section = CleanupSection::Leftovers;
+        self.cleanup_motion = None;
+        true
+    }
+
     fn review_entity(
         &mut self,
         session: LeftoverPreviewSession,
@@ -2942,8 +3180,12 @@ impl InventoryView {
                 review.view
             }
             None => {
-                let view =
-                    cx.new(|_| LeftoverPreviewView::from_session(session, locale).embedded());
+                let owner = cx.entity().downgrade();
+                let view = cx.new(|_| {
+                    LeftoverPreviewView::from_session(session, locale)
+                        .embedded()
+                        .with_cleanup_owner(owner)
+                });
                 let subscription = cx.observe(&view, |_, _, cx| cx.notify());
                 self._subscriptions.push(subscription);
                 view
@@ -3215,14 +3457,29 @@ impl InventoryView {
                 rescan,
                 freshness,
                 ..
-            } => Some(Modal::Leftovers {
-                view,
-                app_name,
-                reboot_required,
-                rescan,
-                freshness,
-                cleanup: CleanupState::Idle,
-            }),
+            } => {
+                if self.cleanup_leftover_origin_inline
+                    && self.restore_inline_cleanup_review(
+                        view.clone(),
+                        app_name.clone(),
+                        reboot_required,
+                        rescan.clone(),
+                        freshness,
+                        CleanupState::Idle,
+                    )
+                {
+                    None
+                } else {
+                    Some(Modal::Leftovers {
+                        view,
+                        app_name,
+                        reboot_required,
+                        rescan,
+                        freshness,
+                        cleanup: CleanupState::Idle,
+                    })
+                }
+            }
             Modal::RestoreConfirm {
                 origin: RestoreOrigin::Backups,
                 ..
@@ -3511,7 +3768,34 @@ impl InventoryView {
         let strings = self.locale.strings();
         match scan {
             Ok(session) => {
-                self.surface_or_store_scan_result(app_name, session, reboot_required, rescan, cx);
+                if self.page == InventoryPage::Cleanup {
+                    if session.preview().is_empty() {
+                        self.cleanup_leftover_review = None;
+                        self.cleanup_leftover_origin_inline = false;
+                        self.tasks.show_outcome(TaskOutcome::new(
+                            NoticeTone::Info,
+                            strings.leftover_empty_title.clone(),
+                            strings.leftover_empty_body.clone(),
+                        ));
+                    } else {
+                        self.show_cleanup_leftover_inline(
+                            app_name,
+                            session,
+                            reboot_required,
+                            rescan,
+                            ReviewFreshness::Fresh,
+                            cx,
+                        );
+                    }
+                } else {
+                    self.surface_or_store_scan_result(
+                        app_name,
+                        session,
+                        reboot_required,
+                        rescan,
+                        cx,
+                    );
+                }
             }
             Err(ScanActionError::Cancelled(phase)) => {
                 let phase = scan_phase_label(strings, phase);
@@ -3533,6 +3817,168 @@ impl InventoryView {
                     strings.uninstall_scan_failed_title.clone(),
                     body,
                 ));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn dismiss_cleanup_inline_review(&mut self, cx: &mut Context<Self>) {
+        if self.tasks.active().is_some() {
+            return;
+        }
+        let Some(review) = self.cleanup_leftover_review.take() else {
+            return;
+        };
+        self.cleanup_leftover_origin_inline = false;
+        if Self::should_retain_review(&review.view, &review.cleanup, cx) {
+            self.detach_review(
+                review.view,
+                review.app_name,
+                review.reboot_required,
+                review.rescan,
+                review.freshness,
+                review.cleanup,
+                cx,
+            );
+        } else {
+            self.detached_review
+                .take_if(|detached| detached.rescan.same_target(&review.rescan));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn request_inline_leftover_rescan(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tasks.active().is_some() {
+            return;
+        }
+        let Some(review) = self.cleanup_leftover_review.take() else {
+            return;
+        };
+        let CleanupLeftoverReview {
+            view,
+            app_name,
+            reboot_required,
+            rescan,
+            freshness,
+            cleanup,
+        } = review;
+        self.cleanup_leftover_origin_inline = self.page == InventoryPage::Cleanup;
+        let previous = view.clone();
+        self.detach_review(
+            view,
+            app_name.clone(),
+            reboot_required,
+            rescan.clone(),
+            freshness,
+            cleanup,
+            cx,
+        );
+        let strings = self.locale.strings();
+        let title = strings.leftover_refreshing_title.clone();
+        let actions = self.actions.clone();
+        let scan_rescan = rescan.clone();
+        self.spawn_scan_flow(
+            title,
+            false,
+            cx,
+            move |cancel, progress| scan_for_rescan(actions, &scan_rescan, cancel, progress),
+            move |view_state, result, cx| {
+                view_state.finish_inline_leftover_rescan(
+                    result,
+                    previous,
+                    app_name,
+                    reboot_required,
+                    rescan,
+                    freshness,
+                    cx,
+                );
+            },
+        );
+        self.task_focus.focus(window, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_inline_leftover_rescan(
+        &mut self,
+        result: Result<LeftoverPreviewSession, ScanActionError>,
+        previous: Entity<LeftoverPreviewView>,
+        app_name: String,
+        reboot_required: bool,
+        rescan: LeftoverRescan,
+        previous_freshness: ReviewFreshness,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.cleanup_leftover_origin_inline || self.page != InventoryPage::Cleanup {
+            self.cleanup_leftover_origin_inline = false;
+            self.finish_leftover_rescan(
+                result,
+                previous,
+                app_name,
+                reboot_required,
+                rescan,
+                previous_freshness,
+                cx,
+            );
+            return;
+        }
+        let strings = self.locale.strings();
+        match result {
+            Ok(mut fresh) => {
+                self.store_leftover_session(&rescan, &fresh);
+                let previous_session = previous.read(cx).session().clone();
+                fresh.preserve_selection_from(&previous_session);
+                let nothing_left = fresh.preview().is_empty();
+                previous.update(cx, |view, cx| view.replace_session(fresh, cx));
+                if nothing_left {
+                    self.detached_review
+                        .take_if(|review| review.rescan.same_target(&rescan));
+                    self.cleanup_leftover_review = None;
+                    self.cleanup_leftover_origin_inline = false;
+                    self.tasks.show_outcome(TaskOutcome::new(
+                        NoticeTone::Info,
+                        strings.leftover_empty_title.clone(),
+                        strings.leftover_empty_body.clone(),
+                    ));
+                } else {
+                    let restored = self.restore_inline_cleanup_review(
+                        previous,
+                        app_name,
+                        reboot_required,
+                        rescan,
+                        ReviewFreshness::Fresh,
+                        CleanupState::Idle,
+                    );
+                    debug_assert!(restored);
+                    self.modal = None;
+                }
+            }
+            Err(ScanActionError::Cancelled(phase)) => {
+                let restored = self.restore_inline_cleanup_review(
+                    previous,
+                    app_name,
+                    reboot_required,
+                    rescan,
+                    previous_freshness,
+                    CleanupState::ScanCancelled(phase),
+                );
+                debug_assert!(restored);
+                self.modal = None;
+            }
+            Err(ScanActionError::Failed(error)) => {
+                let restored = self.restore_inline_cleanup_review(
+                    previous,
+                    app_name,
+                    reboot_required,
+                    rescan,
+                    previous_freshness,
+                    CleanupState::RefreshFailed(error),
+                );
+                debug_assert!(restored);
+                self.modal = None;
             }
         }
         cx.notify();
@@ -3717,6 +4163,63 @@ impl InventoryView {
         cx.notify();
     }
 
+    pub(crate) fn request_leftover_cleanup_for(
+        &mut self,
+        view: Entity<LeftoverPreviewView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tasks.active().is_some() {
+            return;
+        }
+        let from_inline = self
+            .cleanup_leftover_review
+            .as_ref()
+            .is_some_and(|review| review.view.entity_id() == view.entity_id());
+        let metadata = self
+            .cleanup_leftover_review
+            .as_ref()
+            .filter(|_| from_inline)
+            .map(|review| {
+                (
+                    review.app_name.clone(),
+                    review.reboot_required,
+                    review.rescan.clone(),
+                    review.freshness,
+                )
+            })
+            .or_else(|| match &self.modal {
+                Some(Modal::Leftovers {
+                    view: open,
+                    app_name,
+                    reboot_required,
+                    rescan,
+                    freshness,
+                    ..
+                }) if open.entity_id() == view.entity_id() => Some((
+                    app_name.clone(),
+                    *reboot_required,
+                    rescan.clone(),
+                    *freshness,
+                )),
+                _ => None,
+            });
+        let Some((app_name, reboot_required, rescan, freshness)) = metadata else {
+            return;
+        };
+        self.cleanup_leftover_origin_inline = from_inline;
+        self.cleanup_leftover_review = None;
+        self.modal = Some(Modal::Leftovers {
+            view,
+            app_name,
+            reboot_required,
+            rescan,
+            freshness,
+            cleanup: CleanupState::Idle,
+        });
+        self.request_cleanup(window, cx);
+    }
+
     fn request_cleanup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.tasks.active().is_some() {
             return;
@@ -3801,6 +4304,7 @@ impl InventoryView {
     ) {
         let strings = self.locale.strings();
         let surface = self.review_is_open(&previous) || self.can_surface_review();
+        let origin_inline = self.cleanup_leftover_origin_inline;
         match result {
             Ok(mut fresh) => {
                 self.store_leftover_session(&rescan, &fresh);
@@ -3819,42 +4323,65 @@ impl InventoryView {
                 previous.update(cx, |view, cx| view.replace_session(fresh, cx));
                 if nothing_left {
                     self.detached_review = None;
+                    self.cleanup_leftover_review = None;
+                    self.cleanup_leftover_origin_inline = false;
                     self.tasks.show_outcome(TaskOutcome::new(
                         NoticeTone::Info,
                         strings.leftover_cleanup_nothing_title.clone(),
                         strings.leftover_cleanup_nothing_body.clone(),
                     ));
-                } else if surface {
-                    if selected_count == 0 {
-                        self.modal = Some(Modal::Leftovers {
-                            view: previous,
-                            app_name,
-                            reboot_required,
-                            rescan,
-                            freshness: next_freshness,
-                            cleanup: CleanupState::Idle,
-                        });
-                    } else {
-                        let mode = self.default_cleanup_mode();
-                        self.modal = Some(Modal::CleanupConfirm {
-                            view: previous,
-                            app_name,
-                            reboot_required,
-                            rescan,
-                            freshness: next_freshness,
-                            mode,
-                        });
-                    }
-                } else {
-                    self.detach_review(
+                } else if selected_count > 0 && (origin_inline || surface) {
+                    let mode = self.default_cleanup_mode();
+                    self.modal = Some(Modal::CleanupConfirm {
+                        view: previous,
+                        app_name,
+                        reboot_required,
+                        rescan,
+                        freshness: next_freshness,
+                        mode,
+                    });
+                } else if origin_inline && self.page == InventoryPage::Cleanup {
+                    let restored = self.restore_inline_cleanup_review(
                         previous,
                         app_name,
                         reboot_required,
                         rescan,
                         next_freshness,
                         CleanupState::Idle,
-                        cx,
                     );
+                    debug_assert!(restored);
+                    self.modal = None;
+                } else if surface {
+                    self.modal = Some(Modal::Leftovers {
+                        view: previous,
+                        app_name,
+                        reboot_required,
+                        rescan,
+                        freshness: next_freshness,
+                        cleanup: CleanupState::Idle,
+                    });
+                } else {
+                    let restored = origin_inline
+                        && self.restore_inline_cleanup_review(
+                            previous.clone(),
+                            app_name.clone(),
+                            reboot_required,
+                            rescan.clone(),
+                            next_freshness,
+                            CleanupState::Idle,
+                        );
+                    if !restored {
+                        self.cleanup_leftover_origin_inline = false;
+                        self.detach_review(
+                            previous,
+                            app_name,
+                            reboot_required,
+                            rescan,
+                            next_freshness,
+                            CleanupState::Idle,
+                            cx,
+                        );
+                    }
                     if selected_count == 0 {
                         self.tasks.show_outcome(
                             TaskOutcome::new(
@@ -3881,7 +4408,18 @@ impl InventoryView {
                 let phase = scan_phase_label(strings, phase);
                 let body =
                     Strings::fill(&strings.scan_cancelled_previous_alert, &[("phase", &phase)]);
-                if surface {
+                if origin_inline
+                    && self.restore_inline_cleanup_review(
+                        previous.clone(),
+                        app_name.clone(),
+                        reboot_required,
+                        rescan.clone(),
+                        ReviewFreshness::CachedOrStale,
+                        cleanup.clone(),
+                    )
+                {
+                    self.modal = None;
+                } else if surface {
                     self.modal = Some(Modal::Leftovers {
                         view: previous,
                         app_name,
@@ -3914,7 +4452,18 @@ impl InventoryView {
                 let cleanup = CleanupState::RescanFailed(error.clone());
                 let body =
                     Strings::fill(&strings.leftover_rescan_failed_alert, &[("detail", &error)]);
-                if surface {
+                if origin_inline
+                    && self.restore_inline_cleanup_review(
+                        previous.clone(),
+                        app_name.clone(),
+                        reboot_required,
+                        rescan.clone(),
+                        ReviewFreshness::CachedOrStale,
+                        cleanup.clone(),
+                    )
+                {
+                    self.modal = None;
+                } else if surface {
                     self.modal = Some(Modal::Leftovers {
                         view: previous,
                         app_name,
@@ -3959,14 +4508,27 @@ impl InventoryView {
         else {
             return;
         };
-        self.modal = Some(Modal::Leftovers {
-            view,
-            app_name,
-            reboot_required,
-            rescan,
-            freshness,
-            cleanup: CleanupState::Idle,
-        });
+        if self.cleanup_leftover_origin_inline
+            && self.restore_inline_cleanup_review(
+                view.clone(),
+                app_name.clone(),
+                reboot_required,
+                rescan.clone(),
+                freshness,
+                CleanupState::Idle,
+            )
+        {
+            self.modal = None;
+        } else {
+            self.modal = Some(Modal::Leftovers {
+                view,
+                app_name,
+                reboot_required,
+                rescan,
+                freshness,
+                cleanup: CleanupState::Idle,
+            });
+        }
         cx.notify();
     }
 
@@ -4191,15 +4753,27 @@ impl InventoryView {
             }
             Ok(CleanupOutcome::Cancelled(cancellation)) => {
                 let cleanup = CleanupState::Cancelled(cancellation);
-                self.detach_review(
-                    leftovers,
-                    app_name,
-                    reboot_required,
-                    rescan,
-                    ReviewFreshness::CachedOrStale,
-                    cleanup,
-                    cx,
-                );
+                let restored = self.cleanup_leftover_origin_inline
+                    && self.restore_inline_cleanup_review(
+                        leftovers.clone(),
+                        app_name.clone(),
+                        reboot_required,
+                        rescan.clone(),
+                        ReviewFreshness::CachedOrStale,
+                        cleanup.clone(),
+                    );
+                if !restored {
+                    self.cleanup_leftover_origin_inline = false;
+                    self.detach_review(
+                        leftovers,
+                        app_name,
+                        reboot_required,
+                        rescan,
+                        ReviewFreshness::CachedOrStale,
+                        cleanup,
+                        cx,
+                    );
+                }
                 let tone =
                     if cancellation.mode == CleanupMode::Permanent || !cancellation.rolled_back {
                         NoticeTone::Warning
@@ -4225,15 +4799,27 @@ impl InventoryView {
             }
             Err(error) => {
                 let body = Strings::fill(&strings.leftover_cleanup_error, &[("detail", &error)]);
-                self.detach_review(
-                    leftovers,
-                    app_name,
-                    reboot_required,
-                    rescan,
-                    ReviewFreshness::CachedOrStale,
-                    CleanupState::Failed(error),
-                    cx,
-                );
+                let restored = self.cleanup_leftover_origin_inline
+                    && self.restore_inline_cleanup_review(
+                        leftovers.clone(),
+                        app_name.clone(),
+                        reboot_required,
+                        rescan.clone(),
+                        ReviewFreshness::CachedOrStale,
+                        CleanupState::Failed(error.clone()),
+                    );
+                if !restored {
+                    self.cleanup_leftover_origin_inline = false;
+                    self.detach_review(
+                        leftovers,
+                        app_name,
+                        reboot_required,
+                        rescan,
+                        ReviewFreshness::CachedOrStale,
+                        CleanupState::Failed(error),
+                        cx,
+                    );
+                }
                 let mut outcome = TaskOutcome::new(
                     NoticeTone::Error,
                     strings.leftover_cleanup_failed_title.clone(),
@@ -4833,6 +5419,20 @@ impl InventoryView {
             .key_context("UnisInventory")
             .test_support()
             .relative()
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Back),
+                cx.listener(|this, _, window, cx| {
+                    this.navigate_history(NavigationDirection::Back, window, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Forward),
+                cx.listener(|this, _, window, cx| {
+                    this.navigate_history(NavigationDirection::Forward, window, cx);
+                    cx.stop_propagation();
+                }),
+            )
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.handle_external_drop(paths.paths(), window, cx);
             }))
@@ -4932,7 +5532,7 @@ impl InventoryView {
         let content = match self.page {
             InventoryPage::Settings => self.render_settings_page(strings, window, cx),
             InventoryPage::History => self.render_history_page(strings, cx),
-            InventoryPage::Cleanup => self.render_cleanup_page(strings, cx),
+            InventoryPage::Cleanup => self.render_cleanup_page(strings, window, cx),
             _ => self.render_content(strings, window, cx),
         };
         let spec = theme::motion_spec(theme::effective_motion(cx));
@@ -5781,6 +6381,10 @@ impl InventoryView {
                     cx,
                 ),
             ),
+            Modal::BrokenRefCleanupConfirm { candidates, backup } => (
+                px(560.),
+                self.render_broken_ref_cleanup_confirm(candidates, *backup, strings, &tokens, cx),
+            ),
             Modal::Backups { error } => (
                 px(760.),
                 self.render_backups_modal(error.as_deref(), strings, &tokens, cx),
@@ -5904,6 +6508,21 @@ impl InventoryView {
         if opacity < 1.0 {
             backdrop = backdrop.opacity(opacity);
         }
+        backdrop = backdrop
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Back),
+                cx.listener(|this, _, window, cx| {
+                    this.navigate_history(NavigationDirection::Back, window, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Forward),
+                cx.listener(|this, _, window, cx| {
+                    this.navigate_history(NavigationDirection::Forward, window, cx);
+                    cx.stop_propagation();
+                }),
+            );
         Some(backdrop.into_any_element())
     }
 
@@ -7421,19 +8040,15 @@ impl InventoryView {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn render_leftovers_modal(
+    pub(crate) fn render_leftover_alerts(
         &self,
-        view: &Entity<LeftoverPreviewView>,
         app_name: &str,
         reboot_required: bool,
         rescan: &LeftoverRescan,
         cleanup: &CleanupState,
         strings: &'static Strings,
         tokens: &theme::Tokens,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let summary = view.read(cx).summary();
+    ) -> Vec<AnyElement> {
         let mut alerts = Vec::new();
         if matches!(rescan, LeftoverRescan::Global) {
             alerts.push(
@@ -7704,6 +8319,30 @@ impl InventoryView {
                     .into_any_element(),
             );
         }
+        alerts
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_leftovers_modal(
+        &self,
+        view: &Entity<LeftoverPreviewView>,
+        app_name: &str,
+        reboot_required: bool,
+        rescan: &LeftoverRescan,
+        cleanup: &CleanupState,
+        strings: &'static Strings,
+        tokens: &theme::Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let summary = view.read(cx).summary();
+        let alerts = self.render_leftover_alerts(
+            app_name,
+            reboot_required,
+            rescan,
+            cleanup,
+            strings,
+            tokens,
+        );
         let footer = h_flex()
             .gap(metrics::SPACE_2)
             .child(
@@ -7988,6 +8627,139 @@ impl InventoryView {
             true,
             strings.close.clone(),
             self.scroll_body(body.into_any_element(), tokens),
+            footer,
+            cx,
+        )
+    }
+
+    fn render_broken_ref_cleanup_confirm(
+        &self,
+        candidates: &[BrokenRefCandidate],
+        backup: bool,
+        strings: &'static Strings,
+        tokens: &theme::Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let count = candidates.len().to_string();
+        let body_text = Strings::fill(
+            if backup {
+                &strings.cleanup_broken_confirm_backup_body
+            } else {
+                &strings.cleanup_broken_confirm_permanent_body
+            },
+            &[("count", &count)],
+        );
+        let body = v_flex()
+            .id("broken-ref-cleanup-confirm-body")
+            .test_support()
+            .w_full()
+            .gap(metrics::SPACE_3)
+            .child(
+                div()
+                    .text_size(metrics::FONT_MD)
+                    .text_color(tokens.text)
+                    .child(body_text),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap(metrics::SPACE_2)
+                    .rounded(metrics::RADIUS_MD)
+                    .border_1()
+                    .border_color(tokens.border)
+                    .bg(tokens.muted)
+                    .p(metrics::SPACE_3)
+                    .children(candidates.iter().take(5).map(|item| {
+                        h_flex()
+                            .w_full()
+                            .items_start()
+                            .gap(metrics::SPACE_2)
+                            .child(pill(
+                                broken_kind_label(item.kind, strings),
+                                tokens.warning_subtle,
+                                tokens.warning,
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(metrics::FONT_SM)
+                                    .text_color(tokens.text)
+                                    .line_clamp(2)
+                                    .child(item.target_path.clone()),
+                            )
+                    }))
+                    .when(candidates.len() > 5, |this| {
+                        this.child(
+                            div()
+                                .text_size(metrics::FONT_XS)
+                                .text_color(tokens.text_muted)
+                                .child(Strings::fill(
+                                    &strings.cleanup_broken_more,
+                                    &[("count", &(candidates.len() - 5).to_string())],
+                                )),
+                        )
+                    }),
+            )
+            .child(
+                Checkbox::new("broken-ref-cleanup-backup")
+                    .checked(backup)
+                    .label(strings.cleanup_broken_backup_option.clone())
+                    .on_click(cx.listener(|this, checked, _window, cx| {
+                        this.set_broken_ref_backup(*checked, cx);
+                    })),
+            )
+            .when(!backup, |this| {
+                this.child(notice_panel(
+                    NoticeTone::Warning,
+                    strings.cleanup_broken_permanent_warning_title.clone(),
+                    strings.cleanup_broken_permanent_warning.clone(),
+                    tokens,
+                ))
+            });
+
+        let footer = h_flex()
+            .gap(metrics::SPACE_2)
+            .child(
+                action_button(
+                    "broken-ref-cleanup-cancel",
+                    strings.close.clone(),
+                    ActionTone::Secondary,
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx))),
+            )
+            .child(
+                action_button(
+                    "broken-ref-cleanup-confirm",
+                    if backup {
+                        strings.cleanup_broken_confirm_backup_action.clone()
+                    } else {
+                        strings.cleanup_broken_confirm_permanent_action.clone()
+                    },
+                    if backup {
+                        ActionTone::Warning
+                    } else {
+                        ActionTone::Danger
+                    },
+                )
+                .on_click(
+                    cx.listener(|this, _, window, cx| this.confirm_broken_ref_cleanup(window, cx)),
+                ),
+            )
+            .into_any_element();
+
+        modal_frame(
+            strings.cleanup_broken_confirm_title.clone(),
+            IconName::TriangleAlert,
+            if backup {
+                tokens.warning
+            } else {
+                tokens.danger
+            },
+            tokens,
+            false,
+            strings.close.clone(),
+            body.into_any_element(),
             footer,
             cx,
         )
@@ -8726,6 +9498,20 @@ impl InventoryView {
         } else {
             review.freshness
         };
+        if self.page == InventoryPage::Cleanup
+            && self.restore_inline_cleanup_review(
+                review.view.clone(),
+                review.app_name.clone(),
+                review.reboot_required,
+                review.rescan.clone(),
+                freshness,
+                review.cleanup.clone(),
+            )
+        {
+            self.modal = None;
+            cx.notify();
+            return;
+        }
         self.modal = Some(Modal::Leftovers {
             view: review.view,
             app_name: review.app_name,

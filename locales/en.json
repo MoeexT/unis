@@ -20,6 +20,7 @@
   "scan_global_hint": "Checks allowed install folders, app data folders, and uninstall registry keys, then matches leftover files, shortcuts, registry entries, services, startup entries, file associations, COM registrations, and scheduled tasks. Every result requires confirmation and is unselected by default.",
   "scan_global_cached_hint": "The last scan from this session is retained. Open it directly; cleanup will still rescan before making changes.",
   "scan_global_action": "Scan this PC",
+  "scan_global_rescan": "Rescan this PC",
   "scan_global_view_cached": "View last results",
   "scan_global_scope": "This PC",
   "scan_global_running_title": "Scanning this PC for leftovers…",
@@ -261,6 +262,8 @@
   "receipt_vendor_irreversible": "Changes made by the vendor uninstaller are not rolled back by unis.",
   "close": "Close",
   "leftover_cleanup_action": "Clean selected",
+  "leftover_cleanup_action_count": "Clean selected ({count})",
+  "leftover_cleanup_single": "Clean this item",
   "leftover_cleanup_done": "Done",
   "leftover_cleaning": "Backing up and cleaning…",
   "leftover_cleanup_error": "Could not clean the selected leftovers: {detail}",
@@ -823,8 +826,12 @@
   ,"settings_portable_remove": "Remove"
   ,"cleanup_title": "Cleanup"
   ,"cleanup_intro": "Scan for leftovers from uninstalled apps, inspect references to files that no longer exist, and see which apps reference shared runtimes."
+  ,"cleanup_leftovers_idle_title": "No leftover results yet"
+  ,"cleanup_leftovers_idle_body": "Scan this PC, or enter a complete app name for an exact scan. Results appear here and require review before cleanup."
   ,"cleanup_broken_title": "Broken references"
   ,"cleanup_broken_hint": "Find entries in your user PATH, context-menu commands, URL protocol handlers, and optionally Windows Firewall rules that point to files that no longer exist."
+  ,"cleanup_broken_idle_title": "No broken-reference scan yet"
+  ,"cleanup_broken_idle_body": "Scan your user PATH, context-menu commands, URL protocols, and optional Windows Firewall rules. Results appear here for review before cleanup."
   ,"cleanup_broken_scan": "Scan"
   ,"cleanup_broken_rescan": "Scan again"
   ,"cleanup_broken_scanning": "Scanning…"
@@ -843,7 +850,35 @@
   ,"cleanup_broken_open_registry": "Open registry location"
   ,"cleanup_broken_copy_path": "Copy path"
   ,"cleanup_broken_skipped_title": "Skipped (offline or removable)"
-  ,"cleanup_broken_readonly_note": "These entries must be removed manually: open the registry location, confirm the target is no longer needed, then delete it. unis does not modify them."
+  ,"cleanup_broken_readonly_note": "Select individual items or clean them in batches. Cleanup asks for confirmation and saves a backup snapshot by default. Firewall rules require administrator privileges, so unis requests one-time elevation when needed."
+  ,"cleanup_broken_stale_title": "Scan settings changed"
+  ,"cleanup_broken_stale_body": "These are results from the previous scan. Scan again to update them using the new settings."
+  ,"cleanup_broken_selected": "Selected: {count}"
+  ,"cleanup_broken_cleanup_action": "Clean selected"
+  ,"cleanup_broken_cleanup_action_count": "Clean selected ({count})"
+  ,"cleanup_broken_select_all": "Select all cleanable items"
+  ,"cleanup_broken_clear_selection": "Clear selection"
+  ,"cleanup_broken_select_label": "Select for cleanup: {target}"
+  ,"cleanup_broken_delete_item": "Clean this item"
+  ,"cleanup_broken_confirm_title": "Confirm broken-reference cleanup"
+  ,"cleanup_broken_confirm_backup_body": "A pre-cleanup snapshot of the {count} selected items will be saved to quarantine before their references are removed."
+  ,"cleanup_broken_confirm_permanent_body": "The {count} selected broken references will be removed without a backup. This action cannot be undone."
+  ,"cleanup_broken_more": "{count} more"
+  ,"cleanup_broken_backup_option": "Save a backup snapshot before cleanup (recommended)"
+  ,"cleanup_broken_permanent_warning_title": "Backup disabled"
+  ,"cleanup_broken_permanent_warning": "These references cannot be restored with unis backup after removal."
+  ,"cleanup_broken_confirm_backup_action": "Back up and clean"
+  ,"cleanup_broken_confirm_permanent_action": "Clean without backup"
+  ,"cleanup_broken_cleaning_title": "Cleaning broken references…"
+  ,"cleanup_broken_permanent_cleaning_title": "Permanently removing broken references…"
+  ,"cleanup_broken_cleaning_body": "Backing up and cleaning {count} broken references."
+  ,"cleanup_broken_permanent_cleaning_body": "Permanently removing {count} broken references."
+  ,"cleanup_broken_cleaned_title": "Broken references cleaned"
+  ,"cleanup_broken_permanent_cleaned_title": "Broken references permanently removed"
+  ,"cleanup_broken_cleaned_body": "Cleaned {removed}; skipped {skipped}. Backup ID: {backup}."
+  ,"cleanup_broken_permanent_cleaned_body": "Permanently removed {removed}; skipped {skipped}."
+  ,"cleanup_broken_cleanup_error": "Could not clean broken references: {detail}"
+  ,"cleanup_broken_cleanup_failed_title": "Could not clean broken references"
   ,"cleanup_runtimes_title": "Shared runtimes"
   ,"cleanup_runtimes_hint": "Statically reads executable import tables and .runtimeconfig.json in installed app folders to show which apps reference VC++, .NET, and Java runtimes."
   ,"cleanup_runtimes_scan": "Analyze"
@@ -852,6 +887,8 @@
   ,"cleanup_runtimes_summary": "Shared runtimes analyzed: {total}. Referenced by scanned apps: {referenced}. No static reference found: {unreferenced}."
   ,"cleanup_runtimes_empty": "No common shared runtimes (VC++ / .NET / Java) were detected in the installed apps."
   ,"cleanup_runtimes_waiting": "Waiting for the installed-app list to finish loading…"
+  ,"cleanup_runtimes_idle_title": "No runtime analysis yet"
+  ,"cleanup_runtimes_idle_body": "Analyze executables and configuration files in installed app folders. Results are advisory and never clean runtimes automatically."
   ,"cleanup_runtimes_status_referenced": "Referenced"
   ,"cleanup_runtimes_status_unreferenced": "No static reference found"
   ,"cleanup_runtimes_referenced_by": "Referenced by scanned apps: {count}. {apps}"

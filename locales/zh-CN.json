@@ -20,6 +20,7 @@
   "scan_global_hint": "检查允许的程序安装目录、应用数据目录和卸载注册表项，并查找匹配的文件、快捷方式、注册表项、服务、启动项、文件关联、COM 注册和计划任务。所有结果均须确认，默认不选中。",
   "scan_global_cached_hint": "本次运行已保留上次扫描结果，可直接查看；清理前仍会重新扫描。",
   "scan_global_action": "扫描本机",
+  "scan_global_rescan": "重新扫描本机",
   "scan_global_view_cached": "查看上次结果",
   "scan_global_scope": "本机",
   "scan_global_running_title": "正在扫描本机残留…",
@@ -261,6 +262,8 @@
   "receipt_vendor_irreversible": "应用卸载程序所做的更改不会由 unis 回滚。",
   "close": "关闭",
   "leftover_cleanup_action": "清理所选",
+  "leftover_cleanup_action_count": "清理所选（{count}）",
+  "leftover_cleanup_single": "清理此项",
   "leftover_cleanup_done": "完成",
   "leftover_cleaning": "正在备份并清理…",
   "leftover_cleanup_error": "无法清理所选残留：{detail}",
@@ -823,8 +826,12 @@
   ,"settings_portable_remove": "移除"
   ,"cleanup_title": "清理"
   ,"cleanup_intro": "扫描已卸载软件遗留的内容，检查指向不存在文件的引用，并查看共享运行库的引用情况。"
+  ,"cleanup_leftovers_idle_title": "尚未扫描残留"
+  ,"cleanup_leftovers_idle_body": "可以扫描本机，也可以输入完整的程序名称进行精确扫描。结果会显示在这里，并在清理前逐项确认。"
   ,"cleanup_broken_title": "失效引用"
   ,"cleanup_broken_hint": "查找当前用户 PATH、右键菜单命令、URL 协议处理程序及可选的 Windows 防火墙规则中，指向不存在文件的条目。"
+  ,"cleanup_broken_idle_title": "尚未扫描失效引用"
+  ,"cleanup_broken_idle_body": "扫描当前用户 PATH、右键菜单命令、URL 协议及可选的 Windows 防火墙规则，结果会显示在这里供清理前确认。"
   ,"cleanup_broken_scan": "开始扫描"
   ,"cleanup_broken_rescan": "重新扫描"
   ,"cleanup_broken_scanning": "正在扫描…"
@@ -843,7 +850,35 @@
   ,"cleanup_broken_open_registry": "打开注册表位置"
   ,"cleanup_broken_copy_path": "复制路径"
   ,"cleanup_broken_skipped_title": "已跳过（离线或可移动卷）"
-  ,"cleanup_broken_readonly_note": "这些条目需手动清理：打开注册表位置，确认目标不再需要后再删除。unis 不会自动修改。"
+  ,"cleanup_broken_readonly_note": "可勾选单项或批量清理；清理前会要求确认，并默认保存备份快照。防火墙规则需要管理员权限，系统会按需请求一次提升。"
+  ,"cleanup_broken_stale_title": "扫描设置已更改"
+  ,"cleanup_broken_stale_body": "当前显示的是上次扫描结果；重新扫描后会按新设置更新。"
+  ,"cleanup_broken_selected": "已选择 {count} 项"
+  ,"cleanup_broken_cleanup_action": "清理所选"
+  ,"cleanup_broken_cleanup_action_count": "清理所选（{count}）"
+  ,"cleanup_broken_select_all": "全选可清理项"
+  ,"cleanup_broken_clear_selection": "清除选择"
+  ,"cleanup_broken_select_label": "选择清理 {target}"
+  ,"cleanup_broken_delete_item": "清理此项"
+  ,"cleanup_broken_confirm_title": "确认清理失效引用"
+  ,"cleanup_broken_confirm_backup_body": "将先保存所选 {count} 项的清理前快照到隔离区，再移除对应引用。"
+  ,"cleanup_broken_confirm_permanent_body": "将不保存备份，直接移除所选 {count} 项失效引用。此操作无法撤销。"
+  ,"cleanup_broken_more": "另有 {count} 项"
+  ,"cleanup_broken_backup_option": "清理前保存备份快照（推荐）"
+  ,"cleanup_broken_permanent_warning_title": "未启用备份"
+  ,"cleanup_broken_permanent_warning": "移除后无法通过 unis 的备份功能恢复这些引用。"
+  ,"cleanup_broken_confirm_backup_action": "备份并清理"
+  ,"cleanup_broken_confirm_permanent_action": "不备份并清理"
+  ,"cleanup_broken_cleaning_title": "正在清理失效引用…"
+  ,"cleanup_broken_permanent_cleaning_title": "正在永久移除失效引用…"
+  ,"cleanup_broken_cleaning_body": "正在备份并清理 {count} 项失效引用。"
+  ,"cleanup_broken_permanent_cleaning_body": "正在永久移除 {count} 项失效引用。"
+  ,"cleanup_broken_cleaned_title": "失效引用已清理"
+  ,"cleanup_broken_permanent_cleaned_title": "失效引用已永久移除"
+  ,"cleanup_broken_cleaned_body": "已清理 {removed} 项，跳过 {skipped} 项；备份编号：{backup}。"
+  ,"cleanup_broken_permanent_cleaned_body": "已永久移除 {removed} 项，跳过 {skipped} 项。"
+  ,"cleanup_broken_cleanup_error": "清理失效引用失败：{detail}"
+  ,"cleanup_broken_cleanup_failed_title": "无法清理失效引用"
   ,"cleanup_runtimes_title": "共享运行库"
   ,"cleanup_runtimes_hint": "静态读取已安装程序目录中的可执行文件导入表与 .runtimeconfig.json，查看 VC++、.NET 与 Java 运行库的引用情况。"
   ,"cleanup_runtimes_scan": "开始分析"
@@ -852,6 +887,8 @@
   ,"cleanup_runtimes_summary": "已分析 {total} 个共享运行库：{referenced} 个被已扫描程序引用，{unreferenced} 个未发现静态引用。"
   ,"cleanup_runtimes_empty": "当前已安装程序列表中未检测到常见共享运行库（VC++ / .NET / Java）。"
   ,"cleanup_runtimes_waiting": "正在等待已安装程序列表加载完成…"
+  ,"cleanup_runtimes_idle_title": "尚未分析共享运行库"
+  ,"cleanup_runtimes_idle_body": "分析已安装程序目录中的可执行文件和配置文件；结果仅作参考，不会自动清理任何运行库。"
   ,"cleanup_runtimes_status_referenced": "有引用"
   ,"cleanup_runtimes_status_unreferenced": "未发现静态引用"
   ,"cleanup_runtimes_referenced_by": "被 {count} 个已扫描程序引用：{apps}"

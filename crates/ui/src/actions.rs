@@ -10,10 +10,11 @@ use unis_app::{
     LeftoverSnapshotSession, RestorePlan, RestoreReport, UninstallObserver, WindowPickerCopy,
 };
 use unis_core::{
-    AppEnrichment, BackupSummary, BrokenRefSweepReport, DiagnosticLogLevel, ExportFormat,
-    ForceRemovalPlan, HighRiskSettings, InstalledApp, JobState, LeftoverTarget, OwnerObservation,
-    OwnerWindow, OwnershipLookup, RuntimeAdvisory, SlimmingPlan, UiSettings, UninstallMode,
-    UninstallPlan, UninstallReceipt, UninstallResult, UpdateCheckResult, UpdateSettings,
+    AppEnrichment, BackupSummary, BrokenRefCandidate, BrokenRefCleanupOutcome,
+    BrokenRefSweepReport, DiagnosticLogLevel, ExportFormat, ForceRemovalPlan, HighRiskSettings,
+    InstalledApp, JobState, LeftoverTarget, OwnerObservation, OwnerWindow, OwnershipLookup,
+    RuntimeAdvisory, SlimmingPlan, UiSettings, UninstallMode, UninstallPlan, UninstallReceipt,
+    UninstallResult, UpdateCheckResult, UpdateSettings,
 };
 
 const UNINSTALL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -303,6 +304,15 @@ pub trait AppActions: Send + Sync + 'static {
         BrokenRefSweepReport::default()
     }
 
+    /// Remove selected broken references after an optional quarantine backup.
+    fn clean_broken_refs(
+        &self,
+        _candidates: &[BrokenRefCandidate],
+        _backup: bool,
+    ) -> Result<BrokenRefCleanupOutcome, String> {
+        Err("broken-reference cleanup is unavailable".to_string())
+    }
+
     /// Analyze shared runtimes statically on demand.
     fn analyze_shared_runtimes(&self, _apps: &[InstalledApp]) -> Vec<RuntimeAdvisory> {
         Vec::new()
@@ -588,6 +598,14 @@ impl AppActions for SystemActions {
         skip_offline_drives: bool,
     ) -> BrokenRefSweepReport {
         unis_app::scan_broken_refs(include_firewall, skip_offline_drives)
+    }
+
+    fn clean_broken_refs(
+        &self,
+        candidates: &[BrokenRefCandidate],
+        backup: bool,
+    ) -> Result<BrokenRefCleanupOutcome, String> {
+        unis_app::clean_broken_refs(candidates, backup).map_err(|error| error.to_string())
     }
 
     fn analyze_shared_runtimes(&self, apps: &[InstalledApp]) -> Vec<RuntimeAdvisory> {

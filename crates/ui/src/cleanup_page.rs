@@ -1,116 +1,187 @@
-//! Cleanup page: leftover scanning, read-only broken-reference audit, and shared-runtime advisor.
+//! Cleanup page: leftover scanning, broken-reference cleanup, and shared-runtime advisor.
+
+use std::collections::BTreeSet;
+use std::rc::Rc;
+use std::time::Instant;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
     Disableable as _, Icon, Sizable as _,
     button::{Button, ButtonVariants as _},
+    checkbox::Checkbox,
     h_flex,
-    input::Input,
     switch::Switch,
-    v_flex,
+    v_flex, v_virtual_list,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use unis_core::{
-    BrokenRefCandidate, BrokenRefKind, BrokenRefSweepReport, EffectiveMotion, RuntimeAdvisory,
-    RuntimeAdvisoryStatus,
+    BrokenRefCandidate, BrokenRefCleanupOutcome, BrokenRefKind, BrokenRefSweepReport,
+    EffectiveMotion, RuntimeAdvisory, RuntimeAdvisoryStatus,
 };
 
-use crate::components::{ActionTone, action_button, loading_spinner, pill};
+use crate::components::{
+    ActionTone, action_button, icon_input, loading_spinner, notice_presentation, pill, state_view,
+};
 use crate::i18n::Strings;
 use crate::inventory::InventoryView;
 use crate::scroll_motion::{SmoothScroll, vertical_scrollbar_overlay};
+use crate::task::NoticeTone;
 use crate::theme::{self, metrics};
 
 const MAX_REFERENCING_APPS_SHOWN: usize = 6;
+const CLEANUP_RAIL_WIDTH: f32 = 184.;
+const SKIPPED_PANEL_HEADER_HEIGHT: f32 = 36.;
+const SKIPPED_PANEL_HEIGHT: f32 = 132.;
+const BROKEN_REF_ROW_HEIGHT: f32 = 96.;
+const RUNTIME_ROW_HEIGHT: f32 = 92.;
+const CLEANUP_SECTION_HEADER_PADDING_X: Pixels = metrics::SPACE_5;
+
+/// One of the three tools hosted by the Cleanup page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub(crate) enum CleanupSection {
+    #[default]
+    Leftovers,
+    BrokenReferences,
+    Runtimes,
+}
+
+/// One-shot motion for switching cleanup tools. Direction is `1.0` when moving
+/// down the rail and `-1.0` when moving back up.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CleanupSectionMotion {
+    pub(crate) started_at: Instant,
+    pub(crate) direction: f32,
+}
+
+impl CleanupSection {
+    const PRIMARY: [Self; 3] = [Self::Leftovers, Self::BrokenReferences, Self::Runtimes];
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::Leftovers => "cleanup-section-leftovers",
+            Self::BrokenReferences => "cleanup-section-broken",
+            Self::Runtimes => "cleanup-section-runtimes",
+        }
+    }
+
+    fn icon(self) -> IconName {
+        match self {
+            Self::Leftovers => IconName::ScanSearch,
+            Self::BrokenReferences => IconName::Unlink,
+            Self::Runtimes => IconName::Cpu,
+        }
+    }
+
+    fn label(self, strings: &'static Strings) -> &'static str {
+        match self {
+            Self::Leftovers => &strings.scan_uninstalled,
+            Self::BrokenReferences => &strings.cleanup_broken_title,
+            Self::Runtimes => &strings.cleanup_runtimes_title,
+        }
+    }
+
+    fn index(self) -> usize {
+        Self::PRIMARY
+            .iter()
+            .position(|candidate| *candidate == self)
+            .unwrap_or(0)
+    }
+}
 
 impl InventoryView {
     pub(crate) fn render_cleanup_page(
         &mut self,
         strings: &'static Strings,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let tokens = theme::tokens(cx);
         let header = h_flex()
             .flex_shrink_0()
             .w_full()
-            .justify_center()
+            .items_center()
+            .justify_between()
+            .gap(metrics::SPACE_4)
             .border_b_1()
             .border_color(tokens.border)
             .bg(theme::page_background(&self.resolved_appearance, &tokens))
+            .px(CLEANUP_SECTION_HEADER_PADDING_X)
+            .py(metrics::SPACE_1)
             .child(
-                v_flex()
-                    .w_full()
-                    .max_w(metrics::SETTINGS_CONTENT_WIDTH)
-                    .gap(metrics::SPACE_1)
-                    .px(metrics::SPACE_5)
-                    .py(metrics::SPACE_4)
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(metrics::SPACE_2)
+                    .min_w_0()
                     .child(
-                        h_flex()
-                            .items_center()
-                            .gap(metrics::SPACE_2)
-                            .child(
-                                Icon::new(IconName::BrushCleaning)
-                                    .with_size(metrics::ICON_MD)
-                                    .text_color(tokens.accent),
-                            )
-                            .child(
-                                div()
-                                    .text_size(metrics::FONT_XL)
-                                    .font_semibold()
-                                    .text_color(tokens.text)
-                                    .child(strings.cleanup_title.clone()),
-                            ),
+                        Icon::new(IconName::BrushCleaning)
+                            .with_size(metrics::ICON_MD)
+                            .text_color(tokens.accent),
                     )
                     .child(
                         div()
-                            .text_size(metrics::FONT_SM)
-                            .text_color(tokens.text_muted)
-                            .child(strings.cleanup_intro.clone()),
+                            .text_size(metrics::FONT_LG)
+                            .font_semibold()
+                            .text_color(tokens.text)
+                            .child(strings.cleanup_title.clone()),
                     ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_right()
+                    .text_size(metrics::FONT_XS)
+                    .text_color(tokens.text_muted)
+                    .line_clamp(1)
+                    .child(strings.cleanup_intro.clone()),
             );
 
-        let body = v_flex()
+        let rail = self.render_cleanup_rail(strings, &tokens, cx);
+        let section = match self.cleanup_section {
+            CleanupSection::Leftovers => self.render_scan_leftovers_card(strings, &tokens, cx),
+            CleanupSection::BrokenReferences => self.render_broken_refs_card(strings, &tokens, cx),
+            CleanupSection::Runtimes => self.render_runtimes_card(strings, &tokens, cx),
+        };
+
+        let spec = theme::motion_spec(theme::effective_motion(cx));
+        let now = cx.background_executor().now();
+        let mut content_opacity = 1.0;
+        let mut content_offset = px(0.);
+        if let Some(motion) = self.cleanup_motion {
+            let progress = theme::motion_progress(motion.started_at, now, spec.content_fade);
+            if progress >= 1.0 || spec.content_fade.is_zero() {
+                self.cleanup_motion = None;
+            } else {
+                theme::request_render_frame(window, cx.entity().entity_id());
+                let eased = theme::ease_out_cubic(progress);
+                content_opacity = theme::entrance_opacity(eased);
+                content_offset = spec.content_offset * (1.0 - eased) * motion.direction;
+            }
+        }
+        let content = v_flex()
             .id("cleanup-content")
             .test_support()
-            .w_full()
-            .max_w(metrics::SETTINGS_CONTENT_WIDTH)
-            .gap(metrics::SPACE_4)
-            .child(self.render_scan_leftovers_card(strings, &tokens, cx))
-            .child(self.render_broken_refs_card(strings, &tokens, cx))
-            .child(self.render_runtimes_card(strings, &tokens, cx));
-
-        let scroll_handle = self.cleanup_scroll.clone();
-        let smooth = matches!(self.resolved_appearance.motion, EffectiveMotion::Full);
-        let scroll_body = v_flex()
-            .id("cleanup-scroll-body")
-            .test_support()
-            .relative()
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .w_full()
+            .h_full()
+            .relative()
             .overflow_hidden()
-            .child(SmoothScroll::new(
-                "cleanup-smooth-scroll",
-                self.cleanup_scroll.clone(),
-                v_flex()
-                    .id("cleanup-scroll-area")
-                    .test_support()
-                    .size_full()
-                    .track_scroll(&scroll_handle)
-                    .overflow_y_scroll()
-                    .items_center()
-                    .px(metrics::SPACE_5)
-                    .py(metrics::SPACE_5)
-                    .child(body),
-                smooth,
-            ))
-            .child(
-                vertical_scrollbar_overlay("cleanup-scrollbar-overlay", &scroll_handle)
-                    .test_support(),
-            );
+            .opacity(content_opacity)
+            .left(content_offset)
+            .child(section);
+
+        let content_row = h_flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .items_stretch()
+            .overflow_hidden()
+            .child(rail)
+            .child(content);
 
         v_flex()
             .id("cleanup-page")
@@ -119,7 +190,123 @@ impl InventoryView {
             .min_h_0()
             .bg(theme::page_background(&self.resolved_appearance, &tokens))
             .child(header)
-            .child(scroll_body)
+            .child(content_row)
+            .into_any_element()
+    }
+
+    pub(crate) fn select_cleanup_section(
+        &mut self,
+        section: CleanupSection,
+        cx: &mut Context<Self>,
+    ) {
+        if self.cleanup_section == section {
+            return;
+        }
+        self.apply_cleanup_section(section, cx);
+        if self.page == crate::inventory::InventoryPage::Cleanup {
+            self.record_navigation(crate::inventory::InventoryLocation::Cleanup(section));
+        }
+    }
+
+    pub(crate) fn apply_cleanup_section(
+        &mut self,
+        section: CleanupSection,
+        cx: &mut Context<Self>,
+    ) {
+        if self.cleanup_section == section {
+            return;
+        }
+        let previous_index = self.cleanup_section.index();
+        let next_index = section.index();
+        self.cleanup_section = section;
+        let spec = theme::motion_spec(theme::effective_motion(cx));
+        self.cleanup_motion = (!spec.content_fade.is_zero()).then_some(CleanupSectionMotion {
+            started_at: cx.background_executor().now(),
+            direction: if next_index >= previous_index {
+                1.0
+            } else {
+                -1.0
+            },
+        });
+        cx.notify();
+    }
+
+    fn render_cleanup_rail(
+        &self,
+        strings: &'static Strings,
+        tokens: &theme::Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut rail = v_flex()
+            .id("cleanup-section-rail")
+            .test_support()
+            .w(px(CLEANUP_RAIL_WIDTH))
+            .flex_shrink_0()
+            .h_full()
+            .border_r_1()
+            .border_color(tokens.border)
+            .bg(tokens.chrome)
+            .px(metrics::SPACE_2)
+            .py(metrics::SPACE_3)
+            .gap(px(2.));
+
+        for section in CleanupSection::PRIMARY {
+            rail = rail.child(self.render_cleanup_rail_item(section, strings, tokens, cx));
+        }
+
+        rail.into_any_element()
+    }
+
+    fn render_cleanup_rail_item(
+        &self,
+        section: CleanupSection,
+        strings: &'static Strings,
+        tokens: &theme::Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let active = self.cleanup_section == section;
+        h_flex()
+            .id(section.id())
+            .test_support()
+            .cursor_pointer()
+            .w_full()
+            .items_center()
+            .gap(metrics::SPACE_2)
+            .rounded(metrics::RADIUS_MD)
+            .px(metrics::SPACE_3)
+            .py(metrics::SPACE_2)
+            .bg(if active {
+                tokens.accent_subtle
+            } else {
+                tokens.clear
+            })
+            .text_size(metrics::FONT_SM)
+            .when(active, |this| {
+                this.font_semibold().text_color(tokens.accent_text)
+            })
+            .when(!active, |this| {
+                this.text_color(tokens.text)
+                    .hover(|hover| hover.bg(tokens.hover))
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.select_cleanup_section(section, cx);
+            }))
+            .child(
+                Icon::new(section.icon())
+                    .with_size(metrics::ICON_SM)
+                    .text_color(if active {
+                        tokens.accent
+                    } else {
+                        tokens.text_muted
+                    }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(section.label(strings)),
+            )
             .into_any_element()
     }
 
@@ -130,8 +317,11 @@ impl InventoryView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let cached = self.has_cached_global_scan();
+        let inline_review = self.cleanup_leftover_review.clone();
         let busy = self.tasks.active().is_some();
-        let global_label = if cached {
+        let global_label = if inline_review.is_some() {
+            strings.scan_global_rescan.clone()
+        } else if cached {
             strings.scan_global_view_cached.clone()
         } else {
             strings.scan_global_action.clone()
@@ -142,7 +332,7 @@ impl InventoryView {
             .tooltip(strings.scan_global_hint.clone())
             .accessibility_label(global_label)
             .on_click(cx.listener(|this, _, window, cx| this.submit_global_scan(window, cx)));
-        let card = tool_card(
+        let heading = cleanup_section_header(
             IconName::ScanSearch,
             strings.scan_uninstalled.clone(),
             if cached {
@@ -152,57 +342,30 @@ impl InventoryView {
             },
             global_button.into_any_element(),
             tokens,
-        )
-        .id("cleanup-scan-card")
-        .test_support();
+        );
 
         let mut exact = v_flex()
             .id("cleanup-scan-exact-section")
             .test_support()
             .w_full()
             .gap(metrics::SPACE_2)
-            .child(divider(tokens))
-            .child(
-                v_flex()
-                    .w_full()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .text_size(metrics::FONT_MD)
-                            .font_semibold()
-                            .text_color(tokens.text)
-                            .child(strings.scan_exact_title.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_size(metrics::FONT_XS)
-                            .text_color(tokens.text_muted)
-                            .child(strings.scan_exact_match_hint.clone()),
-                    ),
-            )
             .child(
                 h_flex()
                     .w_full()
-                    .items_end()
+                    .items_center()
                     .gap(metrics::SPACE_2)
                     .child(
-                        v_flex()
+                        div()
+                            .id("scan-target-input")
+                            .test_support()
                             .flex_1()
                             .min_w_0()
-                            .gap(metrics::SPACE_1)
-                            .child(
-                                div()
-                                    .text_size(metrics::FONT_XS)
-                                    .text_color(tokens.text_muted)
-                                    .child(strings.scan_target_label.clone()),
-                            )
-                            .child(
-                                div().id("scan-target-input").test_support().w_full().child(
-                                    Input::new(&self.scan_target_input)
-                                        .small()
-                                        .aria_label(strings.scan_target_label.clone()),
-                                ),
-                            ),
+                            .child(icon_input(
+                                &self.scan_target_input,
+                                strings.scan_target_label.clone(),
+                                IconName::Search,
+                                tokens,
+                            )),
                     )
                     .child(
                         Button::new("cleanup-scan-exact")
@@ -210,6 +373,7 @@ impl InventoryView {
                             .small()
                             .icon(IconName::Search)
                             .label(strings.scan_start.clone())
+                            .tooltip(strings.scan_exact_match_hint.clone())
                             .disabled(busy)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.submit_cleanup_target_scan(window, cx)
@@ -237,7 +401,147 @@ impl InventoryView {
                     ),
             );
         }
-        card.child(exact).into_any_element()
+
+        let mut section = v_flex()
+            .id("cleanup-scan-card")
+            .test_support()
+            .w_full()
+            .h_full()
+            .min_h_0()
+            .child(heading)
+            .child(
+                v_flex()
+                    .flex_shrink_0()
+                    .w_full()
+                    .px(CLEANUP_SECTION_HEADER_PADDING_X)
+                    .pb(metrics::SPACE_2)
+                    .child(exact),
+            );
+
+        if let Some(review) = inline_review {
+            let alerts = self.render_leftover_alerts(
+                &review.app_name,
+                review.reboot_required,
+                &review.rescan,
+                &review.cleanup,
+                strings,
+                tokens,
+            );
+            if !alerts.is_empty() {
+                section = section.child(
+                    v_flex()
+                        .flex_shrink_0()
+                        .w_full()
+                        .gap(metrics::SPACE_2)
+                        .px(CLEANUP_SECTION_HEADER_PADDING_X)
+                        .pb(metrics::SPACE_3)
+                        .children(alerts),
+                );
+            }
+            let selected = review.view.read(cx).session().summary().selected_count;
+            let cleanup_label = if selected == 0 {
+                strings.leftover_cleanup_action.clone()
+            } else {
+                Strings::fill(
+                    &strings.leftover_cleanup_action_count,
+                    &[("count", &selected.to_string())],
+                )
+            };
+            let footer = panel_footer_band(tokens)
+                .id("cleanup-leftover-footer")
+                .test_support()
+                .flex_wrap()
+                .items_center()
+                .justify_end()
+                .gap(metrics::SPACE_2)
+                .child(
+                    action_button(
+                        "leftover-done",
+                        strings.leftover_cleanup_done.clone(),
+                        ActionTone::Secondary,
+                    )
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, _, cx| this.dismiss_cleanup_inline_review(cx))),
+                )
+                .child(
+                    action_button(
+                        "leftover-rescan",
+                        strings.leftover_refresh_action.clone(),
+                        ActionTone::Secondary,
+                    )
+                    .icon(IconName::RefreshCw)
+                    .tooltip(strings.leftover_refresh_tooltip.clone())
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.request_inline_leftover_rescan(window, cx)
+                    })),
+                )
+                .child(
+                    action_button(
+                        "clean-leftovers",
+                        cleanup_label.clone(),
+                        ActionTone::Warning,
+                    )
+                    .icon(IconName::Trash)
+                    .disabled(selected == 0 || busy)
+                    .accessibility_label(cleanup_label)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.request_cleanup_from_inline(window, cx)
+                    })),
+                )
+                .into_any_element();
+            let result = v_flex()
+                .id("cleanup-leftover-result")
+                .test_support()
+                .relative()
+                .w_full()
+                .flex_1()
+                .min_h_0()
+                .overflow_hidden()
+                .rounded(metrics::RADIUS_MD)
+                .border_1()
+                .border_color(tokens.border)
+                .bg(tokens.surface)
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .child(review.view.into_any_element()),
+                )
+                .child(footer);
+            section = section.child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .px(CLEANUP_SECTION_HEADER_PADDING_X)
+                    .pb(metrics::SPACE_3)
+                    .child(result),
+            );
+        } else {
+            let idle = state_view(
+                IconName::ScanSearch,
+                tokens.accent,
+                tokens,
+                strings.cleanup_leftovers_idle_title.clone(),
+                strings.cleanup_leftovers_idle_body.clone(),
+            );
+            section = section.child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .px(CLEANUP_SECTION_HEADER_PADDING_X)
+                    .pb(metrics::SPACE_3)
+                    .child(result_container_fill(
+                        "cleanup-leftover-result",
+                        tokens,
+                        vec![idle.into_any_element()],
+                    )),
+            );
+        }
+        section.into_any_element()
     }
 
     fn render_broken_refs_card(
@@ -261,71 +565,162 @@ impl InventoryView {
             .disabled(scanning)
             .on_click(cx.listener(|this, _, _, cx| this.start_broken_ref_scan(cx)));
 
-        let mut card = tool_card(
-            IconName::ScanSearch,
+        let heading = cleanup_section_header(
+            IconName::Unlink,
             strings.cleanup_broken_title.clone(),
             strings.cleanup_broken_hint.clone(),
             scan_button.into_any_element(),
             tokens,
-        )
-        .id("cleanup-broken-card")
-        .test_support();
-
-        card = card.child(
-            v_flex()
-                .w_full()
-                .gap(metrics::SPACE_2)
-                .rounded(metrics::RADIUS_MD)
-                .bg(tokens.muted)
-                .px(metrics::SPACE_3)
-                .py(metrics::SPACE_2)
-                .child(switch_row(
-                    "cleanup-firewall",
-                    strings.cleanup_broken_firewall.clone(),
-                    strings.cleanup_broken_firewall_hint.clone(),
-                    include_firewall,
-                    scanning,
-                    tokens,
-                    cx.listener(|this, checked: &bool, _, cx| {
-                        this.settings.intelligence.sweep_include_firewall_rules = *checked;
-                        this.sweep_report = None;
-                        this.note_settings_changed(cx);
-                    }),
-                ))
-                .child(switch_row(
-                    "cleanup-skip-offline",
-                    strings.cleanup_broken_skip_offline.clone(),
-                    strings.cleanup_broken_skip_offline_hint.clone(),
-                    skip_offline,
-                    scanning,
-                    tokens,
-                    cx.listener(|this, checked: &bool, _, cx| {
-                        this.settings.intelligence.sweep_skip_offline_drives = *checked;
-                        this.sweep_report = None;
-                        this.note_settings_changed(cx);
-                    }),
-                )),
         );
 
-        if let Some(report) = &self.sweep_report {
-            card = card.child(self.render_broken_refs_report(report, strings, tokens, cx));
-        } else if scanning {
-            card = card.child(scanning_row(
-                "cleanup-broken-scanning",
-                strings.cleanup_broken_scanning.clone(),
-                tokens,
-            ));
+        let options = h_flex()
+            .w_full()
+            .flex_wrap()
+            .items_center()
+            .gap(metrics::SPACE_3)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(220.))
+                    .rounded(metrics::RADIUS_MD)
+                    .border_1()
+                    .border_color(tokens.border)
+                    .bg(tokens.surface)
+                    .px(metrics::SPACE_3)
+                    .py(metrics::SPACE_2)
+                    .child(
+                        Switch::new("cleanup-firewall")
+                            .checked(include_firewall)
+                            .disabled(scanning)
+                            .label(strings.cleanup_broken_firewall.clone())
+                            .tooltip(strings.cleanup_broken_firewall_hint.clone())
+                            .accessibility_label(strings.cleanup_broken_firewall.clone())
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.settings.intelligence.sweep_include_firewall_rules = *checked;
+                                this.note_settings_changed(cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(220.))
+                    .rounded(metrics::RADIUS_MD)
+                    .border_1()
+                    .border_color(tokens.border)
+                    .bg(tokens.surface)
+                    .px(metrics::SPACE_3)
+                    .py(metrics::SPACE_2)
+                    .child(
+                        Switch::new("cleanup-skip-offline")
+                            .checked(skip_offline)
+                            .disabled(scanning)
+                            .label(strings.cleanup_broken_skip_offline.clone())
+                            .tooltip(strings.cleanup_broken_skip_offline_hint.clone())
+                            .accessibility_label(strings.cleanup_broken_skip_offline.clone())
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.settings.intelligence.sweep_skip_offline_drives = *checked;
+                                this.note_settings_changed(cx);
+                            })),
+                    ),
+            );
+
+        let mut section = v_flex()
+            .id("cleanup-broken-card")
+            .test_support()
+            .w_full()
+            .h_full()
+            .min_h_0()
+            .child(heading)
+            .child(
+                v_flex()
+                    .flex_shrink_0()
+                    .w_full()
+                    .px(CLEANUP_SECTION_HEADER_PADDING_X)
+                    .pb(metrics::SPACE_3)
+                    .child(options),
+            );
+
+        if scanning && self.sweep_report.is_some() {
+            section = section.child(
+                v_flex()
+                    .flex_shrink_0()
+                    .w_full()
+                    .px(CLEANUP_SECTION_HEADER_PADDING_X)
+                    .pb(metrics::SPACE_3)
+                    .child(scanning_row(
+                        "cleanup-broken-rescanning",
+                        strings.cleanup_broken_scanning.clone(),
+                        tokens,
+                    )),
+            );
         }
-        card.into_any_element()
+
+        let result = if let Some(report) = self.sweep_report.as_ref() {
+            let stale = self.sweep_report_options != Some((include_firewall, skip_offline));
+            self.render_broken_refs_report(report, stale, strings, tokens, cx)
+        } else if scanning {
+            result_container_fill(
+                "cleanup-broken-result",
+                tokens,
+                vec![
+                    div()
+                        .id("cleanup-broken-scanning")
+                        .test_support()
+                        .size_full()
+                        .child(state_view(
+                            IconName::ScanSearch,
+                            tokens.accent,
+                            tokens,
+                            strings.cleanup_broken_scanning.clone(),
+                            strings.scan_progress_body.clone(),
+                        ))
+                        .into_any_element(),
+                ],
+            )
+        } else {
+            let idle = state_view(
+                IconName::Unlink,
+                tokens.accent,
+                tokens,
+                strings.cleanup_broken_idle_title.clone(),
+                strings.cleanup_broken_idle_body.clone(),
+            );
+            result_container_fill(
+                "cleanup-broken-result",
+                tokens,
+                vec![
+                    div()
+                        .id("cleanup-broken-idle")
+                        .test_support()
+                        .size_full()
+                        .child(idle)
+                        .into_any_element(),
+                ],
+            )
+        };
+
+        section = section.child(
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .px(CLEANUP_SECTION_HEADER_PADDING_X)
+                .pb(metrics::SPACE_3)
+                .child(result),
+        );
+        section.into_any_element()
     }
 
     fn render_broken_refs_report(
         &self,
-        report: &BrokenRefSweepReport,
+        report: &Rc<BrokenRefSweepReport>,
+        stale: bool,
         strings: &'static Strings,
         tokens: &theme::Tokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let scanning = self.sweep_scanning;
         let summary = Strings::fill(
             &strings.cleanup_broken_summary,
             &[
@@ -337,229 +732,413 @@ impl InventoryView {
                 ),
             ],
         );
-        let mut result = v_flex()
+        let mut sections = v_flex()
             .id("cleanup-sweep-result")
             .test_support()
             .w_full()
-            .gap(metrics::SPACE_3)
-            .child(divider(tokens))
-            .child(
-                div()
-                    .text_size(metrics::FONT_SM)
-                    .text_color(tokens.text_muted)
-                    .child(summary),
-            );
+            .flex_1()
+            .min_h_0()
+            .gap(metrics::SPACE_3);
 
         if report.broken.is_empty() {
-            result = result.child(
-                h_flex()
+            let mut panel_children: Vec<AnyElement> = Vec::new();
+            if stale {
+                panel_children.push(result_notice_band(
+                    "cleanup-broken-stale",
+                    NoticeTone::Info,
+                    strings.cleanup_broken_stale_title.clone(),
+                    strings.cleanup_broken_stale_body.clone(),
+                    tokens,
+                ));
+            }
+            panel_children.push(
+                div()
                     .id("cleanup-broken-empty")
                     .test_support()
-                    .items_start()
-                    .gap(metrics::SPACE_2)
-                    .child(
-                        Icon::new(IconName::CircleCheck)
-                            .with_size(metrics::ICON_MD)
-                            .text_color(tokens.success),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .text_size(metrics::FONT_SM)
-                                    .font_medium()
-                                    .text_color(tokens.text)
-                                    .child(strings.cleanup_broken_empty_title.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(metrics::FONT_XS)
-                                    .text_color(tokens.text_muted)
-                                    .child(Strings::fill(
-                                        &strings.cleanup_broken_empty_body,
-                                        &[("scanned", &report.scanned_count.to_string())],
-                                    )),
-                            ),
-                    ),
+                    .flex_1()
+                    .min_h_0()
+                    .size_full()
+                    .child(state_view(
+                        IconName::CircleCheck,
+                        tokens.success,
+                        tokens,
+                        strings.cleanup_broken_empty_title.clone(),
+                        Strings::fill(
+                            &strings.cleanup_broken_empty_body,
+                            &[("scanned", &report.scanned_count.to_string())],
+                        ),
+                    ))
+                    .into_any_element(),
             );
+            sections = sections.child(result_container_fill(
+                "cleanup-broken-result",
+                tokens,
+                panel_children,
+            ));
         } else {
-            let mut list = v_flex()
-                .id("cleanup-broken-list")
-                .test_support()
-                .w_full()
-                .gap(metrics::SPACE_2);
-            for (index, item) in report.broken.iter().enumerate() {
-                list = list.child(self.render_broken_ref_row(index, item, strings, tokens, cx));
-            }
-            result = result.child(list).child(
-                h_flex()
-                    .items_start()
-                    .gap(metrics::SPACE_2)
-                    .child(
-                        Icon::new(IconName::Info)
-                            .with_size(metrics::ICON_SM)
-                            .flex_shrink_0()
-                            .text_color(tokens.text_muted),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(metrics::FONT_XS)
-                            .text_color(tokens.text_muted)
-                            .child(strings.cleanup_broken_readonly_note.clone()),
-                    ),
+            let actionable_count = report.broken.iter().filter(|item| item.actionable).count();
+            let selected_count = report
+                .broken
+                .iter()
+                .filter(|item| item.actionable && self.broken_ref_selection.contains(&item.id))
+                .count();
+            let selected_text = Strings::fill(
+                &strings.cleanup_broken_selected,
+                &[("count", &selected_count.to_string())],
             );
-        }
-
-        if !report.skipped_offline_or_removable.is_empty() {
-            let mut skipped = v_flex()
-                .id("cleanup-broken-skipped")
+            let cleanup_label = if selected_count == 0 {
+                strings.cleanup_broken_cleanup_action.clone()
+            } else {
+                Strings::fill(
+                    &strings.cleanup_broken_cleanup_action_count,
+                    &[("count", &selected_count.to_string())],
+                )
+            };
+            let report_for_selection = report.clone();
+            let report_for_cleanup = report.clone();
+            let header = panel_header_band(tokens)
+                .id("cleanup-broken-toolbar")
                 .test_support()
-                .w_full()
-                .gap(metrics::SPACE_2)
                 .child(
-                    div()
-                        .text_size(metrics::FONT_XS)
-                        .font_semibold()
-                        .text_color(tokens.text_muted)
-                        .child(strings.cleanup_broken_skipped_title.clone()),
-                );
-            for (index, item) in report.skipped_offline_or_removable.iter().enumerate() {
-                skipped = skipped.child(
                     v_flex()
-                        .id(format!("cleanup-broken-skipped-{index}"))
-                        .test_support()
-                        .w_full()
+                        .min_w_0()
                         .gap(px(2.))
-                        .rounded(metrics::RADIUS_MD)
-                        .border_1()
-                        .border_color(tokens.border)
-                        .px(metrics::SPACE_3)
-                        .py(metrics::SPACE_2)
                         .child(
-                            h_flex()
-                                .w_full()
-                                .items_start()
-                                .gap(metrics::SPACE_2)
-                                .child(pill(
-                                    broken_kind_label(item.kind, strings),
-                                    tokens.muted,
-                                    tokens.text_muted,
-                                ))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_size(metrics::FONT_SM)
-                                        .text_color(tokens.text_muted)
-                                        .line_clamp(2)
-                                        .child(item.target_path.clone()),
-                                ),
+                            div()
+                                .text_size(metrics::FONT_SM)
+                                .font_semibold()
+                                .text_color(tokens.text)
+                                .child(summary),
                         )
                         .child(
                             div()
                                 .text_size(metrics::FONT_XS)
                                 .text_color(tokens.text_muted)
-                                .line_clamp(2)
-                                .child(Strings::fill(
-                                    &strings.cleanup_broken_source,
-                                    &[("source", item.source_location.as_str())],
-                                )),
+                                .child(selected_text),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(metrics::SPACE_2)
+                        .child(
+                            Button::new("cleanup-broken-select-all")
+                                .secondary()
+                                .xsmall()
+                                .label(strings.cleanup_broken_select_all.clone())
+                                .disabled(actionable_count == 0)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.broken_ref_selection = report_for_selection
+                                        .broken
+                                        .iter()
+                                        .filter(|item| item.actionable)
+                                        .map(|item| item.id.clone())
+                                        .collect();
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("cleanup-broken-clear-selection")
+                                .ghost()
+                                .xsmall()
+                                .label(strings.cleanup_broken_clear_selection.clone())
+                                .disabled(selected_count == 0)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.broken_ref_selection.clear();
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            action_button(
+                                "cleanup-broken-cleanup-selected",
+                                cleanup_label.clone(),
+                                ActionTone::Warning,
+                            )
+                            .icon(IconName::Trash)
+                            .xsmall()
+                            .disabled(selected_count == 0 || scanning)
+                            .accessibility_label(cleanup_label)
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    let candidates = report_for_cleanup
+                                        .broken
+                                        .iter()
+                                        .filter(|item| {
+                                            item.actionable
+                                                && this.broken_ref_selection.contains(&item.id)
+                                        })
+                                        .cloned()
+                                        .collect();
+                                    this.open_broken_ref_cleanup_confirm(candidates, window, cx);
+                                },
+                            )),
                         ),
                 );
+
+            let items = report.clone();
+            let row_sizes = self.cleanup_broken_row_sizes.clone();
+            let list_handle = self.cleanup_broken_scroll.clone();
+            let base_handle = list_handle.base_handle().clone();
+            let smooth = matches!(self.resolved_appearance.motion, EffectiveMotion::Full);
+            let row_tokens = *tokens;
+            let entity = cx.entity();
+            let list = v_virtual_list(
+                entity,
+                "cleanup-broken-list",
+                row_sizes,
+                move |this, range, _window, cx| {
+                    range
+                        .filter_map(|index| {
+                            let item = items.broken.get(index)?;
+                            let selected = this.broken_ref_selection.contains(&item.id);
+                            Some(this.render_broken_ref_row(
+                                index,
+                                item,
+                                selected,
+                                "cleanup-broken",
+                                strings,
+                                &row_tokens,
+                                cx,
+                            ))
+                        })
+                        .collect::<Vec<_>>()
+                },
+            )
+            .track_scroll(&list_handle)
+            .size_full();
+            let mut panel_children: Vec<AnyElement> = Vec::new();
+            if stale {
+                panel_children.push(result_notice_band(
+                    "cleanup-broken-stale",
+                    NoticeTone::Info,
+                    strings.cleanup_broken_stale_title.clone(),
+                    strings.cleanup_broken_stale_body.clone(),
+                    tokens,
+                ));
             }
-            result = result.child(skipped);
+            panel_children.push(header.into_any_element());
+            panel_children.push(scrollable_result(
+                "cleanup-broken-smooth-scroll",
+                "cleanup-broken-scrollbar",
+                base_handle,
+                list,
+                smooth,
+            ));
+            panel_children.push(
+                panel_footer_band(tokens)
+                    .child(panel_note(
+                        IconName::Info,
+                        strings.cleanup_broken_readonly_note.clone(),
+                        tokens,
+                    ))
+                    .into_any_element(),
+            );
+            sections = sections.child(result_container_fill(
+                "cleanup-broken-result",
+                tokens,
+                panel_children,
+            ));
         }
 
-        result.into_any_element()
+        if !report.skipped_offline_or_removable.is_empty() {
+            let skipped_items = report.clone();
+            let row_sizes = self.cleanup_broken_skipped_row_sizes.clone();
+            let list_handle = self.cleanup_broken_skipped_scroll.clone();
+            let base_handle = list_handle.base_handle().clone();
+            let smooth = matches!(self.resolved_appearance.motion, EffectiveMotion::Full);
+            let row_tokens = *tokens;
+            let entity = cx.entity();
+            let list = v_virtual_list(
+                entity,
+                "cleanup-broken-skipped-list",
+                row_sizes,
+                move |this, range, _window, cx| {
+                    range
+                        .filter_map(|index| {
+                            let item = skipped_items.skipped_offline_or_removable.get(index)?;
+                            Some(this.render_broken_ref_row(
+                                index,
+                                item,
+                                false,
+                                "cleanup-broken-skipped",
+                                strings,
+                                &row_tokens,
+                                cx,
+                            ))
+                        })
+                        .collect::<Vec<_>>()
+                },
+            )
+            .track_scroll(&list_handle)
+            .size_full();
+            let skipped_height = (SKIPPED_PANEL_HEADER_HEIGHT
+                + report.skipped_offline_or_removable.len() as f32 * BROKEN_REF_ROW_HEIGHT)
+                .min(SKIPPED_PANEL_HEIGHT);
+            let skipped_panel = result_container(
+                "cleanup-broken-skipped-result",
+                tokens,
+                skipped_height,
+                vec![
+                    panel_header_band(tokens)
+                        .child(
+                            div()
+                                .text_size(metrics::FONT_XS)
+                                .font_semibold()
+                                .text_color(tokens.text_muted)
+                                .child(strings.cleanup_broken_skipped_title.clone()),
+                        )
+                        .into_any_element(),
+                    scrollable_result(
+                        "cleanup-broken-skipped-smooth-scroll",
+                        "cleanup-broken-skipped-scrollbar",
+                        base_handle,
+                        list,
+                        smooth,
+                    ),
+                ],
+            );
+            let skipped = v_flex()
+                .id("cleanup-broken-skipped")
+                .test_support()
+                .w_full()
+                .child(skipped_panel);
+            sections = sections.child(skipped);
+        }
+
+        sections.into_any_element()
     }
 
     fn render_broken_ref_row(
         &self,
         index: usize,
         item: &BrokenRefCandidate,
+        selected: bool,
+        id_prefix: &'static str,
         strings: &'static Strings,
         tokens: &theme::Tokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let registry_key = regedit_key_for(item);
         let target_path = item.target_path.clone();
-        v_flex()
-            .id(format!("cleanup-broken-item-{index}"))
+        let candidate = item.clone();
+        let checkbox_label = Strings::fill(
+            &strings.cleanup_broken_select_label,
+            &[("target", &item.target_path)],
+        );
+        h_flex()
+            .id(format!("{id_prefix}-item-{index}"))
             .test_support()
             .w_full()
-            .gap(px(4.))
-            .rounded(metrics::RADIUS_MD)
-            .border_1()
-            .border_color(tokens.border)
-            .bg(tokens.muted)
+            .h(px(BROKEN_REF_ROW_HEIGHT))
+            .flex_none()
+            .items_start()
+            .gap(metrics::SPACE_2)
             .px(metrics::SPACE_3)
             .py(metrics::SPACE_2)
+            .border_b_1()
+            .border_color(tokens.border)
+            .bg(if selected {
+                tokens.selection
+            } else {
+                tokens.surface
+            })
             .child(
-                h_flex()
-                    .w_full()
-                    .items_start()
-                    .gap(metrics::SPACE_2)
-                    .child(div().pt(px(2.)).child(pill(
-                        broken_kind_label(item.kind, strings),
-                        tokens.warning_subtle,
-                        tokens.warning_foreground,
-                    )))
+                Checkbox::new(format!("{id_prefix}-check-{index}"))
+                    .small()
+                    .checked(selected)
+                    .disabled(!item.actionable)
+                    .accessibility_label(checkbox_label)
+                    .on_click(cx.listener(move |this, checked, _window, cx| {
+                        if *checked {
+                            this.broken_ref_selection.insert(candidate.id.clone());
+                        } else {
+                            this.broken_ref_selection.remove(&candidate.id);
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.))
                     .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(2.))
+                        h_flex()
+                            .w_full()
+                            .items_start()
+                            .gap(metrics::SPACE_2)
+                            .child(div().pt(px(2.)).child(pill(
+                                broken_kind_label(item.kind, strings),
+                                tokens.warning_subtle,
+                                tokens.warning,
+                            )))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .text_size(metrics::FONT_SM)
                                     .font_medium()
                                     .text_color(tokens.text)
                                     .line_clamp(2)
                                     .child(item.target_path.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(metrics::FONT_XS)
-                                    .text_color(tokens.text_muted)
-                                    .line_clamp(2)
-                                    .child(Strings::fill(
-                                        &strings.cleanup_broken_source,
-                                        &[("source", item.source_location.as_str())],
-                                    )),
                             ),
                     )
                     .child(
-                        h_flex()
-                            .flex_shrink_0()
-                            .gap(metrics::SPACE_1)
-                            .child(
-                                Button::new(format!("cleanup-copy-{index}"))
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::Copy)
-                                    .label(strings.cleanup_broken_copy_path.clone())
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            target_path.clone(),
-                                        ));
-                                    })),
-                            )
-                            .child(
-                                Button::new(format!("cleanup-open-registry-{index}"))
-                                    .secondary()
-                                    .xsmall()
-                                    .icon(IconName::ExternalLink)
-                                    .label(strings.cleanup_broken_open_registry.clone())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.open_registry_key(registry_key.clone(), cx);
-                                    })),
-                            ),
+                        div()
+                            .text_size(metrics::FONT_XS)
+                            .text_color(tokens.text_muted)
+                            .line_clamp(2)
+                            .child(Strings::fill(
+                                &strings.cleanup_broken_source,
+                                &[("source", item.source_location.as_str())],
+                            )),
                     ),
+            )
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(metrics::SPACE_1)
+                    .child(
+                        Button::new(format!("{id_prefix}-copy-{index}"))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Copy)
+                            .tooltip(strings.cleanup_broken_copy_path.clone())
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    target_path.clone(),
+                                ));
+                            })),
+                    )
+                    .child(
+                        Button::new(format!("{id_prefix}-open-registry-{index}"))
+                            .secondary()
+                            .xsmall()
+                            .icon(IconName::ExternalLink)
+                            .tooltip(strings.cleanup_broken_open_registry.clone())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_registry_key(registry_key.clone(), cx);
+                            })),
+                    )
+                    .when(item.actionable, |this| {
+                        let candidate = item.clone();
+                        this.child(
+                            Button::new(format!("{id_prefix}-delete-{index}"))
+                                .warning()
+                                .xsmall()
+                                .icon(IconName::Trash)
+                                .tooltip(strings.cleanup_broken_delete_item.clone())
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_broken_ref_cleanup_confirm(
+                                        vec![candidate.clone()],
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                    }),
             )
             .into_any_element()
     }
@@ -583,29 +1162,57 @@ impl InventoryView {
             .disabled(scanning || waiting)
             .on_click(cx.listener(|this, _, _, cx| this.start_runtime_analysis(cx)));
 
-        let mut card = tool_card(
+        let heading = cleanup_section_header(
             IconName::Cpu,
             strings.cleanup_runtimes_title.clone(),
             strings.cleanup_runtimes_hint.clone(),
             scan_button.into_any_element(),
             tokens,
-        )
-        .id("cleanup-runtimes-card")
-        .test_support();
+        );
 
-        if waiting {
-            card = card.child(divider(tokens)).child(
-                div()
-                    .id("cleanup-runtimes-waiting")
-                    .test_support()
-                    .text_size(metrics::FONT_SM)
-                    .text_color(tokens.text_muted)
-                    .child(strings.cleanup_runtimes_waiting.clone()),
+        let mut section = v_flex()
+            .id("cleanup-runtimes-card")
+            .test_support()
+            .w_full()
+            .h_full()
+            .min_h_0()
+            .child(heading);
+
+        if scanning && self.runtime_advisories.is_some() {
+            section = section.child(
+                v_flex()
+                    .flex_shrink_0()
+                    .w_full()
+                    .px(CLEANUP_SECTION_HEADER_PADDING_X)
+                    .pb(metrics::SPACE_3)
+                    .child(scanning_row(
+                        "cleanup-runtimes-rescanning",
+                        strings.cleanup_runtimes_scanning.clone(),
+                        tokens,
+                    )),
             );
-            return card.into_any_element();
         }
 
-        if let Some(advisories) = &self.runtime_advisories {
+        let result = if waiting {
+            result_container_fill(
+                "cleanup-runtimes-result",
+                tokens,
+                vec![
+                    div()
+                        .id("cleanup-runtimes-waiting")
+                        .test_support()
+                        .size_full()
+                        .child(state_view(
+                            IconName::Cpu,
+                            tokens.text_muted,
+                            tokens,
+                            strings.cleanup_runtimes_title.clone(),
+                            strings.cleanup_runtimes_waiting.clone(),
+                        ))
+                        .into_any_element(),
+                ],
+            )
+        } else if let Some(advisories) = &self.runtime_advisories {
             let referenced = advisories
                 .iter()
                 .filter(|advisory| advisory.status == RuntimeAdvisoryStatus::ReferencedByApps)
@@ -619,66 +1226,132 @@ impl InventoryView {
                     ("unreferenced", &unreferenced.to_string()),
                 ],
             );
-            let mut result = v_flex()
-                .id("cleanup-runtimes-result")
-                .test_support()
-                .w_full()
-                .gap(metrics::SPACE_3)
-                .child(divider(tokens))
-                .child(
-                    div()
-                        .text_size(metrics::FONT_SM)
-                        .text_color(tokens.text_muted)
-                        .child(summary),
-                );
+            let mut panel_children: Vec<AnyElement> = vec![
+                panel_header_band(tokens)
+                    .child(
+                        div()
+                            .text_size(metrics::FONT_SM)
+                            .font_semibold()
+                            .text_color(tokens.text)
+                            .child(summary),
+                    )
+                    .into_any_element(),
+            ];
             if advisories.is_empty() {
-                result = result.child(
+                panel_children.push(
                     div()
                         .id("cleanup-runtimes-empty")
                         .test_support()
-                        .text_size(metrics::FONT_SM)
-                        .text_color(tokens.text)
-                        .child(strings.cleanup_runtimes_empty.clone()),
+                        .flex_1()
+                        .min_h_0()
+                        .size_full()
+                        .child(state_view(
+                            IconName::Cpu,
+                            tokens.accent,
+                            tokens,
+                            strings.cleanup_runtimes_empty.clone(),
+                            strings.cleanup_runtimes_scope_note.clone(),
+                        ))
+                        .into_any_element(),
                 );
             } else {
-                let mut list = v_flex()
-                    .id("cleanup-runtimes-list")
-                    .test_support()
-                    .w_full()
-                    .gap(metrics::SPACE_2);
-                for (index, advisory) in advisories.iter().enumerate() {
-                    list =
-                        list.child(self.render_runtime_row(index, advisory, strings, tokens, cx));
-                }
-                result = result.child(list).child(
-                    h_flex()
-                        .items_start()
-                        .gap(metrics::SPACE_2)
-                        .child(
-                            Icon::new(IconName::Info)
-                                .with_size(metrics::ICON_SM)
-                                .flex_shrink_0()
-                                .text_color(tokens.text_muted),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(metrics::FONT_XS)
-                                .text_color(tokens.text_muted)
-                                .child(strings.cleanup_runtimes_scope_note.clone()),
-                        ),
-                );
+                let items = advisories.clone();
+                let row_sizes = self.cleanup_runtime_row_sizes.clone();
+                let list_handle = self.cleanup_runtime_scroll.clone();
+                let base_handle = list_handle.base_handle().clone();
+                let smooth = matches!(self.resolved_appearance.motion, EffectiveMotion::Full);
+                let row_tokens = *tokens;
+                let entity = cx.entity();
+                let list = v_virtual_list(
+                    entity,
+                    "cleanup-runtimes-list",
+                    row_sizes,
+                    move |this, range, _window, cx| {
+                        range
+                            .filter_map(|index| {
+                                let advisory = items.get(index)?;
+                                Some(this.render_runtime_row(
+                                    index,
+                                    advisory,
+                                    strings,
+                                    &row_tokens,
+                                    cx,
+                                ))
+                            })
+                            .collect::<Vec<_>>()
+                    },
+                )
+                .track_scroll(&list_handle)
+                .size_full();
+                panel_children.push(scrollable_result(
+                    "cleanup-runtimes-smooth-scroll",
+                    "cleanup-runtimes-scrollbar",
+                    base_handle,
+                    list,
+                    smooth,
+                ));
             }
-            card = card.child(result);
+            panel_children.push(
+                panel_footer_band(tokens)
+                    .child(panel_note(
+                        IconName::Info,
+                        strings.cleanup_runtimes_scope_note.clone(),
+                        tokens,
+                    ))
+                    .into_any_element(),
+            );
+            result_container_fill("cleanup-runtimes-result", tokens, panel_children)
         } else if scanning {
-            card = card.child(divider(tokens)).child(scanning_row(
-                "cleanup-runtimes-scanning",
-                strings.cleanup_runtimes_scanning.clone(),
+            result_container_fill(
+                "cleanup-runtimes-result",
                 tokens,
-            ));
-        }
-        card.into_any_element()
+                vec![
+                    div()
+                        .id("cleanup-runtimes-scanning")
+                        .test_support()
+                        .size_full()
+                        .child(state_view(
+                            IconName::Cpu,
+                            tokens.accent,
+                            tokens,
+                            strings.cleanup_runtimes_scanning.clone(),
+                            strings.scan_progress_body.clone(),
+                        ))
+                        .into_any_element(),
+                ],
+            )
+        } else {
+            let idle = state_view(
+                IconName::Cpu,
+                tokens.accent,
+                tokens,
+                strings.cleanup_runtimes_idle_title.clone(),
+                strings.cleanup_runtimes_idle_body.clone(),
+            );
+            result_container_fill(
+                "cleanup-runtimes-result",
+                tokens,
+                vec![
+                    div()
+                        .id("cleanup-runtimes-idle")
+                        .test_support()
+                        .size_full()
+                        .child(idle)
+                        .into_any_element(),
+                ],
+            )
+        };
+
+        section = section.child(
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .px(CLEANUP_SECTION_HEADER_PADDING_X)
+                .pb(metrics::SPACE_5)
+                .child(result),
+        );
+        section.into_any_element()
     }
 
     fn render_runtime_row(
@@ -693,12 +1366,12 @@ impl InventoryView {
             RuntimeAdvisoryStatus::ReferencedByApps => (
                 strings.cleanup_runtimes_status_referenced.clone(),
                 tokens.success_subtle,
-                tokens.success_foreground,
+                tokens.success,
             ),
             RuntimeAdvisoryStatus::NoStaticReferenceFound => (
                 strings.cleanup_runtimes_status_unreferenced.clone(),
                 tokens.warning_subtle,
-                tokens.warning_foreground,
+                tokens.warning,
             ),
         };
         let detail = match advisory.status {
@@ -723,11 +1396,13 @@ impl InventoryView {
             .id(format!("cleanup-runtime-item-{index}"))
             .test_support()
             .w_full()
+            .h(px(RUNTIME_ROW_HEIGHT))
+            .flex_none()
+            .overflow_hidden()
             .gap(px(4.))
-            .rounded(metrics::RADIUS_MD)
-            .border_1()
+            .border_b_1()
             .border_color(tokens.border)
-            .bg(tokens.muted)
+            .bg(tokens.surface)
             .px(metrics::SPACE_3)
             .py(metrics::SPACE_2)
             .child(
@@ -765,8 +1440,11 @@ impl InventoryView {
             )
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .text_size(metrics::FONT_XS)
                     .text_color(tokens.text_muted)
+                    .line_clamp(2)
                     .child(detail),
             )
             .into_any_element()
@@ -787,11 +1465,170 @@ impl InventoryView {
         self._sweep_task = Some(cx.spawn(async move |this, cx| {
             let report = background.await;
             let _ = this.update(cx, |view, cx| {
-                view.sweep_report = Some(report);
+                view.broken_ref_selection.retain(|id| {
+                    report
+                        .broken
+                        .iter()
+                        .any(|item| item.actionable && item.id == *id)
+                });
+                view.cleanup_broken_row_sizes =
+                    fixed_row_sizes(report.broken.len(), BROKEN_REF_ROW_HEIGHT);
+                view.cleanup_broken_skipped_row_sizes = fixed_row_sizes(
+                    report.skipped_offline_or_removable.len(),
+                    BROKEN_REF_ROW_HEIGHT,
+                );
+                view.sweep_report = Some(Rc::new(report));
+                view.sweep_report_options = Some((include_firewall, skip_offline));
                 view.sweep_scanning = false;
                 cx.notify();
             });
         }));
+    }
+
+    pub(crate) fn request_cleanup_from_inline(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(review) = self.cleanup_leftover_review.clone() else {
+            return;
+        };
+        self.request_leftover_cleanup_for(review.view, window, cx);
+    }
+
+    pub(crate) fn open_broken_ref_cleanup_confirm(
+        &mut self,
+        candidates: Vec<BrokenRefCandidate>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if candidates.is_empty() || self.tasks.active().is_some() {
+            return;
+        }
+        self.modal = Some(crate::inventory::Modal::BrokenRefCleanupConfirm {
+            candidates,
+            backup: true,
+        });
+        self.modal_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_broken_ref_backup(&mut self, backup: bool, cx: &mut Context<Self>) {
+        if let Some(crate::inventory::Modal::BrokenRefCleanupConfirm {
+            backup: current, ..
+        }) = &mut self.modal
+        {
+            *current = backup;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn confirm_broken_ref_cleanup(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(crate::inventory::Modal::BrokenRefCleanupConfirm { candidates, backup }) =
+            self.modal.take()
+        else {
+            return;
+        };
+        if candidates.is_empty() {
+            return;
+        }
+        let strings = self.locale.strings();
+        let title = if backup {
+            strings.cleanup_broken_cleaning_title.clone()
+        } else {
+            strings.cleanup_broken_permanent_cleaning_title.clone()
+        };
+        let message = Strings::fill(
+            if backup {
+                &strings.cleanup_broken_cleaning_body
+            } else {
+                &strings.cleanup_broken_permanent_cleaning_body
+            },
+            &[("count", &candidates.len().to_string())],
+        );
+        self.modal = Some(crate::inventory::Modal::Busy { title, message });
+        let actions = self.actions.clone();
+        let action_candidates = candidates.clone();
+        let background = cx
+            .background_executor()
+            .spawn(async move { actions.clean_broken_refs(&action_candidates, backup) });
+        self._sweep_task = Some(cx.spawn(async move |this, cx| {
+            let result = background.await;
+            let _ = this.update(cx, |view, cx| {
+                view.finish_broken_ref_cleanup(candidates, backup, result, cx);
+            });
+        }));
+        cx.notify();
+    }
+
+    fn finish_broken_ref_cleanup(
+        &mut self,
+        candidates: Vec<BrokenRefCandidate>,
+        backup: bool,
+        result: Result<BrokenRefCleanupOutcome, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.modal = None;
+        let strings = self.locale.strings();
+        match result {
+            Ok(outcome) => {
+                if outcome.skipped == 0 {
+                    let removed_ids: BTreeSet<&str> =
+                        candidates.iter().map(|item| item.id.as_str()).collect();
+                    let mut remaining = 0;
+                    if let Some(report) = &mut self.sweep_report {
+                        let report = Rc::make_mut(report);
+                        report
+                            .broken
+                            .retain(|item| !removed_ids.contains(item.id.as_str()));
+                        remaining = report.broken.len();
+                    }
+                    self.cleanup_broken_row_sizes =
+                        fixed_row_sizes(remaining, BROKEN_REF_ROW_HEIGHT);
+                    self.broken_ref_selection
+                        .retain(|id| !removed_ids.contains(id.as_str()));
+                } else if outcome.removed > 0 {
+                    self.sweep_report_options = None;
+                    self.broken_ref_selection.clear();
+                }
+                let backup_id = outcome.backup_id.as_deref().unwrap_or("—");
+                let body = Strings::fill(
+                    if backup {
+                        &strings.cleanup_broken_cleaned_body
+                    } else {
+                        &strings.cleanup_broken_permanent_cleaned_body
+                    },
+                    &[
+                        ("removed", &outcome.removed.to_string()),
+                        ("skipped", &outcome.skipped.to_string()),
+                        ("backup", backup_id),
+                    ],
+                );
+                self.tasks.show_outcome(crate::task::TaskOutcome::new(
+                    NoticeTone::Success,
+                    if backup {
+                        strings.cleanup_broken_cleaned_title.clone()
+                    } else {
+                        strings.cleanup_broken_permanent_cleaned_title.clone()
+                    },
+                    body,
+                ));
+            }
+            Err(error) => {
+                let body =
+                    Strings::fill(&strings.cleanup_broken_cleanup_error, &[("detail", &error)]);
+                self.tasks.show_outcome(crate::task::TaskOutcome::new(
+                    NoticeTone::Error,
+                    strings.cleanup_broken_cleanup_failed_title.clone(),
+                    body,
+                ));
+            }
+        }
+        cx.notify();
     }
 
     fn start_runtime_analysis(&mut self, cx: &mut Context<Self>) {
@@ -808,7 +1645,9 @@ impl InventoryView {
         self._runtime_task = Some(cx.spawn(async move |this, cx| {
             let advisories = background.await;
             let _ = this.update(cx, |view, cx| {
-                view.runtime_advisories = Some(advisories);
+                view.cleanup_runtime_row_sizes =
+                    fixed_row_sizes(advisories.len(), RUNTIME_ROW_HEIGHT);
+                view.runtime_advisories = Some(Rc::new(advisories));
                 view.runtime_scanning = false;
                 cx.notify();
             });
@@ -816,38 +1655,92 @@ impl InventoryView {
     }
 }
 
-fn tool_card(
+fn fixed_row_sizes(count: usize, height: f32) -> Rc<Vec<Size<Pixels>>> {
+    Rc::new(
+        (0..count)
+            .map(|_| size(px(0.), px(height)))
+            .collect::<Vec<_>>(),
+    )
+}
+
+fn result_container(
+    id: &'static str,
+    tokens: &theme::Tokens,
+    height: f32,
+    children: Vec<AnyElement>,
+) -> AnyElement {
+    v_flex()
+        .id(id)
+        .test_support()
+        .relative()
+        .w_full()
+        .h(px(height))
+        .flex_none()
+        .overflow_hidden()
+        .rounded(metrics::RADIUS_MD)
+        .border_1()
+        .border_color(tokens.border)
+        .bg(tokens.surface)
+        .children(children)
+        .into_any_element()
+}
+
+fn result_container_fill(
+    id: &'static str,
+    tokens: &theme::Tokens,
+    children: Vec<AnyElement>,
+) -> AnyElement {
+    v_flex()
+        .id(id)
+        .test_support()
+        .relative()
+        .w_full()
+        .flex_1()
+        .min_h_0()
+        .overflow_hidden()
+        .rounded(metrics::RADIUS_MD)
+        .border_1()
+        .border_color(tokens.border)
+        .bg(tokens.surface)
+        .children(children)
+        .into_any_element()
+}
+
+fn cleanup_section_header(
     icon: IconName,
     title: String,
     hint: String,
     action: AnyElement,
     tokens: &theme::Tokens,
-) -> Div {
-    v_flex()
+) -> AnyElement {
+    h_flex()
+        .flex_shrink_0()
         .w_full()
-        .rounded(metrics::RADIUS_LG)
-        .border_1()
-        .border_color(tokens.border)
-        .bg(tokens.raised)
-        .p(metrics::SPACE_4)
-        .gap(metrics::SPACE_3)
+        .min_w_0()
+        .items_center()
+        .justify_between()
+        .gap(metrics::SPACE_4)
+        .px(CLEANUP_SECTION_HEADER_PADDING_X)
+        .pt(metrics::SPACE_2)
+        .pb(metrics::SPACE_1)
         .child(
             h_flex()
-                .w_full()
-                .items_start()
-                .gap(metrics::SPACE_3)
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .gap(metrics::SPACE_2)
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .size(px(32.))
+                        .size(px(28.))
                         .flex_shrink_0()
                         .rounded(metrics::RADIUS_MD)
                         .bg(tokens.accent_subtle)
                         .child(
                             Icon::new(icon)
-                                .with_size(metrics::ICON_MD)
+                                .with_size(metrics::ICON_SM)
                                 .text_color(tokens.accent),
                         ),
                 )
@@ -855,39 +1748,104 @@ fn tool_card(
                     v_flex()
                         .flex_1()
                         .min_w_0()
-                        .gap(px(2.))
+                        .gap(px(1.))
                         .child(
                             div()
-                                .text_size(metrics::FONT_LG)
+                                .text_size(metrics::FONT_MD)
                                 .font_semibold()
                                 .text_color(tokens.text)
+                                .truncate()
                                 .child(title),
                         )
                         .child(
                             div()
-                                .text_size(metrics::FONT_SM)
+                                .text_size(metrics::FONT_XS)
                                 .text_color(tokens.text_muted)
+                                .truncate()
                                 .child(hint),
                         ),
-                )
-                .child(div().flex_shrink_0().child(action)),
+                ),
+        )
+        .child(div().flex_shrink_0().child(action))
+        .into_any_element()
+}
+
+fn panel_header_band(tokens: &theme::Tokens) -> Div {
+    h_flex()
+        .flex_none()
+        .w_full()
+        .min_w_0()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(metrics::SPACE_3)
+        .px(metrics::SPACE_3)
+        .py(metrics::SPACE_2)
+        .bg(tokens.muted)
+        .border_b_1()
+        .border_color(tokens.border)
+}
+
+fn panel_footer_band(tokens: &theme::Tokens) -> Div {
+    h_flex()
+        .flex_none()
+        .w_full()
+        .items_center()
+        .gap(metrics::SPACE_2)
+        .px(metrics::SPACE_3)
+        .py(metrics::SPACE_1)
+        .border_t_1()
+        .border_color(tokens.border)
+        .bg(tokens.surface)
+}
+
+fn panel_note(icon: IconName, text: String, tokens: &theme::Tokens) -> Div {
+    h_flex()
+        .flex_1()
+        .min_w_0()
+        .items_start()
+        .gap(metrics::SPACE_2)
+        .child(
+            Icon::new(icon)
+                .with_size(metrics::ICON_SM)
+                .flex_shrink_0()
+                .text_color(tokens.text_muted),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(metrics::FONT_XS)
+                .text_color(tokens.text_muted)
+                .child(text),
         )
 }
 
-fn switch_row(
+fn result_notice_band(
     id: &'static str,
+    tone: NoticeTone,
     title: String,
-    hint: String,
-    checked: bool,
-    disabled: bool,
+    body: String,
     tokens: &theme::Tokens,
-    on_toggle: impl Fn(&bool, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    let (icon, color) = notice_presentation(tone, tokens);
     h_flex()
+        .id(id)
+        .test_support()
         .w_full()
-        .items_center()
-        .justify_between()
-        .gap(metrics::SPACE_4)
+        .items_start()
+        .gap(metrics::SPACE_2)
+        .px(metrics::SPACE_3)
+        .py(metrics::SPACE_2)
+        .bg(tokens.muted)
+        .border_b_1()
+        .border_color(tokens.border)
+        .child(
+            Icon::new(icon)
+                .with_size(metrics::ICON_SM)
+                .flex_shrink_0()
+                .text_color(color),
+        )
         .child(
             v_flex()
                 .flex_1()
@@ -896,34 +1854,35 @@ fn switch_row(
                 .child(
                     div()
                         .text_size(metrics::FONT_SM)
-                        .font_medium()
+                        .font_semibold()
                         .text_color(tokens.text)
-                        .child(title.clone()),
+                        .child(title),
                 )
                 .child(
                     div()
                         .text_size(metrics::FONT_XS)
                         .text_color(tokens.text_muted)
-                        .child(hint),
+                        .child(body),
                 ),
-        )
-        .child(
-            Switch::new(id)
-                .checked(checked)
-                .disabled(disabled)
-                .accessibility_label(title)
-                .on_click(on_toggle)
-                .into_any_element(),
         )
         .into_any_element()
 }
 
-fn divider(tokens: &theme::Tokens) -> AnyElement {
+fn scrollable_result(
+    id: &'static str,
+    scrollbar_id: &'static str,
+    handle: ScrollHandle,
+    list: impl IntoElement + 'static,
+    smooth: bool,
+) -> AnyElement {
     div()
+        .relative()
+        .flex_1()
         .w_full()
-        .h(metrics::DIVIDER)
-        .flex_shrink_0()
-        .bg(tokens.border)
+        .min_h_0()
+        .overflow_hidden()
+        .child(SmoothScroll::new(id, handle.clone(), list, smooth))
+        .child(vertical_scrollbar_overlay(scrollbar_id, &handle))
         .into_any_element()
 }
 
@@ -944,7 +1903,7 @@ fn scanning_row(id: &'static str, label: String, tokens: &theme::Tokens) -> AnyE
         .into_any_element()
 }
 
-fn broken_kind_label(kind: BrokenRefKind, strings: &Strings) -> String {
+pub(crate) fn broken_kind_label(kind: BrokenRefKind, strings: &Strings) -> String {
     match kind {
         BrokenRefKind::UserPathEntry => strings.cleanup_broken_kind_path.clone(),
         BrokenRefKind::ShellContextVerb => strings.cleanup_broken_kind_shell.clone(),

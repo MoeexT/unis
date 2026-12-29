@@ -325,6 +325,7 @@ pub struct SmoothScroll {
     handle: ScrollHandle,
     child: AnyElement,
     enabled: bool,
+    defer_to: Vec<ScrollHandle>,
 }
 
 /// Draws a vertical scrollbar as an overlay sibling of the scroll container.
@@ -352,7 +353,16 @@ impl SmoothScroll {
             handle,
             child: child.into_any_element(),
             enabled,
+            defer_to: Vec::new(),
         }
+    }
+
+    /// Leave wheel input to a nested scroll handle while that inner region can
+    /// still move in the requested direction. At an inner edge, the outer
+    /// surface takes over again.
+    pub fn defer_to(mut self, handle: ScrollHandle) -> Self {
+        self.defer_to.push(handle);
+        self
     }
 }
 
@@ -440,6 +450,7 @@ impl Element for SmoothScroll {
         let state = prepaint.state.clone();
         let hitbox = prepaint.hitbox.id;
         let handle = self.handle.clone();
+        let defer_to = self.defer_to.clone();
         let view = window.current_view();
         // Capture listeners run in registration order, and list children install
         // their own scroll handler while painting. Register first so wheel input
@@ -451,6 +462,17 @@ impl Element for SmoothScroll {
             let Some(delta) = wheel_scroll_pixels(event.delta) else {
                 return;
             };
+            if defer_to.iter().any(|nested| {
+                nested_scroll_can_consume(
+                    nested.bounds(),
+                    window.mouse_position(),
+                    nested.offset().y,
+                    nested.max_offset().y,
+                    delta,
+                )
+            }) {
+                return;
+            }
             let offset = handle.offset();
             let max = handle.max_offset().y.as_f32().max(0.0);
             if max <= 0.0 {
@@ -470,12 +492,31 @@ impl Element for SmoothScroll {
     }
 }
 
+fn nested_scroll_can_consume(
+    bounds: Bounds<Pixels>,
+    cursor: Point<Pixels>,
+    offset: Pixels,
+    max_offset: Pixels,
+    delta: f32,
+) -> bool {
+    if !bounds.contains(&cursor) || max_offset <= px(0.) || delta.abs() <= EPSILON {
+        return false;
+    }
+    if delta < 0.0 {
+        offset > -max_offset + px(EPSILON)
+    } else {
+        offset < px(-EPSILON)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{ScrollSpring, WHEEL_PIXELS_PER_LINE, wheel_scroll_pixels};
-    use gpui_kit::{ScrollDelta, point, px};
+    use super::{
+        ScrollSpring, WHEEL_PIXELS_PER_LINE, nested_scroll_can_consume, wheel_scroll_pixels,
+    };
+    use gpui_kit::{Bounds, ScrollDelta, point, px, size};
 
     #[test]
     fn wheel_events_use_scroll_standard_pixels_and_ignore_other_axes() {
@@ -488,6 +529,49 @@ mod tests {
         assert_eq!(pixels, -12.5);
         assert!(wheel_scroll_pixels(ScrollDelta::Lines(point(1.0, 0.0))).is_none());
         assert!(wheel_scroll_pixels(ScrollDelta::Pixels(point(px(1.0), px(0.0)))).is_none());
+    }
+
+    #[test]
+    fn nested_scroll_consumes_only_inside_its_bounds_and_while_it_has_room() {
+        let bounds = Bounds::new(point(px(10.), px(20.)), size(px(200.), px(100.)));
+        let inside = point(px(50.), px(50.));
+        let outside = point(px(5.), px(50.));
+
+        assert!(nested_scroll_can_consume(
+            bounds,
+            inside,
+            px(0.),
+            px(400.),
+            -100.0,
+        ));
+        assert!(!nested_scroll_can_consume(
+            bounds,
+            inside,
+            px(-400.),
+            px(400.),
+            -100.0,
+        ));
+        assert!(nested_scroll_can_consume(
+            bounds,
+            inside,
+            px(-400.),
+            px(400.),
+            100.0,
+        ));
+        assert!(!nested_scroll_can_consume(
+            bounds,
+            inside,
+            px(0.),
+            px(400.),
+            100.0,
+        ));
+        assert!(!nested_scroll_can_consume(
+            bounds,
+            outside,
+            px(0.),
+            px(400.),
+            -100.0,
+        ));
     }
 
     #[test]
