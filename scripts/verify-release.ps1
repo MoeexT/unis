@@ -78,9 +78,20 @@ foreach ($name in $expectedFiles) {
 
 if (-not $SkipRunVersion) {
     $portablePath = Join-Path $releaseDir $portableName
-    $reportedVersion = (& $portablePath --version | Out-String).Trim()
-    if ($LASTEXITCODE -ne 0) {
-        throw "Portable executable --version failed with exit code $LASTEXITCODE."
+    $stdoutPath = [System.IO.Path]::GetTempFileName()
+    $stderrPath = [System.IO.Path]::GetTempFileName()
+    try {
+        # The release executable uses the Windows GUI subsystem, so PowerShell's
+        # call operator does not wait for it or capture its output. Redirect
+        # explicitly and wait on the process handle instead.
+        $process = Start-Process -FilePath $portablePath -ArgumentList @('--version') -Wait -PassThru -WindowStyle Hidden -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath
+        if ($process.ExitCode -ne 0) {
+            $errorText = ((Get-Content -LiteralPath $stderrPath -Raw -ErrorAction SilentlyContinue) | Out-String).Trim()
+            throw "Portable executable --version failed with exit code $($process.ExitCode): $errorText"
+        }
+        $reportedVersion = ((Get-Content -LiteralPath $stdoutPath -Raw -Encoding UTF8 -ErrorAction SilentlyContinue) | Out-String).Trim()
+    } finally {
+        Remove-Item -LiteralPath $stdoutPath, $stderrPath -Force -ErrorAction SilentlyContinue
     }
     if ($reportedVersion -ne "unis $Version") {
         throw "Portable executable reports '$reportedVersion', expected 'unis $Version'."

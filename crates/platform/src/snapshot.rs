@@ -905,12 +905,21 @@ mod tests {
         FilesystemKind, LeftoverSource, OwnershipEvidence, PathSnapshotRoot, RegistryHive,
         RegistryKeyRef, RegistrySnapshotEntry, RegistrySnapshotRoot, RegistryView, SnapshotPlan,
     };
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WOW64_64KEY, KEY_WRITE, REG_SAM_FLAGS, REG_SZ,
+        RegCloseKey, RegCreateKeyExW, RegDeleteKeyExW, RegDeleteTreeW, RegOpenKeyExW,
+        RegSetValueExW,
+    };
+    use windows::core::PCWSTR;
 
     use super::{
         SnapshotLimits, SnapshotObserver, SnapshotPhase, SnapshotProgress, SnapshotSource,
         WindowsSnapshotSource,
     };
     use crate::PlatformError;
+
+    const KEY_DELETE: REG_SAM_FLAGS = REG_SAM_FLAGS(0x0001_0000);
 
     struct RecordingSnapshotObserver {
         events: Vec<SnapshotProgress>,
@@ -1178,10 +1187,89 @@ mod tests {
     #[test]
     #[ignore = "reads the real Windows registry; run only with UNIS_DISPOSABLE_MACHINE=1"]
     fn captures_real_registry_key() {
+        fn wide(value: &str) -> Vec<u16> {
+            value.encode_utf16().chain(std::iter::once(0)).collect()
+        }
+
+        fn create_key(path: &str) -> HKEY {
+            let path = wide(path);
+            let mut handle = HKEY::default();
+            // SAFETY: the path is NUL-terminated and `handle` is a valid out pointer.
+            let code = unsafe {
+                RegCreateKeyExW(
+                    HKEY_CURRENT_USER,
+                    PCWSTR(path.as_ptr()),
+                    None,
+                    PCWSTR::null(),
+                    windows::Win32::System::Registry::REG_OPTION_NON_VOLATILE,
+                    KEY_READ | KEY_WRITE | KEY_WOW64_64KEY,
+                    None,
+                    &raw mut handle,
+                    None,
+                )
+            };
+            assert_eq!(code, ERROR_SUCCESS);
+            handle
+        }
+
+        fn set_sz(handle: HKEY, name: &str, value: &str) {
+            let name = wide(name);
+            let data: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
+            let bytes: Vec<u8> = data.iter().flat_map(|unit| unit.to_le_bytes()).collect();
+            // SAFETY: the name is NUL-terminated and the bytes outlive the call.
+            let code = unsafe {
+                RegSetValueExW(handle, PCWSTR(name.as_ptr()), None, REG_SZ, Some(&bytes))
+            };
+            assert_eq!(code, ERROR_SUCCESS);
+        }
+
+        fn delete_under_contoso(root_path: &str) {
+            let (parent, leaf) = root_path.rsplit_once('\\').expect("parent path");
+            let parent = wide(parent);
+            let leaf = wide(leaf);
+            let mut handle = HKEY::default();
+            // SAFETY: the parent path is NUL-terminated and `handle` is a valid out pointer.
+            let code = unsafe {
+                RegOpenKeyExW(
+                    HKEY_CURRENT_USER,
+                    PCWSTR(parent.as_ptr()),
+                    None,
+                    KEY_READ | KEY_WRITE | KEY_DELETE | KEY_WOW64_64KEY,
+                    &raw mut handle,
+                )
+            };
+            if code == ERROR_SUCCESS {
+                // SAFETY: the parent handle is open for delete and `leaf` is NUL-terminated.
+                let _ = unsafe { RegDeleteTreeW(handle, PCWSTR(leaf.as_ptr())) };
+                // SAFETY: `leaf` is NUL-terminated and the handle is open in the 64-bit view.
+                let _ = unsafe {
+                    RegDeleteKeyExW(handle, PCWSTR(leaf.as_ptr()), KEY_WOW64_64KEY.0, None)
+                };
+                // SAFETY: `handle` came from a successful open and is closed once.
+                unsafe {
+                    let _ = RegCloseKey(handle);
+                }
+            }
+        }
+
+        let root_path = format!(r"Software\Contoso\unis-snapshot-{}", std::process::id());
+        delete_under_contoso(&root_path);
+        let target_path = format!(r"{root_path}\target");
+        let root = create_key(&root_path);
+        let target = create_key(&target_path);
+        set_sz(target, "Mode", "test");
+        let child = create_key(&format!(r"{target_path}\Settings"));
+        // SAFETY: each handle came from a successful create and is closed once.
+        unsafe {
+            let _ = RegCloseKey(child);
+            let _ = RegCloseKey(target);
+            let _ = RegCloseKey(root);
+        }
+
         let key = RegistryKeyRef::new(
             RegistryHive::CurrentUser,
             RegistryView::Registry64,
-            r"Software\Microsoft\Windows\CurrentVersion\Uninstall",
+            target_path.clone(),
         );
         let plan = SnapshotPlan {
             paths: Vec::new(),
@@ -1197,13 +1285,24 @@ mod tests {
         let snapshot = WindowsSnapshotSource::new()
             .capture(&plan)
             .expect("real registry snapshot");
+        let has_key = |expected: &str| {
+            snapshot.registry.values().any(|entry| {
+                matches!(
+                    entry,
+                    RegistrySnapshotEntry::Key { path, .. }
+                        if unis_core::normalize_registry_path(path).as_deref()
+                            == unis_core::normalize_registry_path(expected).as_deref()
+                )
+            })
+        };
+        assert!(has_key(&target_path));
+        assert!(has_key(&format!(r"{target_path}\Settings")));
         assert!(snapshot.registry.values().any(|entry| {
             matches!(
                 entry,
-                RegistrySnapshotEntry::Key { path, .. }
-                    if key.normalized_path().as_deref()
-                        == unis_core::normalize_registry_path(path).as_deref()
+                RegistrySnapshotEntry::Value { name, .. } if name == "Mode"
             )
         }));
+        delete_under_contoso(&root_path);
     }
 }

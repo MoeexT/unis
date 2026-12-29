@@ -186,16 +186,27 @@ function Invoke-UnisJson {
         [string[]]$Arguments,
         [string]$Label
     )
-    $output = & $Exe @Arguments
-    $code = $LASTEXITCODE
-    if ($code -ne 0) {
-        throw "$Label failed with exit code $code"
+    $stdoutPath = [System.IO.Path]::GetTempFileName()
+    $stderrPath = [System.IO.Path]::GetTempFileName()
+    try {
+        # Redirect explicitly so both the console shim and the GUI-subsystem
+        # portable executable deliver their JSON output and exit code.
+        $process = Start-Process -FilePath $Exe -ArgumentList $Arguments -Wait -PassThru -WindowStyle Hidden -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath
+        if ($process.ExitCode -ne 0) {
+            $errorText = ''
+            if (Test-Path -LiteralPath $stderrPath) {
+                $errorText = ((Get-Content -LiteralPath $stderrPath -Raw -ErrorAction SilentlyContinue) | Out-String).Trim()
+            }
+            throw "$Label failed with exit code $($process.ExitCode): $errorText"
+        }
+        $text = ((Get-Content -LiteralPath $stdoutPath -Raw -Encoding UTF8 -ErrorAction SilentlyContinue) | Out-String).Trim()
+        if (-not $text) {
+            throw "$Label returned no JSON output"
+        }
+        return $text | ConvertFrom-Json
+    } finally {
+        Remove-Item -LiteralPath $stdoutPath, $stderrPath -Force -ErrorAction SilentlyContinue
     }
-    $text = (($output | Out-String).Trim())
-    if (-not $text) {
-        throw "$Label returned no JSON output"
-    }
-    return $text | ConvertFrom-Json
 }
 
 $installed = $false
@@ -217,10 +228,12 @@ try {
     $installDir = Split-Path -Parent $uninstaller
     Assert-File -Path $uninstaller -Description 'Inno uninstaller'
     $unisExe = Join-Path $installDir 'unis.exe'
+    $unisCli = Join-Path $installDir 'unis.com'
     Assert-File -Path $unisExe -Description 'Installed unis.exe'
+    Assert-File -Path $unisCli -Description 'Installed CLI shim unis.com'
     Assert-File -Path (Join-Path $installDir 'LICENSE.txt') -Description 'Installed license'
 
-    $installedDry = Invoke-UnisJson -Exe $unisExe -Arguments @('--uninstall', '--dry-run', '--json') -Label 'Installed dry-run'
+    $installedDry = Invoke-UnisJson -Exe $unisCli -Arguments @('--uninstall', '--dry-run', '--json') -Label 'Installed dry-run'
     if (-not $installedDry.dry_run -or -not $installedDry.installed -or $installedDry.uninstaller_started) {
         throw 'Installed unis.exe did not report an installed self-uninstall plan'
     }
@@ -247,6 +260,7 @@ try {
         throw 'Overwrite install changed the installation directory'
     }
     Assert-File -Path $unisExe -Description 'unis.exe after overwrite install'
+    Assert-File -Path $unisCli -Description 'unis.com after overwrite install'
     Assert-File -Path (Join-Path $installDir 'unins000.exe') -Description 'unins000.exe after overwrite install'
     if ([System.IO.File]::ReadAllText($settingsPath) -ne '{"theme":"dark"}') {
         throw 'Settings were not preserved by overwrite install'
@@ -254,7 +268,7 @@ try {
     if ([System.IO.File]::ReadAllText($backupMarker) -ne 'backup') {
         throw 'Quarantine backup was not preserved by overwrite install'
     }
-    $upgradedDry = Invoke-UnisJson -Exe $unisExe -Arguments @('--uninstall', '--dry-run', '--json') -Label 'Upgraded dry-run'
+    $upgradedDry = Invoke-UnisJson -Exe $unisCli -Arguments @('--uninstall', '--dry-run', '--json') -Label 'Upgraded dry-run'
     if (-not $upgradedDry.installed) {
         throw 'Upgraded unis.exe did not detect its Inno uninstaller'
     }

@@ -206,10 +206,8 @@ mod tests {
         let packages = WindowsAppxPackages
             .read_appx_packages()
             .expect("AppX packages");
-        assert!(
-            !packages.is_empty(),
-            "a Windows installation has AppX packages"
-        );
+        // Fresh server images and new user profiles can legitimately have no
+        // registered packages, so only the shape of each returned record is checked.
         for package in &packages {
             assert!(!package.family_name.trim().is_empty());
         }

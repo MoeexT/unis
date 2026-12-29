@@ -3993,13 +3993,15 @@ mod tests {
         use unis_core::{LeftoverTarget, RegistryHive, RegistryKeyRef, RegistryView};
         use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
         use windows::Win32::System::Registry::{
-            HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WOW64_64KEY, KEY_WRITE, REG_DWORD, REG_SZ,
-            REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteKeyExW, RegDeleteTreeW,
-            RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+            HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WOW64_64KEY, KEY_WRITE, REG_DWORD,
+            REG_SAM_FLAGS, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteKeyExW,
+            RegDeleteTreeW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
         };
         use windows::core::PCWSTR;
 
         use super::*;
+
+        const KEY_DELETE: REG_SAM_FLAGS = REG_SAM_FLAGS(0x0001_0000);
 
         fn wide(value: &str) -> Vec<u16> {
             value.encode_utf16().chain([0]).collect()
@@ -4098,7 +4100,7 @@ mod tests {
                     HKEY_CURRENT_USER,
                     PCWSTR(parent.as_ptr()),
                     None,
-                    KEY_READ | KEY_WRITE | KEY_WOW64_64KEY,
+                    KEY_READ | KEY_WRITE | KEY_DELETE | KEY_WOW64_64KEY,
                     &raw mut handle,
                 )
             };
@@ -4121,7 +4123,12 @@ mod tests {
         #[test]
         #[ignore = "writes the real Windows registry; run only with UNIS_DISPOSABLE_MACHINE=1"]
         fn backs_up_and_restores_a_real_registry_key() {
-            let path = format!(r"Software\Contoso\unis-backup-test-{}", std::process::id());
+            let root_path = format!(
+                r"Software\Contoso\unis-backup-parent-{}",
+                std::process::id()
+            );
+            let path = format!(r"{root_path}\target");
+            delete_key(&root_path);
             delete_key(&path);
             let root = create_key(&path);
             set_sz(root, "", "Contoso");
@@ -4197,6 +4204,7 @@ mod tests {
                 let _ = RegCloseKey(restored);
             }
             delete_key(&path);
+            delete_key(&root_path);
         }
 
         #[test]
@@ -4230,10 +4238,14 @@ mod tests {
         #[test]
         #[ignore = "writes the real Windows registry; run only with UNIS_DISPOSABLE_MACHINE=1"]
         fn permanently_deletes_a_real_registry_key() {
-            let path = format!(
-                r"Software\Contoso\unis-direct-delete-test-{}",
+            // Each ignored test uses its own parent key so concurrent test
+            // threads never delete sibling keys under a shared parent.
+            let root_path = format!(
+                r"Software\Contoso\unis-direct-parent-{}",
                 std::process::id()
             );
+            let path = format!(r"{root_path}\target");
+            delete_key(&root_path);
             delete_key(&path);
             let root = create_key(&path);
             set_sz(root, "Mode", "permanent");
@@ -4263,6 +4275,7 @@ mod tests {
             assert!(!key_exists(&path));
             assert!(store.list_backups().expect("list").is_empty());
             delete_key(&path);
+            delete_key(&root_path);
         }
     }
 }
