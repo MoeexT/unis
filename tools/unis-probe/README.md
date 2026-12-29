@@ -66,7 +66,7 @@ Review the resulting PNG images before replacing committed baselines. They cover
 - `uninstall-progress-cancel.json`: hide and restore a waiting uninstall, request cancel-wait, verify the disabled cancelling state, accurate keep-running explanation, and that no scan starts.
 - `cleanup-progress-cancel.json`: hide and restore cleanup, request cancellation, verify accurate rollback outcome, then open **Review leftovers** and see the retained selection and cancellation state.
 - `cleanup-rescan.json`: clean starts a visible refresh task in the workspace, drops a vanished item, preserves surviving selections, and then shows confirmation for remaining targets.
-- `scan-global.json`: **Scan this PC** above the secondary exact-name section, review-only global results, park/resume/discard in the review strip, cached **View last results**, and explicit **Rescan**.
+- `scan-global.json`: the Cleanup page's **Scan leftovers** card with **Scan this PC** above the secondary exact-name section, review-only global results, park/resume/discard in the review strip, cached **View last results**, and explicit **Rescan**.
 - `cleanup-nothing-to-do.json`: selected targets vanish before cleanup; a calm workspace outcome reports no work and no backup.
 - `backups-restore.json`: backup status, list, restore conflicts and explicit overwrite, permanent backup deletion confirmation, and language/theme coverage.
 - `settings.json`: top navigation, the persistent Settings page, language, theme, reset all, Esc keeping Settings open, keyboard page shortcuts, and all supported scales.

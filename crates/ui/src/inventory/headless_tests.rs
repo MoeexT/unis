@@ -4878,9 +4878,18 @@ fn open_cleanup_confirm(cx: &mut gpui_kit::VisualTestContext) {
     cx.update(|window, cx| window.render_frame(cx));
 }
 
-fn open_scan_from_toolbar(cx: &mut gpui_kit::VisualTestContext) {
+fn open_scan_from_cleanup_page(cx: &mut gpui_kit::VisualTestContext) {
+    cx.executor().advance_clock(Duration::from_millis(250));
     cx.update(|window, cx| {
-        window.click("scan-uninstalled", cx);
+        window.click("nav-cleanup", cx);
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+    });
+    cx.executor().advance_clock(Duration::from_millis(250));
+    cx.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+        window.click("scan-target-input", cx);
         window.render_frame(cx);
     });
 }
@@ -4896,6 +4905,7 @@ fn settle_scroll(cx: &mut gpui_kit::VisualTestContext) {
 }
 
 fn submit_manual_scan(cx: &mut gpui_kit::VisualTestContext, target: &str) {
+    cx.simulate_keystrokes("ctrl-a backspace");
     cx.simulate_input(target);
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
@@ -5020,7 +5030,7 @@ fn plan_error_keeps_dialog_open_and_blocks_execution(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn scans_uninstalled_leftovers_from_toolbar_dialog(cx: &mut TestAppContext) {
+fn scans_uninstalled_leftovers_from_cleanup_page(cx: &mut TestAppContext) {
     let actions = Arc::new(FakeActions::new());
     let (view, cx) = open_view_with_actions(
         cx,
@@ -5030,23 +5040,55 @@ fn scans_uninstalled_leftovers_from_toolbar_dialog(cx: &mut TestAppContext) {
     );
     cx.run_until_parked();
     cx.update(|window, cx| window.render_frame(cx));
+    cx.update(|window, _| {
+        assert!(
+            window.try_find("scan-uninstalled").is_none(),
+            "leftover scanning lives on the Cleanup page, not the list toolbar"
+        );
+    });
+
+    open_scan_from_cleanup_page(cx);
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.page, super::InventoryPage::Cleanup);
+        assert!(view.modal.is_none());
+    });
+    cx.update(|window, _| {
+        assert!(window.try_find("cleanup-scan-card").is_some());
+        assert!(window.try_find("scan-target-input").is_some());
+        assert!(window.try_find("cleanup-scan-exact").is_some());
+    });
 
     cx.update(|window, cx| {
-        window.click("scan-uninstalled", cx);
+        view.update(cx, |view, cx| {
+            view.scan_target_input
+                .update(cx, |input, cx| input.focus(window, cx));
+        });
         window.render_frame(cx);
+        view.read_with(cx, |view, cx| {
+            assert!(
+                view.scan_target_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window),
+                "exact-name input must own focus"
+            );
+        });
     });
-    view.read_with(cx, |view, _| {
-        assert!(matches!(view.modal, Some(Modal::ScanInput { .. })));
+    cx.simulate_input(" ");
+    view.read_with(cx, |view, cx| {
+        assert_eq!(view.scan_target_input.read(cx).value(), " ");
+        assert!(view.tasks.active().is_none());
     });
-    cx.update(|window, _| {
-        assert!(window.try_find("scan-target-input").is_some());
-        assert!(window.try_find("scan-dialog-start").is_some());
-    });
-
     cx.simulate_keystrokes("enter");
+    view.read_with(cx, |view, _| {
+        assert!(
+            view.scan_target_error.is_some(),
+            "empty exact-name input must surface a validation error"
+        );
+    });
     cx.update(|window, cx| window.render_frame(cx));
     cx.update(|window, _| {
-        assert!(window.try_find("scan-dialog-error").is_some());
+        assert!(window.try_find("cleanup-scan-error").is_some());
     });
     assert!(
         !actions
@@ -5093,10 +5135,7 @@ fn manual_leftover_scan_failure_stays_in_the_workspace_with_retry(cx: &mut TestA
         open_view_with_actions(cx, FakeSource::ok(fixture_apps()), actions, Locale::En);
     cx.run_until_parked();
     cx.update(|window, cx| window.render_frame(cx));
-    cx.update(|window, cx| {
-        window.click("scan-uninstalled", cx);
-        window.render_frame(cx);
-    });
+    open_scan_from_cleanup_page(cx);
     cx.simulate_input("Contoso");
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
@@ -5122,20 +5161,22 @@ fn manual_leftover_scan_failure_stays_in_the_workspace_with_retry(cx: &mut TestA
 }
 
 #[gpui_kit::test]
-fn scan_dialog_puts_global_scan_first_and_keeps_exact_name_secondary(cx: &mut TestAppContext) {
+fn cleanup_scan_card_puts_global_scan_first_and_keeps_exact_name_secondary(
+    cx: &mut TestAppContext,
+) {
     let actions = Arc::new(FakeActions::new());
     let (view, cx) =
         open_view_with_actions(cx, FakeSource::ok(fixture_apps()), actions, Locale::En);
     cx.run_until_parked();
     cx.update(|window, cx| window.render_frame(cx));
-    open_scan_from_toolbar(cx);
+    open_scan_from_cleanup_page(cx);
     cx.update(|window, _| {
-        let global = window.find("scan-global-section").bounds();
-        let exact = window.find("scan-exact-section").bounds();
+        let global = window.find("scan-global").bounds();
+        let exact = window.find("cleanup-scan-exact-section").bounds();
         let input = window.find("scan-target-input").bounds();
         assert_eq!(window.find("scan-global").label(), Some("Scan this PC"));
         assert_eq!(
-            window.find("scan-dialog-start").label(),
+            window.find("cleanup-scan-exact").label(),
             Some("Scan by exact name")
         );
         assert!(
@@ -5148,7 +5189,8 @@ fn scan_dialog_puts_global_scan_first_and_keeps_exact_name_secondary(cx: &mut Te
         );
     });
     view.read_with(cx, |view, _| {
-        assert!(matches!(view.modal, Some(Modal::ScanInput { .. })));
+        assert_eq!(view.page, super::InventoryPage::Cleanup);
+        assert!(view.modal.is_none());
     });
 }
 
@@ -5168,7 +5210,7 @@ fn cancelled_global_scan_reports_its_phase_and_offers_retry_without_caching(
     );
     cx.run_until_parked();
     cx.update(|window, cx| window.render_frame(cx));
-    open_scan_from_toolbar(cx);
+    open_scan_from_cleanup_page(cx);
     cx.update(|window, cx| {
         window.click("scan-global", cx);
         window.render_frame(cx);
@@ -5231,7 +5273,7 @@ fn cancelled_exact_name_scan_keeps_the_target_for_retry(cx: &mut TestAppContext)
     );
     cx.run_until_parked();
     cx.update(|window, cx| window.render_frame(cx));
-    open_scan_from_toolbar(cx);
+    open_scan_from_cleanup_page(cx);
     cx.simulate_input("Contoso");
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
@@ -5569,7 +5611,7 @@ fn cancelled_cleanup_rescan_keeps_preview_without_confirming_cleanup(cx: &mut Te
     );
     cx.run_until_parked();
     cx.update(|window, cx| window.render_frame(cx));
-    open_scan_from_toolbar(cx);
+    open_scan_from_cleanup_page(cx);
     cx.update(|window, cx| window.click("scan-global", cx));
     cx.run_until_parked();
     cx.update(|window, cx| window.render_frame(cx));
@@ -5579,7 +5621,7 @@ fn cancelled_cleanup_rescan_keeps_preview_without_confirming_cleanup(cx: &mut Te
         window.render_frame(cx);
     });
     close_leftover_preview(cx);
-    open_scan_from_toolbar(cx);
+    open_scan_from_cleanup_page(cx);
     cx.update(|window, cx| window.click("scan-global", cx));
     cx.run_until_parked();
     cx.update(|window, cx| window.render_frame(cx));
@@ -5647,7 +5689,7 @@ fn cancelled_global_rescan_keeps_cached_results(cx: &mut TestAppContext) {
     );
     cx.run_until_parked();
     cx.update(|window, cx| window.render_frame(cx));
-    open_scan_from_toolbar(cx);
+    open_scan_from_cleanup_page(cx);
     cx.update(|window, cx| window.click("scan-global", cx));
     cx.run_until_parked();
     cx.update(|window, cx| window.render_frame(cx));
@@ -5687,7 +5729,7 @@ fn cancelled_global_rescan_keeps_cached_results(cx: &mut TestAppContext) {
     });
     close_leftover_preview(cx);
 
-    open_scan_from_toolbar(cx);
+    open_scan_from_cleanup_page(cx);
     cx.update(|window, _| {
         assert_eq!(
             window.find("scan-global").label(),
@@ -5767,7 +5809,9 @@ fn manual_leftover_scan_opens_cleanup_confirm_without_redundant_rescan(cx: &mut 
     cx.run_until_parked();
     cx.update(|window, cx| window.render_frame(cx));
     cx.update(|window, cx| {
-        window.click("scan-uninstalled", cx);
+        window.click("nav-cleanup", cx);
+        window.render_frame(cx);
+        window.click("scan-target-input", cx);
         window.render_frame(cx);
     });
     cx.simulate_input("Contoso");
@@ -5807,7 +5851,7 @@ fn manual_leftover_scan_runs_fresh_and_preserves_review_selection(cx: &mut TestA
     cx.run_until_parked();
     cx.update(|window, cx| window.render_frame(cx));
 
-    open_scan_from_toolbar(cx);
+    open_scan_from_cleanup_page(cx);
     submit_manual_scan(cx, "Contoso");
     assert_eq!(
         scan_target_calls(&actions),
@@ -5826,7 +5870,7 @@ fn manual_leftover_scan_runs_fresh_and_preserves_review_selection(cx: &mut TestA
     });
     close_leftover_preview(cx);
 
-    open_scan_from_toolbar(cx);
+    open_scan_from_cleanup_page(cx);
     submit_manual_scan(cx, "  contoso  ");
     assert_eq!(
         scan_target_calls(&actions),
@@ -5884,7 +5928,7 @@ fn manual_leftover_scan_runs_fresh_and_preserves_review_selection(cx: &mut TestA
     close_leftover_preview(cx);
 
     actions.push_scan_result(Ok(leftover_session_filtered(|_| false)));
-    open_scan_from_toolbar(cx);
+    open_scan_from_cleanup_page(cx);
     submit_manual_scan(cx, "EmptyApp");
     view.read_with(cx, |view, _| {
         assert!(
@@ -5893,7 +5937,7 @@ fn manual_leftover_scan_runs_fresh_and_preserves_review_selection(cx: &mut TestA
         );
     });
     close_leftover_preview(cx);
-    open_scan_from_toolbar(cx);
+    open_scan_from_cleanup_page(cx);
     submit_manual_scan(cx, "Fabrikam Viewer");
     assert_eq!(
         scan_target_calls(&actions),
@@ -5919,7 +5963,7 @@ fn successful_cleanup_invalidates_cached_leftover_scans(cx: &mut TestAppContext)
     cx.run_until_parked();
     cx.update(|window, cx| window.render_frame(cx));
 
-    open_scan_from_toolbar(cx);
+    open_scan_from_cleanup_page(cx);
     submit_manual_scan(cx, "Contoso");
     assert_eq!(scan_target_calls(&actions).len(), 1);
 
@@ -5950,7 +5994,7 @@ fn successful_cleanup_invalidates_cached_leftover_scans(cx: &mut TestAppContext)
         window.render_frame(cx);
     });
 
-    open_scan_from_toolbar(cx);
+    open_scan_from_cleanup_page(cx);
     submit_manual_scan(cx, "Contoso");
     assert_eq!(
         scan_target_calls(&actions).len(),
@@ -5974,12 +6018,9 @@ fn global_leftover_scan_shows_review_only_preview(cx: &mut TestAppContext) {
     );
     cx.run_until_parked();
     cx.update(|window, cx| window.render_frame(cx));
-    cx.update(|window, cx| {
-        window.click("scan-uninstalled", cx);
-        window.render_frame(cx);
-    });
+    open_scan_from_cleanup_page(cx);
     cx.update(|window, _| {
-        assert!(window.try_find("scan-global-section").is_some());
+        assert!(window.try_find("cleanup-scan-card").is_some());
         assert!(window.try_find("scan-global").is_some());
     });
     cx.update(|window, cx| {
@@ -6030,10 +6071,7 @@ fn global_leftover_scan_failure_shows_notice(cx: &mut TestAppContext) {
         open_view_with_actions(cx, FakeSource::ok(fixture_apps()), actions, Locale::En);
     cx.run_until_parked();
     cx.update(|window, cx| window.render_frame(cx));
-    cx.update(|window, cx| {
-        window.click("scan-uninstalled", cx);
-        window.render_frame(cx);
-    });
+    open_scan_from_cleanup_page(cx);
     cx.update(|window, cx| {
         window.click("scan-global", cx);
     });
@@ -6068,10 +6106,7 @@ fn global_leftover_scan_verifies_selected_items_when_reopened_from_cache(cx: &mu
     );
     cx.run_until_parked();
     cx.update(|window, cx| window.render_frame(cx));
-    cx.update(|window, cx| {
-        window.click("scan-uninstalled", cx);
-        window.render_frame(cx);
-    });
+    open_scan_from_cleanup_page(cx);
     cx.update(|window, cx| {
         window.click("scan-global", cx);
     });
@@ -6084,7 +6119,7 @@ fn global_leftover_scan_verifies_selected_items_when_reopened_from_cache(cx: &mu
     });
     // Close and reopen via "View last results" so the review comes from cache.
     close_leftover_preview(cx);
-    open_scan_from_toolbar(cx);
+    open_scan_from_cleanup_page(cx);
     cx.update(|window, cx| window.click("scan-global", cx));
     cx.run_until_parked();
     cx.update(|window, cx| window.render_frame(cx));
@@ -6151,10 +6186,7 @@ fn global_leftover_scan_uses_localized_scope(cx: &mut TestAppContext) {
         open_view_with_actions(cx, FakeSource::ok(fixture_apps()), actions, Locale::ZhCn);
     cx.run_until_parked();
     cx.update(|window, cx| window.render_frame(cx));
-    cx.update(|window, cx| {
-        window.click("scan-uninstalled", cx);
-        window.render_frame(cx);
-    });
+    open_scan_from_cleanup_page(cx);
     cx.update(|window, cx| {
         window.click("scan-global", cx);
     });
@@ -6179,7 +6211,7 @@ fn global_leftover_scan_reuses_cache_until_rescan(cx: &mut TestAppContext) {
     cx.run_until_parked();
     cx.update(|window, cx| window.render_frame(cx));
 
-    open_scan_from_toolbar(cx);
+    open_scan_from_cleanup_page(cx);
     cx.update(|window, cx| window.click("scan-global", cx));
     cx.run_until_parked();
     cx.update(|window, cx| window.render_frame(cx));
@@ -6197,9 +6229,9 @@ fn global_leftover_scan_reuses_cache_until_rescan(cx: &mut TestAppContext) {
     close_leftover_preview(cx);
     view.read_with(cx, |view, _| assert!(view.modal.is_none()));
 
-    open_scan_from_toolbar(cx);
+    open_scan_from_cleanup_page(cx);
     cx.update(|window, _| {
-        assert!(window.try_find("scan-global-section").is_some());
+        assert!(window.try_find("cleanup-scan-card").is_some());
         assert_eq!(
             window.find("scan-global").label(),
             Some("View last results")
@@ -6281,7 +6313,7 @@ fn global_leftover_scan_reuses_cache_until_rescan(cx: &mut TestAppContext) {
     cx.update(|window, _| assert!(window.try_find("leftover-refresh-error").is_some()));
     close_leftover_preview(cx);
 
-    open_scan_from_toolbar(cx);
+    open_scan_from_cleanup_page(cx);
     cx.update(|window, cx| window.click("scan-global", cx));
     cx.run_until_parked();
     cx.update(|window, cx| window.render_frame(cx));
@@ -6604,7 +6636,11 @@ fn cleanup_reports_nothing_to_do_when_targets_already_disappeared(cx: &mut TestA
         let outcome = view.tasks.outcome().expect("nothing-to-clean outcome");
         assert_eq!(outcome.tone, NoticeTone::Info);
         assert_eq!(outcome.title, "No leftovers to clean");
-        assert!(outcome.body.contains("already removed"), "{}", outcome.body);
+        assert!(
+            outcome.body.contains("already removed"),
+            "{}",
+            outcome.body
+        );
         assert!(
             outcome.body.contains("no backup was created"),
             "{}",
@@ -6769,7 +6805,11 @@ fn cleanup_rescan_reports_nothing_left_without_running_cleanup(cx: &mut TestAppC
         let outcome = view.tasks.outcome().expect("no-leftovers outcome");
         assert_eq!(outcome.tone, NoticeTone::Info);
         assert_eq!(outcome.title, "No leftovers to clean");
-        assert!(outcome.body.contains("already removed"), "{}", outcome.body);
+        assert!(
+            outcome.body.contains("already removed"),
+            "{}",
+            outcome.body
+        );
         assert!(outcome.action.is_none());
     });
     let calls = actions.calls();
@@ -7681,12 +7721,12 @@ fn uninstall_and_cleanup_dialogs_fit_at_supported_scales(cx: &mut TestAppContext
 }
 
 #[gpui_kit::test]
-fn scan_dialog_fits_at_supported_scales(cx: &mut TestAppContext) {
+fn cleanup_scan_card_fits_at_supported_scales(cx: &mut TestAppContext) {
     let (view, cx) = open_view(cx, FakeSource::ok(fixture_apps()), Locale::En);
     cx.run_until_parked();
     cx.update(|window, cx| window.render_frame(cx));
     cx.update(|window, cx| {
-        window.click("scan-uninstalled", cx);
+        window.click("nav-cleanup", cx);
         window.render_frame(cx);
     });
     let handle = cx.windows()[0];
@@ -7695,26 +7735,25 @@ fn scan_dialog_fits_at_supported_scales(cx: &mut TestAppContext) {
         cx.simulate_window_resize(handle, size(px(900.), px(560.)));
         cx.update(|window, cx| {
             window.render_frame(cx);
-            let card = window.find("modal-card").bounds();
+            let card = window.find("cleanup-scan-card").bounds();
+            let global = window.find("scan-global").bounds();
             let input = window.find("scan-target-input").bounds();
-            let start = window.find("scan-dialog-start").bounds();
+            let start = window.find("cleanup-scan-exact").bounds();
             assert!(card.origin.x >= px(0.) && card.origin.y >= px(0.));
             assert!(
                 card.origin.x + card.size.width <= px(901.),
-                "scan dialog overflows horizontally at {scale}"
+                "cleanup scan card overflows horizontally at {scale}"
             );
-            assert!(
-                card.origin.y + card.size.height <= px(561.),
-                "scan dialog overflows vertically at {scale}"
-            );
+            assert!(global.size.width > px(0.), "global scan visible at {scale}");
+            assert!(global.origin.x + global.size.width <= px(901.));
             assert!(input.size.width > px(0.), "scan input visible at {scale}");
             assert!(start.size.width > px(0.), "scan button visible at {scale}");
             assert!(start.origin.x + start.size.width <= px(901.));
-            assert!(start.origin.y + start.size.height <= px(561.));
         });
     }
     view.read_with(cx, |view, _| {
-        assert!(matches!(view.modal, Some(Modal::ScanInput { .. })));
+        assert_eq!(view.page, super::InventoryPage::Cleanup);
+        assert!(view.modal.is_none());
     });
 }
 
@@ -7748,18 +7787,7 @@ fn global_leftover_preview_scrolls_with_long_results(cx: &mut TestAppContext) {
     cx.update(|window, cx| window.render_frame(cx));
     let handle = cx.windows()[0];
     cx.simulate_window_resize(handle, size(px(900.), px(560.)));
-    cx.update(|window, cx| {
-        window.click("scan-uninstalled", cx);
-        window.render_frame(cx);
-    });
-    cx.update(|window, cx| {
-        window.scroll(
-            "modal-scroll-body",
-            ScrollDelta::Pixels(point(px(0.), px(-600.))),
-            cx,
-        );
-        window.render_frame(cx);
-    });
+    open_scan_from_cleanup_page(cx);
     cx.update(|window, cx| {
         window.click("scan-global", cx);
     });
@@ -8479,7 +8507,7 @@ fn closed_review_stays_available_with_selection_and_scroll(cx: &mut TestAppConte
     let handle = cx.windows()[0];
     cx.simulate_window_resize(handle, size(px(900.), px(560.)));
 
-    open_scan_from_toolbar(cx);
+    open_scan_from_cleanup_page(cx);
     cx.update(|window, cx| {
         window.click("scan-global", cx);
     });
@@ -8622,7 +8650,7 @@ fn large_global_review_stays_virtualized_and_reopens_from_view_last_results(
     let handle = cx.windows()[0];
     cx.simulate_window_resize(handle, size(px(900.), px(560.)));
 
-    open_scan_from_toolbar(cx);
+    open_scan_from_cleanup_page(cx);
     cx.update(|window, cx| {
         window.click("scan-global", cx);
     });
@@ -8717,7 +8745,7 @@ fn large_global_review_stays_virtualized_and_reopens_from_view_last_results(
         assert!(window.try_find("review-strip").is_some());
     });
 
-    open_scan_from_toolbar(cx);
+    open_scan_from_cleanup_page(cx);
     cx.update(|window, _| {
         assert_eq!(
             window.find("scan-global").label(),
@@ -9159,7 +9187,7 @@ fn review_strip_fits_long_names_at_supported_scales_themes_and_languages(cx: &mu
     cx.run_until_parked();
     cx.update(|window, cx| window.render_frame(cx));
     let handle = cx.windows()[0];
-    open_scan_from_toolbar(cx);
+    open_scan_from_cleanup_page(cx);
     submit_manual_scan(
         cx,
         "Contoso Workspace Companion for Enterprise Teams and Shared Projects",
@@ -10480,7 +10508,7 @@ fn dropping_file_while_review_is_open_parks_review_instead_of_discarding_it(
     cx.run_until_parked();
     cx.update(|window, cx| window.render_frame(cx));
 
-    open_scan_from_toolbar(cx);
+    open_scan_from_cleanup_page(cx);
     submit_manual_scan(cx, "Contoso");
     view.read_with(cx, |view, _| {
         assert!(matches!(view.modal, Some(Modal::Leftovers { .. })));
@@ -10527,7 +10555,7 @@ fn backing_out_of_cached_cleanup_confirm_re_verifies_newly_checked_cached_items(
     cx.update(|window, cx| window.render_frame(cx));
 
     // Initial global scan -> check item 0 -> close -> reopen from cache.
-    open_scan_from_toolbar(cx);
+    open_scan_from_cleanup_page(cx);
     cx.update(|window, cx| window.click("scan-global", cx));
     cx.run_until_parked();
     cx.update(|window, cx| {
@@ -10537,7 +10565,7 @@ fn backing_out_of_cached_cleanup_confirm_re_verifies_newly_checked_cached_items(
     });
     close_leftover_preview(cx);
 
-    open_scan_from_toolbar(cx);
+    open_scan_from_cleanup_page(cx);
     cx.update(|window, cx| window.click("scan-global", cx));
     cx.run_until_parked();
     cx.update(|window, cx| window.render_frame(cx));
@@ -11284,6 +11312,9 @@ fn m12_sweep_runtimes_portable_and_cache_slimming_flows_work(cx: &mut TestAppCon
         window.click("nav-cleanup", cx);
         window.render_frame(cx);
         assert!(window.try_find("cleanup-page").is_some());
+        assert!(window.try_find("cleanup-scan-card").is_some());
+        assert!(window.try_find("scan-global").is_some());
+        assert!(window.try_find("cleanup-scan-exact").is_some());
         window.click("cleanup-firewall", cx);
         window.click("cleanup-scan-broken", cx);
         window.render_frame(cx);
@@ -11311,6 +11342,19 @@ fn m12_sweep_runtimes_portable_and_cache_slimming_flows_work(cx: &mut TestAppCon
     cx.update(|window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("cleanup-broken-item-0").is_some());
+        loop {
+            let current = view.read(cx).cleanup_scroll.offset().y;
+            let bottom = view.read(cx).cleanup_scroll.max_offset().y;
+            if current <= -bottom {
+                break;
+            }
+            let next = (current - px(40.)).max(-bottom);
+            view.update(cx, |view, cx| {
+                view.cleanup_scroll.set_offset(point(px(0.), next));
+                cx.notify();
+            });
+            window.render_frame(cx);
+        }
         window.click("cleanup-open-registry-0", cx);
         window.click("cleanup-scan-runtimes", cx);
         window.render_frame(cx);
@@ -11421,6 +11465,19 @@ fn cleanup_page_fits_at_supported_scales_and_both_languages(cx: &mut TestAppCont
     cx.run_until_parked();
     cx.update(|window, cx| {
         window.render_frame(cx);
+        loop {
+            let current = view.read(cx).cleanup_scroll.offset().y;
+            let bottom = view.read(cx).cleanup_scroll.max_offset().y;
+            if current <= -bottom {
+                break;
+            }
+            let next = (current - px(40.)).max(-bottom);
+            view.update(cx, |view, cx| {
+                view.cleanup_scroll.set_offset(point(px(0.), next));
+                cx.notify();
+            });
+            window.render_frame(cx);
+        }
         window.click("cleanup-scan-runtimes", cx);
         window.render_frame(cx);
     });
@@ -11463,6 +11520,10 @@ fn cleanup_page_fits_at_supported_scales_and_both_languages(cx: &mut TestAppCont
                 assert!(page.origin.x + page.size.width <= px(901.));
                 assert!(page.origin.y + page.size.height <= px(561.));
                 for id in [
+                    "cleanup-scan-card",
+                    "scan-global",
+                    "scan-target-input",
+                    "cleanup-scan-exact",
                     "cleanup-broken-card",
                     "cleanup-scan-broken",
                     "cleanup-broken-item-0",

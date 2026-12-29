@@ -1,4 +1,4 @@
-//! Cleanup page: read-only broken-reference audit and shared-runtime advisor.
+//! Cleanup page: leftover scanning, read-only broken-reference audit, and shared-runtime advisor.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::StyledExt as _;
@@ -6,6 +6,7 @@ use gpui_kit::component::{
     Disableable as _, Icon, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
+    input::Input,
     switch::Switch,
     v_flex,
 };
@@ -76,6 +77,7 @@ impl InventoryView {
             .w_full()
             .max_w(metrics::SETTINGS_CONTENT_WIDTH)
             .gap(metrics::SPACE_4)
+            .child(self.render_scan_leftovers_card(strings, &tokens, cx))
             .child(self.render_broken_refs_card(strings, &tokens, cx))
             .child(self.render_runtimes_card(strings, &tokens, cx));
 
@@ -119,6 +121,123 @@ impl InventoryView {
             .child(header)
             .child(scroll_body)
             .into_any_element()
+    }
+
+    fn render_scan_leftovers_card(
+        &self,
+        strings: &'static Strings,
+        tokens: &theme::Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let cached = self.has_cached_global_scan();
+        let busy = self.tasks.active().is_some();
+        let global_label = if cached {
+            strings.scan_global_view_cached.clone()
+        } else {
+            strings.scan_global_action.clone()
+        };
+        let global_button = action_button("scan-global", global_label.clone(), ActionTone::Primary)
+            .icon(IconName::Monitor)
+            .disabled(busy)
+            .tooltip(strings.scan_global_hint.clone())
+            .accessibility_label(global_label)
+            .on_click(cx.listener(|this, _, window, cx| this.submit_global_scan(window, cx)));
+        let card = tool_card(
+            IconName::ScanSearch,
+            strings.scan_uninstalled.clone(),
+            if cached {
+                strings.scan_global_cached_hint.clone()
+            } else {
+                strings.scan_dialog_body.clone()
+            },
+            global_button.into_any_element(),
+            tokens,
+        )
+        .id("cleanup-scan-card")
+        .test_support();
+
+        let mut exact = v_flex()
+            .id("cleanup-scan-exact-section")
+            .test_support()
+            .w_full()
+            .gap(metrics::SPACE_2)
+            .child(divider(tokens))
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_size(metrics::FONT_MD)
+                            .font_semibold()
+                            .text_color(tokens.text)
+                            .child(strings.scan_exact_title.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(metrics::FONT_XS)
+                            .text_color(tokens.text_muted)
+                            .child(strings.scan_exact_match_hint.clone()),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_end()
+                    .gap(metrics::SPACE_2)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(metrics::SPACE_1)
+                            .child(
+                                div()
+                                    .text_size(metrics::FONT_XS)
+                                    .text_color(tokens.text_muted)
+                                    .child(strings.scan_target_label.clone()),
+                            )
+                            .child(
+                                div().id("scan-target-input").test_support().w_full().child(
+                                    Input::new(&self.scan_target_input)
+                                        .small()
+                                        .aria_label(strings.scan_target_label.clone()),
+                                ),
+                            ),
+                    )
+                    .child(
+                        Button::new("cleanup-scan-exact")
+                            .primary()
+                            .small()
+                            .icon(IconName::Search)
+                            .label(strings.scan_start.clone())
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.submit_cleanup_target_scan(window, cx)
+                            })),
+                    ),
+            );
+        if let Some(error) = &self.scan_target_error {
+            exact = exact.child(
+                h_flex()
+                    .id("cleanup-scan-error")
+                    .test_support()
+                    .items_start()
+                    .gap(metrics::SPACE_2)
+                    .child(
+                        Icon::new(IconName::CircleAlert)
+                            .with_size(metrics::ICON_SM)
+                            .text_color(tokens.danger),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(metrics::FONT_SM)
+                            .text_color(tokens.danger)
+                            .child(error.clone()),
+                    ),
+            );
+        }
+        card.child(exact).into_any_element()
     }
 
     fn render_broken_refs_card(

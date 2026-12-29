@@ -1,5 +1,5 @@
 {
-  "about": "Global leftover scan is the primary scan action. Verify the review-only preview of orphan folders found by the in-memory fake backend, park it in the review strip and resume the same review, then discard it and reopen the cached result through View last results without another backend scan. Rescan refreshes the preview. The exact-name section stays secondary and documents exact, case-insensitive matching. Progress and cancellation use the persistent task workspace and are covered by headless UI tests. Uses an in-memory fake backend; no real scan or cleanup runs.",
+  "about": "The Cleanup page hosts the global leftover scan as the primary scan action. Verify the review-only preview of orphan folders found by the in-memory fake backend, park it in the review strip and resume the same review, then discard it and reopen the cached result through View last results without another backend scan. Rescan refreshes the preview. The exact-name section stays secondary and documents exact, case-insensitive matching. Progress and cancellation use the persistent task workspace and are covered by headless UI tests. Uses an in-memory fake backend; no real scan or cleanup runs.",
   "window": [900, 560],
   "fixture": "global-scan",
   "steps": [
@@ -10,9 +10,9 @@
       "expect": { "selectedId": "contoso", "locale": "zh-CN" }
     },
     {
-      "control": { "click": "scan-uninstalled" },
+      "control": { "click": "nav-cleanup" },
       "wait": 100,
-      "capture": "scan-dialog-zh-light"
+      "capture": "cleanup-scan-card-zh-light"
     },
     {
       "control": { "click": "scan-global" },
@@ -65,9 +65,8 @@
       "wait": 100
     },
     {
-      "control": { "click": "scan-uninstalled" },
       "wait": 100,
-      "capture": "scan-dialog-zh-light-cached"
+      "capture": "cleanup-scan-card-zh-light-cached"
     },
     {
       "control": { "click": "scan-global" },

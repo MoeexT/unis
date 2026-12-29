@@ -16,7 +16,7 @@ use gpui_kit::component::{
     clipboard::Clipboard,
     color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState},
     h_flex,
-    input::{Input, InputEvent, InputState},
+    input::{InputEvent, InputState},
     scroll::ScrollableElement as _,
     status_bar::StatusBar,
     table::{Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState},
@@ -271,6 +271,8 @@ pub struct InventoryView {
     pub(crate) sweep_scanning: bool,
     pub(crate) runtime_advisories: Option<Vec<unis_core::RuntimeAdvisory>>,
     pub(crate) runtime_scanning: bool,
+    pub(crate) scan_target_input: Entity<InputState>,
+    pub(crate) scan_target_error: Option<String>,
     pub(crate) history: HistoryState,
     history_backend: Arc<dyn HistoryBackend>,
     history_generation: u64,
@@ -556,11 +558,6 @@ fn scan_for_rescan(
 }
 
 pub(crate) enum Modal {
-    ScanInput {
-        input: Entity<InputState>,
-        error: Option<String>,
-        notice: Option<String>,
-    },
     OwnershipLookup {
         input: Entity<InputState>,
         window_filter: Entity<InputState>,
@@ -635,7 +632,6 @@ pub(crate) enum Modal {
 
 fn modal_motion_key(modal: &Modal) -> &'static str {
     match modal {
-        Modal::ScanInput { .. } => "scan-input",
         Modal::OwnershipLookup { .. } => "ownership-lookup",
         Modal::OwnershipResult { .. } => "ownership-result",
         Modal::UninstallConfirm { .. } => "uninstall-confirm",
@@ -865,6 +861,9 @@ impl InventoryView {
             InputState::new(window, cx)
                 .placeholder(strings.settings_update_network_proxy_placeholder.clone())
         });
+        let scan_target_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(strings.scan_target_placeholder.clone())
+        });
         let table = cx.new(|cx| {
             let mut delegate = AppTable::new(locale);
             delegate.set_column_widths(settings.column_widths);
@@ -922,6 +921,21 @@ impl InventoryView {
                     this.settings_scroll.set_offset(point(px(0.), px(0.)));
                     cx.notify();
                 }
+            },
+        );
+        let scan_target_subscription = cx.subscribe_in(
+            &scan_target_input,
+            window,
+            |this: &mut Self, input, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => this.submit_cleanup_target_scan(window, cx),
+                InputEvent::Change
+                    if this.scan_target_error.is_some()
+                        && !input.read(cx).value().trim().is_empty() =>
+                {
+                    this.scan_target_error = None;
+                    cx.notify();
+                }
+                _ => {}
             },
         );
         let search_subscription = cx.subscribe_in(
@@ -1013,6 +1027,8 @@ impl InventoryView {
             sweep_scanning: false,
             runtime_advisories: None,
             runtime_scanning: false,
+            scan_target_input,
+            scan_target_error: None,
             history: HistoryState::default(),
             history_backend,
             history_generation: 0,
@@ -1082,6 +1098,7 @@ impl InventoryView {
             _subscriptions: vec![
                 search_subscription,
                 settings_search_subscription,
+                scan_target_subscription,
                 table_subscription,
                 table_resize_observation,
                 base_picker_subscription,
@@ -1618,12 +1635,10 @@ impl InventoryView {
                 .view
                 .update(cx, |view, cx| view.set_locale(locale, cx));
         }
-        if let Some(Modal::ScanInput { input, .. }) = &self.modal {
-            let placeholder = locale.strings().scan_target_placeholder.clone();
-            input.update(cx, |input, cx| {
-                input.set_placeholder(placeholder, window, cx);
-            });
-        }
+        let scan_target_placeholder = locale.strings().scan_target_placeholder.clone();
+        self.scan_target_input.update(cx, |input, cx| {
+            input.set_placeholder(scan_target_placeholder, window, cx);
+        });
         cx.notify();
     }
 
@@ -2221,31 +2236,8 @@ impl InventoryView {
         self.detached_review = None;
     }
 
-    fn open_scan_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tasks.active().is_some() {
-            return;
-        }
-        let strings = self.locale.strings();
-        let placeholder = strings.scan_target_placeholder.clone();
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
-        let subscription = cx.subscribe_in(
-            &input,
-            window,
-            |this: &mut Self, _input, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.submit_scan_dialog(window, cx);
-                }
-            },
-        );
-        self._subscriptions.push(subscription);
-        self.modal = Some(Modal::ScanInput {
-            input: input.clone(),
-            error: None,
-            notice: None,
-        });
-        self.modal_focus.focus(window, cx);
-        input.update(cx, |input, cx| input.focus(window, cx));
-        cx.notify();
+    pub(crate) fn has_cached_global_scan(&self) -> bool {
+        self.leftover_cache.global.is_some()
     }
 
     fn open_ownership_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2665,25 +2657,21 @@ impl InventoryView {
         self.start_target_scan(name, window, cx);
     }
 
-    fn submit_scan_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let target = {
-            let Some(Modal::ScanInput {
-                input,
-                error,
-                notice,
-            }) = &mut self.modal
-            else {
-                return;
-            };
-            let target = input.read(cx).value().trim().to_string();
-            if target.is_empty() {
-                *error = Some(self.locale.strings().scan_empty_error.clone());
-                *notice = None;
-                cx.notify();
-                return;
-            }
-            target
-        };
+    pub(crate) fn submit_cleanup_target_scan(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tasks.active().is_some() {
+            return;
+        }
+        let target = self.scan_target_input.read(cx).value().trim().to_string();
+        if target.is_empty() {
+            self.scan_target_error = Some(self.locale.strings().scan_empty_error.clone());
+            cx.notify();
+            return;
+        }
+        self.scan_target_error = None;
         self.start_target_scan(target, window, cx);
     }
 
@@ -2755,10 +2743,7 @@ impl InventoryView {
         cx.notify();
     }
 
-    fn submit_global_scan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(self.modal, Some(Modal::ScanInput { .. })) {
-            return;
-        }
+    pub(crate) fn submit_global_scan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(session) = self.leftover_cache.global.clone() {
             let scope = self.locale.strings().scan_global_scope.clone();
             self.show_leftover_preview(
@@ -4649,19 +4634,6 @@ impl InventoryView {
             )
             .child(div().flex_1())
             .child(
-                Button::new("scan-uninstalled")
-                    .secondary()
-                    .small()
-                    .icon(IconName::ScanSearch)
-                    .label(strings.scan_uninstalled.clone())
-                    .tooltip(strings.scan_uninstalled_tooltip.clone())
-                    .accessibility_label(strings.scan_uninstalled_tooltip.clone())
-                    .disabled(self.tasks.active().is_some())
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_scan_dialog(window, cx);
-                    })),
-            )
-            .child(
                 Button::new("find-owner")
                     .secondary()
                     .small()
@@ -5723,21 +5695,6 @@ impl InventoryView {
             Modal::Leftovers { view, .. } if !view.read(cx).session().preview().is_empty()
         );
         let (width, card): (Pixels, AnyElement) = match modal {
-            Modal::ScanInput {
-                input,
-                error,
-                notice,
-            } => (
-                px(500.),
-                self.render_scan_modal(
-                    input,
-                    error.as_deref(),
-                    notice.as_deref(),
-                    strings,
-                    &tokens,
-                    cx,
-                ),
-            ),
             Modal::OwnershipLookup {
                 input,
                 window_filter,
@@ -7121,192 +7078,6 @@ impl InventoryView {
             )
             .into_any_element()
     }
-    fn render_scan_modal(
-        &self,
-        input: &Entity<InputState>,
-        error: Option<&str>,
-        notice: Option<&str>,
-        strings: &'static Strings,
-        tokens: &theme::Tokens,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let global_cached = self.leftover_cache.global.is_some();
-        let mut body = v_flex().w_full().gap(metrics::SPACE_4).child(
-            div()
-                .text_size(metrics::FONT_SM)
-                .text_color(tokens.text_muted)
-                .child(strings.scan_dialog_body.clone()),
-        );
-        if let Some(notice) = notice {
-            body = body.child(
-                h_flex()
-                    .id("scan-dialog-notice")
-                    .test_support()
-                    .items_start()
-                    .gap(metrics::SPACE_2)
-                    .rounded(metrics::RADIUS_MD)
-                    .border_1()
-                    .border_color(tokens.border)
-                    .bg(tokens.muted)
-                    .px(metrics::SPACE_3)
-                    .py(metrics::SPACE_2)
-                    .child(
-                        Icon::new(IconName::Info)
-                            .with_size(metrics::ICON_SM)
-                            .text_color(tokens.text_muted),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(metrics::FONT_SM)
-                            .text_color(tokens.text)
-                            .child(notice.to_string()),
-                    ),
-            );
-        }
-        body = body.child(
-            v_flex()
-                .id("scan-global-section")
-                .test_support()
-                .w_full()
-                .gap(metrics::SPACE_2)
-                .rounded(metrics::RADIUS_MD)
-                .border_1()
-                .border_color(if global_cached {
-                    tokens.border
-                } else {
-                    tokens.accent
-                })
-                .bg(tokens.muted)
-                .px(metrics::SPACE_3)
-                .py(metrics::SPACE_3)
-                .child(
-                    div()
-                        .text_size(metrics::FONT_MD)
-                        .font_semibold()
-                        .child(strings.scan_global_title.clone()),
-                )
-                .child(
-                    div()
-                        .text_size(metrics::FONT_SM)
-                        .text_color(tokens.text_muted)
-                        .child(if global_cached {
-                            strings.scan_global_cached_hint.clone()
-                        } else {
-                            strings.scan_global_hint.clone()
-                        }),
-                )
-                .child(
-                    h_flex().child(
-                        Button::new("scan-global")
-                            .primary()
-                            .small()
-                            .icon(IconName::Monitor)
-                            .label(if global_cached {
-                                strings.scan_global_view_cached.clone()
-                            } else {
-                                strings.scan_global_action.clone()
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.submit_global_scan(window, cx)
-                            })),
-                    ),
-                ),
-        );
-        body = body.child(
-            v_flex()
-                .id("scan-exact-section")
-                .test_support()
-                .w_full()
-                .gap(metrics::SPACE_2)
-                .pt(metrics::SPACE_1)
-                .child(
-                    div()
-                        .text_size(metrics::FONT_SM)
-                        .font_semibold()
-                        .text_color(tokens.text_muted)
-                        .child(strings.scan_exact_title.clone()),
-                )
-                .child(
-                    v_flex()
-                        .w_full()
-                        .gap(metrics::SPACE_1)
-                        .child(
-                            div()
-                                .text_size(metrics::FONT_XS)
-                                .text_color(tokens.text_muted)
-                                .child(strings.scan_target_label.clone()),
-                        )
-                        .child(div().id("scan-target-input").test_support().w_full().child(
-                            Input::new(input).aria_label(strings.scan_target_label.clone()),
-                        )),
-                )
-                .child(
-                    div()
-                        .text_size(metrics::FONT_XS)
-                        .text_color(tokens.text_muted)
-                        .child(strings.scan_exact_match_hint.clone()),
-                ),
-        );
-        if let Some(error) = error {
-            body = body.child(
-                h_flex()
-                    .id("scan-dialog-error")
-                    .test_support()
-                    .items_start()
-                    .gap(metrics::SPACE_2)
-                    .rounded(metrics::RADIUS_MD)
-                    .border_1()
-                    .border_color(tokens.danger)
-                    .px(metrics::SPACE_3)
-                    .py(metrics::SPACE_2)
-                    .child(
-                        Icon::new(IconName::CircleAlert)
-                            .with_size(metrics::ICON_SM)
-                            .text_color(tokens.danger),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(metrics::FONT_SM)
-                            .text_color(tokens.danger)
-                            .child(error.to_string()),
-                    ),
-            );
-        }
-        let footer = h_flex()
-            .gap(metrics::SPACE_2)
-            .child(
-                Button::new("scan-dialog-cancel")
-                    .secondary()
-                    .small()
-                    .label(strings.uninstall_cancel.clone())
-                    .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx))),
-            )
-            .child(
-                Button::new("scan-dialog-start")
-                    .primary()
-                    .small()
-                    .icon(IconName::Search)
-                    .label(strings.scan_start.clone())
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.submit_scan_dialog(window, cx)),
-                    ),
-            )
-            .into_any_element();
-        modal_frame(
-            strings.scan_dialog_title.clone(),
-            IconName::ScanSearch,
-            tokens.accent,
-            tokens,
-            true,
-            strings.close.clone(),
-            self.scroll_body(body.into_any_element(), tokens),
-            footer,
-            cx,
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn render_ownership_lookup_modal(
         &self,
