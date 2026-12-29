@@ -42,6 +42,7 @@ No unreleased changes.
 - Broken-reference cleanup deletes only targets captured in the published quarantine manifest, rechecks candidates immediately before changing anything, skips entries that became valid again or still contain unresolved environment variables, and requests elevation only for machine-scope targets.
 - Failed, cancelled, timed-out, or receipt-less uninstall attempts no longer feed names into global leftover scans, and recent uninstall hints are deduplicated case-insensitively and capped at 16.
 - Shared-runtime scanning no longer wanders through reparse points, is bounded to three folder levels and 96 files per app, and no longer misclassifies Java development kits or .NET Framework entries.
+- Permanently removing leftover registry keys no longer fails with an access-denied error, and registry restores and backups correctly detect keys that already exist or are still present.
 
 ### Performance
 

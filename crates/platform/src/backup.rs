@@ -2128,7 +2128,7 @@ mod system {
                 hive_root(key.hive),
                 PCWSTR(path.as_ptr()),
                 None,
-                view_access(key.view),
+                KEY_READ | view_access(key.view),
                 &raw mut handle,
             )
         };
