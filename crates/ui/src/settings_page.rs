@@ -350,6 +350,7 @@ fn about_disclosure_row(
         .gap(metrics::SPACE_3)
         .px(metrics::SPACE_4)
         .py(metrics::SPACE_3)
+        .when(expanded, |this| this.bg(tokens.muted))
         .hover(|this| this.bg(tokens.hover))
         .on_click(on_click)
         .child(
@@ -2871,10 +2872,7 @@ impl InventoryView {
                                     .rounded(metrics::RADIUS_MD)
                                     .bg(tokens.muted)
                                     .p(metrics::SPACE_3)
-                                    .text_size(metrics::FONT_XS)
-                                    .font_family("Consolas")
-                                    .text_color(tokens.text)
-                                    .child(CHANGELOG_MD.trim().to_string()),
+                                    .child(crate::changelog::render_markdown(CHANGELOG_MD, tokens)),
                             ),
                         "settings-about-changelog-entrance",
                         cx,
@@ -2901,11 +2899,6 @@ impl InventoryView {
                     }),
                 ))
                 .when(self.about_licenses_open, |this| {
-                    let combined = format!(
-                        "{}\n\n---\n\n{}",
-                        THIRD_PARTY_LICENSES_MD.trim(),
-                        LICENSE_TEXT.lines().take(32).collect::<Vec<_>>().join("\n")
-                    );
                     this.child(theme::with_entrance(
                         div()
                             .w_full()
@@ -2921,10 +2914,30 @@ impl InventoryView {
                                     .rounded(metrics::RADIUS_MD)
                                     .bg(tokens.muted)
                                     .p(metrics::SPACE_3)
-                                    .text_size(metrics::FONT_XS)
-                                    .font_family("Consolas")
-                                    .text_color(tokens.text)
-                                    .child(combined),
+                                    .child(
+                                        v_flex()
+                                            .w_full()
+                                            .gap(metrics::SPACE_3)
+                                            .child(crate::changelog::render_markdown(
+                                                THIRD_PARTY_LICENSES_MD,
+                                                tokens,
+                                            ))
+                                            .child(div().w_full().h(px(1.)).bg(tokens.border))
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .font_family("Consolas")
+                                                    .text_size(metrics::FONT_XS)
+                                                    .text_color(tokens.text_muted)
+                                                    .child(
+                                                        LICENSE_TEXT
+                                                            .lines()
+                                                            .take(32)
+                                                            .collect::<Vec<_>>()
+                                                            .join("\n"),
+                                                    ),
+                                            ),
+                                    ),
                             ),
                         "settings-about-licenses-entrance",
                         cx,
@@ -2935,7 +2948,9 @@ impl InventoryView {
                 .into_any_element(),
         );
 
-        if let Some(card) = l2_card_group(strings.settings_cat_about.clone(), info_rows, tokens) {
+        if let Some(card) =
+            l2_card_group(strings.settings_group_about_info.clone(), info_rows, tokens)
+        {
             groups.push(card);
         }
 

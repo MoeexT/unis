@@ -1,6 +1,7 @@
 //! GPUI interface for unis.
 
 pub mod actions;
+pub mod changelog;
 pub mod cleanup_page;
 pub mod components;
 pub mod context_menu;
