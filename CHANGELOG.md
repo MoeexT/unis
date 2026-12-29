@@ -4,7 +4,26 @@ All notable user-visible changes to unis, assembled from `changes/` at release t
 
 ## [Unreleased]
 
-No unreleased changes.
+### Added
+
+- Operation History now summarizes total, uninstall, cleanup, and restore counts, presents each record with a tone-tinted icon tile and clearer hierarchy, labels restore records **Restored from backup**, uses consistent filled notice bands, and fades the timeline in according to the motion setting.
+- The installed-app quick-filter bar no longer shows a permanent **All** chip; clicking the active filter chip toggles it off, and a contextual **Clear filter** action appears while a quick filter is active. A quick-filter-only empty state explains that no apps match the active filter and clears only the filter, while a search empty state keeps its own wording and clear-search action.
+
+### Changed
+
+- The Cleanup workspace now shows complete tool explanations without truncation and states the current three-level, 96-file shared-runtime scan scope accurately.
+- Custom accent and base colors now use compact labeled color fields matching the other settings inputs, and About uses a **Release & license details** group heading with a subtle expanded-row background.
+- Release notes and license notices on the About page now render as formatted headings, grouped sections, tables, and bullet lists with inline emphasis instead of raw Markdown source.
+- **Clean cache…** in an app's details pane now opens a confirmation dialog and runs the standard quarantine-backed cleanup (or an explicit permanent deletion) instead of stopping at a read-only preview. Cache and log folders are cleaned by default, configuration folders only when configuration reset is enabled, and suspected user data or saves stay protected; runs are recorded in History and backup runs offer **View backups**.
+- Selected leftover rows now share the accent-tinted background used by selected broken-reference rows, and unselected rows in both Cleanup lists show a hover fill.
+- The leftover review header shows **No items selected** instead of **0 selected, about 0 B** when nothing is checked, such as after a review-only PC scan.
+
+### Fixed
+
+- Broken-reference checks unwrap `cmd /c` and `start` commands and expand environment variables before testing the target executable, so valid wrapper-based context-menu and URL-handler entries are not reported as broken.
+- Shared-runtime entries with no static reference use a neutral advisory pill, and skipped broken references show an information icon instead of a disabled checkbox. **Scan this PC** is the single primary action while exact-name scanning is secondary, **Rescan this PC** appears only while a PC-wide result is open, shared-runtime **Show in list** is a clear secondary action, and icon-only broken-reference actions have accessible names.
+- The Delete shortcut now applies only to installed-app lists, so it no longer opens an uninstall dialog from Settings, History, or Cleanup. Ctrl+F focuses the visible search field of the active page (the app search, the Settings filter, or the Cleanup exact-name field), closing a dialog or a focused field returns focus to that search field or the page root instead of the hidden app search, Ctrl+F is ignored while a dialog is open, and a completed broken-reference cleanup hands focus to its outcome bar.
+- The History page shows its own name in the status bar instead of an installed-app count.
 
 ## [0.2.0] - 2026-12-29
 
