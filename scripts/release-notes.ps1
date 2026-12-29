@@ -47,14 +47,17 @@ $template = @'
 
 ## Downloads
 
-- `unis-{{VERSION}}-x64.exe` - portable executable; no installation required.
-- `unis-{{VERSION}}-x64-setup.exe` - Inno Setup installer.
+- `unis-{{VERSION}}-x64.exe` - portable executable for x64 Windows; no installation required.
+- `unis-{{VERSION}}-x64-setup.exe` - Inno Setup installer for x64 Windows.
+- `unis-{{VERSION}}-arm64.exe` - portable executable for Windows on ARM64; no installation required.
+- `unis-{{VERSION}}-arm64-setup.exe` - Inno Setup installer for Windows on ARM64.
+- `unis-{{VERSION}}-x64-symbols.zip` and `unis-{{VERSION}}-arm64-symbols.zip` - debug symbols for crash reports.
 - `LICENSE` - GNU Affero General Public License v3.0 only.
-- `SHA256SUMS.txt` - SHA-256 hashes for the files above.
+- `SHA256SUMS.txt` - SHA-256 hashes for every executable, installer, symbols archive, and `LICENSE`.
 
 ## Verification
 
-Download all four files into one folder and check the checksums before running:
+Download every file listed in `SHA256SUMS.txt` into one folder and check the checksums before running:
 
 ```powershell
 $expected = Get-Content .\SHA256SUMS.txt
