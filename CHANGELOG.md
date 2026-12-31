@@ -2,15 +2,21 @@
 
 All notable user-visible changes to unis, assembled from `changes/` at release time. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [0.3.0] - 2026-12-31
 
 ### Added
 
 - Operation History now summarizes total, uninstall, cleanup, and restore counts, presents each record with a tone-tinted icon tile and clearer hierarchy, labels restore records **Restored from backup**, uses consistent filled notice bands, and fades the timeline in according to the motion setting.
 - The installed-app quick-filter bar no longer shows a permanent **All** chip; clicking the active filter chip toggles it off, and a contextual **Clear filter** action appears while a quick filter is active. A quick-filter-only empty state explains that no apps match the active filter and clears only the filter, while a search empty state keeps its own wording and clear-search action.
+- Cleanup scan results are grouped into collapsible sections for leftover items, broken references, and shared runtimes. Leftovers are grouped by classification, app, and file or registry kind and start with every app group collapsed so the app list is shown first; clicking a group header smoothly collapses or expands its rows, section and app headers stay pinned at the top of the list while scrolling and are pushed out by the next group, and skipped broken references start collapsed. When a leftover result has only one decision section, its redundant section header is removed and a global **Select all** checkbox appears in the selection bar.
+- Cleanup group headers now include a tri-state select-all checkbox that selects or clears only cleanable items in that group without collapsing it, and broken-reference groups add a **Clean this group** action that opens the existing backup or permanent-delete confirmation for the group's actionable items.
 
 ### Changed
 
+- The Cleanup leftovers workspace now keeps the exact-name field collapsed behind an **Exact-name scan** header toggle (Ctrl+F reveals it) and no longer shows the verbose notice above PC-wide results; the scan scope is explained in the **Scan this PC** hint.
+- The embedded leftover workspace now uses a slimmer fixed header area and denser single-line app and kind headers, so more of the scan result is visible at once.
+- Broken-reference sweeps and shared-runtime analysis now report progress in the bottom task dock and can be cancelled: broken references show the current phase with an indeterminate bar plus checked and found counts, while shared runtimes show analyzed apps out of the total, files scanned, and the current app in details. Cancelling either keeps the previous results and offers retry from the outcome.
+- Broken-reference rows now vertically center their checkbox, two-line target and single-line source against a separated action group, and the cleanup confirmation dialog uses a padded scrollable body, lists target kind, path and source, and puts the backup checkbox with its hint in a dedicated panel.
 - The Cleanup workspace now shows complete tool explanations without truncation and states the current three-level, 96-file shared-runtime scan scope accurately.
 - Custom accent and base colors now use compact labeled color fields matching the other settings inputs, and About uses a **Release & license details** group heading with a subtle expanded-row background.
 - Release notes and license notices on the About page now render as formatted headings, grouped sections, tables, and bullet lists with inline emphasis instead of raw Markdown source.
@@ -20,6 +26,9 @@ All notable user-visible changes to unis, assembled from `changes/` at release t
 
 ### Fixed
 
+- Cleanup result lists now reserve space at the trailing edge for the overlay scrollbar, so row checkboxes, select-all controls, and cleanup actions no longer sit underneath the scrollbar and can no longer be clicked accidentally.
+- Cleanup now skips selected leftovers that are in use or whose occupancy cannot be verified and continues cleaning the rest, instead of failing the whole batch. The outcome reports cleaned and skipped counts, the retained review marks each skipped item with its occupying process or uncertainty reason, and when every selected item is blocked nothing is changed and the selection stays available for adjustment.
+- Dragging a scrollbar in Settings or a long cleanup result list now follows the pointer immediately instead of starting a glide animation that fought the drag, so scrolling long lists no longer stutters.
 - Broken-reference checks unwrap `cmd /c` and `start` commands and expand environment variables before testing the target executable, so valid wrapper-based context-menu and URL-handler entries are not reported as broken.
 - Shared-runtime entries with no static reference use a neutral advisory pill, and skipped broken references show an information icon instead of a disabled checkbox. **Scan this PC** is the single primary action while exact-name scanning is secondary, **Rescan this PC** appears only while a PC-wide result is open, shared-runtime **Show in list** is a clear secondary action, and icon-only broken-reference actions have accessible names.
 - The Delete shortcut now applies only to installed-app lists, so it no longer opens an uninstall dialog from Settings, History, or Cleanup. Ctrl+F focuses the visible search field of the active page (the app search, the Settings filter, or the Cleanup exact-name field), closing a dialog or a focused field returns focus to that search field or the page root instead of the hidden app search, Ctrl+F is ignored while a dialog is open, and a completed broken-reference cleanup hands focus to its outcome bar.
