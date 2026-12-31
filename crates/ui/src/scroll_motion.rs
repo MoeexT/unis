@@ -25,10 +25,10 @@ const SPRING_OMEGA: f32 = 55.0;
 const SPRING_SETTLE: f32 = 0.5;
 /// A glide ends by then however far it goes (seconds).
 const SPRING_LONGEST: f32 = 0.4;
-/// Someone else moving the offset by less than this is a direct drag step;
-/// a larger jump becomes a short glide.
-const EXTERNAL_STEP_THRESHOLD: f32 = 48.0;
 const EPSILON: f32 = 0.01;
+/// Width reserved at the trailing edge of scrollable result lists for the
+/// 16 px overlay scrollbar plus a small gap, so row actions stay clickable.
+pub(crate) const SCROLLBAR_GUTTER: Pixels = px(20.);
 
 #[derive(Debug, Clone, Copy, Default)]
 struct Motion {
@@ -188,29 +188,22 @@ impl ScrollSpring {
 
     /// Reconciles the handle offset with external scrolling, such as a
     /// scrollbar drag or a programmatic jump.
-    fn sync_external(&mut self, offset: f32, max: f32, now: Instant) {
+    ///
+    /// Scrollbar drags must stay one-to-one with the pointer, so external
+    /// changes are followed directly instead of being animated.
+    fn sync_external(&mut self, offset: f32, max: f32) {
         let offset = offset.clamp(-max, 0.0);
-        if !self.initialized {
+        if !self.initialized || (offset - self.last_written).abs() > EPSILON {
             self.reset(offset, max);
             return;
         }
-        let moved_by_other = offset - self.last_written;
-        if moved_by_other.abs() <= EPSILON {
-            if !self.active {
-                self.current = offset;
-                self.target = offset;
-                self.from = offset;
-                self.velocity = 0.0;
-                self.accel = 0.0;
-                self.last_written = offset;
-            }
-            return;
-        }
-        if moved_by_other.abs() >= EXTERNAL_STEP_THRESHOLD {
-            let from = self.last_written.clamp(-max, 0.0);
-            self.start_segment(from, offset, Motion::default(), now);
-        } else {
-            self.reset(offset, max);
+        if !self.active {
+            self.current = offset;
+            self.target = offset;
+            self.from = offset;
+            self.velocity = 0.0;
+            self.accel = 0.0;
+            self.last_written = offset;
         }
     }
 
@@ -220,7 +213,7 @@ impl ScrollSpring {
         if delta.abs() <= EPSILON {
             return false;
         }
-        self.sync_external(offset, max, now);
+        self.sync_external(offset, max);
         let current = self.value_at(now).clamp(-max, 0.0);
         let pending = if self.active {
             self.target - current
@@ -326,6 +319,7 @@ pub struct SmoothScroll {
     child: AnyElement,
     enabled: bool,
     defer_to: Vec<ScrollHandle>,
+    notify_entity: Option<EntityId>,
 }
 
 /// Draws a vertical scrollbar as an overlay sibling of the scroll container.
@@ -354,7 +348,15 @@ impl SmoothScroll {
             child: child.into_any_element(),
             enabled,
             defer_to: Vec::new(),
+            notify_entity: None,
         }
+    }
+
+    /// Re-render the owning view while the spring moves the offset so pinned
+    /// headers follow the same frames as the virtual list content.
+    pub fn notify_entity(mut self, entity: EntityId) -> Self {
+        self.notify_entity = Some(entity);
+        self
     }
 
     /// Leave wheel input to a nested scroll handle while that inner region can
@@ -417,12 +419,15 @@ impl Element for SmoothScroll {
             if !self.enabled || max <= 0.0 {
                 state.spring.reset(offset.y.as_f32(), max);
             } else {
-                state.spring.sync_external(offset.y.as_f32(), max, now);
+                state.spring.sync_external(offset.y.as_f32(), max);
                 if state.spring.step(now, max) {
                     self.handle
                         .set_offset(point(offset.x, px(state.spring.current)));
                     state.spring.last_written = state.spring.current;
                     if state.spring.active {
+                        if let Some(entity) = self.notify_entity {
+                            cx.notify(entity);
+                        }
                         window.request_animation_frame();
                     }
                 }
@@ -688,17 +693,24 @@ mod tests {
     }
 
     #[test]
-    fn large_external_scroll_steps_become_smooth_and_small_drag_steps_stay_direct() {
-        let start = Instant::now();
+    fn external_scroll_changes_follow_the_pointer_without_gliding() {
         let mut spring = ScrollSpring::default();
-        spring.sync_external(-40.0, 1_000.0, start);
-        spring.sync_external(-130.0, 1_000.0, start);
-        assert_eq!(spring.current, -40.0);
+        spring.sync_external(-40.0, 1_000.0);
+        spring.sync_external(-130.0, 1_000.0);
+        assert_eq!(spring.current, -130.0);
         assert_eq!(spring.target, -130.0);
+        assert!(!spring.active);
+
+        let start = Instant::now();
+        spring.reset(0.0, 1_000.0);
+        spring.push(-100.0, 0.0, 1_000.0, start);
         assert!(spring.active);
+        spring.sync_external(-10.0, 1_000.0);
+        assert_eq!(spring.current, -10.0);
+        assert!(!spring.active, "a drag cancels an in-flight wheel glide");
 
         spring.reset(0.0, 1_000.0);
-        spring.sync_external(-12.0, 1_000.0, start);
+        spring.sync_external(-12.0, 1_000.0);
         assert_eq!(spring.current, -12.0);
         assert!(!spring.active);
     }
