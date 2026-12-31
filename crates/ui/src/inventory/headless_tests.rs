@@ -8,15 +8,16 @@ use std::time::Duration;
 use gpui_kit::component::{ActiveTheme as _, Theme, TitleBar, table::TableDelegate as _};
 use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AppContext as _, Focusable as _, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton,
-    NavigationDirection, ParentElement as _, Pixels, ScrollDelta, Styled as _, TestAppContext,
-    TextAlign, point, px, rems, size,
+    AppContext as _, Entity, Focusable as _, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers,
+    MouseButton, NavigationDirection, ParentElement as _, Pixels, ScrollDelta, ScrollEvent,
+    Styled as _, TestAppContext, TextAlign, VisualTestContext, point, px, rems, size,
 };
 use parking_lot::Mutex;
 use unis_app::{
-    AppIcon, CleanupCancellation, CleanupMode, CleanupOutcome, CleanupPhase, CleanupProgress,
-    LeftoverPreviewSession, LeftoverScanPhase, LeftoverScanProgress, LeftoverSnapshotSession,
-    RestorePlan, RestorePlanItem, RestoreReport,
+    AppIcon, AuxScanError, BrokenRefScanPhase, BrokenRefScanProgress, CleanupCancellation,
+    CleanupMode, CleanupOutcome, CleanupPhase, CleanupProgress, LeftoverPreviewSession,
+    LeftoverScanPhase, LeftoverScanProgress, LeftoverSnapshotSession, RestorePlan, RestorePlanItem,
+    RestoreReport, RuntimeAnalysisProgress,
 };
 use unis_core::{
     AccentPreference, AccentPreset, AppLanguage, AppSource, AppearanceSettings, BackupEntry,
@@ -25,13 +26,14 @@ use unis_core::{
     ColumnWidths, EffectiveMotion, EffectiveWindowMaterial, ExitOutcome, HistoryKind, InstallScope,
     InstalledApp, LeftoverCandidate, LeftoverClass, LeftoverReason, LeftoverReport, LeftoverSource,
     LeftoverTarget, MaterialCapabilities, MaterialUnavailableReason, MotionPreference,
-    OperationHistory, OwnerMatch, OwnerObservation, OwnerWindow, OwnershipEvidence,
-    OwnershipLookup, PathFacts, PlannedUninstallCommand, RegistryHive, RegistryKeyRef,
-    RegistryView, RemovalState, ResolvedTheme, RuntimeAdvisory, RuntimeAdvisoryStatus,
-    RuntimeFamily, SemanticCategory, SlimmingCandidate, SlimmingPlan, SurfacePattern,
-    SystemAppearance, SystemHighContrastColors, SystemTheme, ThemePreference, UiSettings,
-    UninstallMode, UninstallPlan, UninstallReceipt, UninstallResult, UninstallSnapshot,
-    UninstallVerification, VolumeDisposition, WindowMaterialPreference, mica_unavailable_reason,
+    OccupancyState, OccupancyUnknownReason, OccupierKind, OccupyingProcess, OperationHistory,
+    OwnerMatch, OwnerObservation, OwnerWindow, OwnershipEvidence, OwnershipLookup, PathFacts,
+    PlannedUninstallCommand, RegistryHive, RegistryKeyRef, RegistryView, RemovalState,
+    ResolvedTheme, RuntimeAdvisory, RuntimeAdvisoryStatus, RuntimeFamily, SemanticCategory,
+    SlimmingCandidate, SlimmingPlan, SurfacePattern, SystemAppearance, SystemHighContrastColors,
+    SystemTheme, TargetOccupancy, ThemePreference, UiSettings, UninstallMode, UninstallPlan,
+    UninstallReceipt, UninstallResult, UninstallSnapshot, UninstallVerification, VolumeDisposition,
+    WindowMaterialPreference, mica_unavailable_reason,
 };
 
 use crate::actions::{AppActions, ScanActionError, UninstallProgress};
@@ -125,6 +127,7 @@ impl FakeActions {
                 clean: Ok(CleanupOutcome::Completed {
                     manifest: manifest.clone(),
                     skipped_targets: 0,
+                    blocked_targets: Vec::new(),
                 }),
                 backups: Ok(vec![
                     backup_summary("1700000000-contoso", Some("Contoso Editor"), 2, 4096),
@@ -218,6 +221,7 @@ impl FakeActions {
         self.state.lock().clean = result.map(|manifest| CleanupOutcome::Completed {
             manifest,
             skipped_targets: 0,
+            blocked_targets: Vec::new(),
         });
     }
 
@@ -672,12 +676,36 @@ impl AppActions for FakeActions {
         &self,
         include_firewall: bool,
         skip_offline_drives: bool,
-    ) -> BrokenRefSweepReport {
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(BrokenRefScanProgress),
+    ) -> Result<BrokenRefSweepReport, AuxScanError> {
         let mut state = self.state.lock();
         state.calls.push(format!(
             "scan_broken_refs:{include_firewall}:{skip_offline_drives}"
         ));
-        fake_broken_ref_report()
+        drop(state);
+        let phase_count = if include_firewall { 5 } else { 4 };
+        progress(BrokenRefScanProgress {
+            phase: BrokenRefScanPhase::UserPath,
+            phase_index: 0,
+            phase_count,
+            entries_checked: 3,
+            candidates_found: 0,
+        });
+        if cancel.load(Ordering::SeqCst) {
+            return Err(AuxScanError::Cancelled);
+        }
+        progress(BrokenRefScanProgress {
+            phase: BrokenRefScanPhase::Verifying,
+            phase_index: phase_count - 1,
+            phase_count,
+            entries_checked: 12,
+            candidates_found: 2,
+        });
+        if cancel.load(Ordering::SeqCst) {
+            return Err(AuxScanError::Cancelled);
+        }
+        Ok(fake_broken_ref_report())
     }
 
     fn clean_broken_refs(
@@ -703,12 +731,37 @@ impl AppActions for FakeActions {
         })
     }
 
-    fn analyze_shared_runtimes(&self, apps: &[InstalledApp]) -> Vec<RuntimeAdvisory> {
+    fn analyze_shared_runtimes(
+        &self,
+        apps: &[InstalledApp],
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(RuntimeAnalysisProgress),
+    ) -> Result<Vec<RuntimeAdvisory>, AuxScanError> {
         let mut state = self.state.lock();
         state
             .calls
             .push(format!("analyze_shared_runtimes:{}", apps.len()));
-        fake_runtime_advisories()
+        drop(state);
+        let total = apps.len();
+        progress(RuntimeAnalysisProgress {
+            completed: 0,
+            total,
+            current_app: apps.first().map(|app| app.name.clone()),
+            files_scanned: 0,
+        });
+        if cancel.load(Ordering::SeqCst) {
+            return Err(AuxScanError::Cancelled);
+        }
+        progress(RuntimeAnalysisProgress {
+            completed: total,
+            total,
+            current_app: None,
+            files_scanned: 48,
+        });
+        if cancel.load(Ordering::SeqCst) {
+            return Err(AuxScanError::Cancelled);
+        }
+        Ok(fake_runtime_advisories())
     }
 
     fn plan_app_slimming(&self, app: &InstalledApp, include_config: bool) -> SlimmingPlan {
@@ -1821,15 +1874,14 @@ async fn capture_cleanup_screens(
             let report = fake_broken_ref_report();
             view.cleanup_section = crate::cleanup_page::CleanupSection::BrokenReferences;
             view.cleanup_motion = None;
-            view.cleanup_broken_row_sizes = capture_row_sizes(report.broken.len(), 96.);
             view.cleanup_broken_skipped_row_sizes =
                 capture_row_sizes(report.skipped_offline_or_removable.len(), 96.);
             view.broken_ref_selection.clear();
             view.broken_ref_selection
                 .insert("shell:contoso".to_string());
             view.sweep_report = Some(std::rc::Rc::new(report));
+            view.rebuild_broken_ref_list();
             view.sweep_report_options = Some((false, true));
-            view.sweep_scanning = false;
             cx.notify();
         });
         window.render_frame(cx);
@@ -1843,15 +1895,33 @@ async fn capture_cleanup_screens(
         1.0,
     )?;
 
+    cx.update_window(window.handle, |_, window, cx| {
+        window.click("cleanup-broken-delete-0", cx);
+        window.render_frame(cx);
+    })
+    .map_err(|error| format!("opening broken-reference confirm for capture: {error}"))?;
+    wait(cx, 160).await;
+    save_capture(
+        cx,
+        &window,
+        output.join("cleanup-broken-refs-confirm-zh-light.png"),
+        1.0,
+    )?;
+    cx.update_window(window.handle, |_, window, cx| {
+        window.click("broken-ref-cleanup-cancel", cx);
+        window.render_frame(cx);
+    })
+    .map_err(|error| format!("closing broken-reference confirm for capture: {error}"))?;
+    wait(cx, 120).await;
+
     let content = window.content.clone();
     cx.update_window(window.handle, move |_, window, cx| {
         content.update(cx, |view, cx| {
             let advisories = fake_runtime_advisories();
             view.cleanup_section = crate::cleanup_page::CleanupSection::Runtimes;
             view.cleanup_motion = None;
-            view.cleanup_runtime_row_sizes = capture_row_sizes(advisories.len(), 92.);
             view.runtime_advisories = Some(std::rc::Rc::new(advisories));
-            view.runtime_scanning = false;
+            view.rebuild_runtime_list();
             cx.notify();
         });
         window.render_frame(cx);
@@ -2185,22 +2255,9 @@ fn set_capture_settings_offset(
 ) {
     let max = content.read(cx).settings_scroll.max_offset().y;
     let clamped = target.clamp(-max, px(0.));
-    // Capture setup positions the settings page directly. Step below the
-    // smooth-scroll external-step threshold so these setup moves are
-    // not mistaken for user wheel input and animated.
-    loop {
-        let current = content.read(cx).settings_scroll.offset().y;
-        if current == clamped {
-            break;
-        }
-        let step = px(40.);
-        let next = if clamped > current {
-            (current + step).min(clamped)
-        } else {
-            (current - step).max(clamped)
-        };
+    if content.read(cx).settings_scroll.offset().y != clamped {
         content.update(cx, |view, cx| {
-            view.settings_scroll.set_offset(point(px(0.), next));
+            view.settings_scroll.set_offset(point(px(0.), clamped));
             cx.notify();
         });
         window.render_frame(cx);
@@ -5208,7 +5265,7 @@ fn open_cleanup_confirm(cx: &mut gpui_kit::VisualTestContext) {
     cx.update(|window, cx| window.render_frame(cx));
 }
 
-fn open_scan_from_cleanup_page(cx: &mut gpui_kit::VisualTestContext) {
+fn open_cleanup_leftovers_workspace(cx: &mut gpui_kit::VisualTestContext) {
     cx.executor().advance_clock(Duration::from_millis(250));
     cx.update(|window, cx| {
         window.click("nav-cleanup", cx);
@@ -5219,6 +5276,16 @@ fn open_scan_from_cleanup_page(cx: &mut gpui_kit::VisualTestContext) {
     cx.update(|window, cx| {
         window.simulate_next_frame(cx);
         window.render_frame(cx);
+    });
+}
+
+fn open_scan_from_cleanup_page(cx: &mut gpui_kit::VisualTestContext) {
+    open_cleanup_leftovers_workspace(cx);
+    cx.update(|window, cx| {
+        if window.try_find("scan-target-input").is_none() {
+            window.click("cleanup-exact-toggle", cx);
+            window.render_frame(cx);
+        }
         window.click("scan-target-input", cx);
         window.render_frame(cx);
     });
@@ -5300,6 +5367,18 @@ fn inline_review(view: &super::InventoryView) -> &super::CleanupLeftoverReview {
     view.cleanup_leftover_review
         .as_ref()
         .expect("expected inline cleanup leftover review")
+}
+
+fn expand_leftover_apps(
+    view: &gpui_kit::Entity<InventoryView>,
+    cx: &mut gpui_kit::VisualTestContext,
+) {
+    let preview = view.read_with(cx, |view, _| match &view.modal {
+        Some(Modal::Leftovers { view, .. }) => view.clone(),
+        _ => inline_review(view).view.clone(),
+    });
+    preview.update(cx, |preview, cx| preview.expand_all_apps(cx));
+    cx.update(|window, cx| window.render_frame(cx));
 }
 
 fn scan_global_calls(actions: &FakeActions) -> usize {
@@ -5503,6 +5582,77 @@ fn scans_uninstalled_leftovers_from_cleanup_page(cx: &mut TestAppContext) {
             .collect::<Vec<_>>(),
         vec!["scan_target:Contoso".to_string()]
     );
+}
+
+#[gpui_kit::test]
+fn exact_name_scan_is_collapsed_until_requested_or_ctrl_f(cx: &mut TestAppContext) {
+    let (view, cx) = open_view(cx, FakeSource::ok(fixture_apps()), Locale::En);
+    cx.run_until_parked();
+    cx.update(|window, cx| window.render_frame(cx));
+    open_cleanup_leftovers_workspace(cx);
+    cx.update(|window, _| {
+        assert!(window.try_find("scan-global").is_some());
+        assert!(window.try_find("cleanup-exact-toggle").is_some());
+        assert!(
+            window.try_find("scan-target-input").is_none(),
+            "the exact-name field stays collapsed until requested"
+        );
+        assert!(window.try_find("cleanup-scan-exact").is_none());
+    });
+
+    cx.update(|window, cx| {
+        window.click("cleanup-exact-toggle", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("scan-target-input").is_some());
+        assert!(window.try_find("cleanup-scan-exact").is_some());
+        assert_eq!(window.find("cleanup-exact-toggle").label(), Some("Hide"));
+        let view = view.read(cx);
+        assert!(view.cleanup_exact_scan_open);
+        assert!(
+            view.scan_target_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        );
+    });
+
+    cx.update(|window, cx| {
+        window.click("cleanup-exact-toggle", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("scan-target-input").is_none());
+        assert_eq!(
+            window.find("cleanup-exact-toggle").label(),
+            Some("Exact-name scan")
+        );
+    });
+
+    cx.simulate_keystrokes("ctrl-f");
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+        let view = view.read(cx);
+        assert!(view.cleanup_exact_scan_open);
+        assert!(window.try_find("scan-target-input").is_some());
+        assert!(
+            view.scan_target_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        );
+    });
+
+    cx.simulate_keystrokes("enter");
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("cleanup-scan-error").is_some());
+    });
+    cx.update(|window, cx| {
+        window.click("cleanup-exact-toggle", cx);
+        window.render_frame(cx);
+    });
+    view.read_with(cx, |view, _| {
+        assert!(!view.cleanup_exact_scan_open);
+        assert!(view.scan_target_error.is_none());
+    });
 }
 
 #[gpui_kit::test]
@@ -5930,6 +6080,7 @@ fn cancelled_leftover_rescan_keeps_previous_results_and_selection(cx: &mut TestA
     cx.update(|window, cx| window.render_frame(cx));
     begin_uninstall(cx);
     run_uninstall(cx);
+    expand_leftover_apps(&view, cx);
     cx.update(|window, cx| {
         window.click("leftover-item-0", cx);
         window.render_frame(cx);
@@ -5993,6 +6144,7 @@ fn cancelled_cleanup_rescan_keeps_preview_without_confirming_cleanup(cx: &mut Te
     cx.update(|window, cx| window.click("scan-global", cx));
     cx.run_until_parked();
     cx.update(|window, cx| window.render_frame(cx));
+    expand_leftover_apps(&view, cx);
     reveal_leftover_items(cx);
     cx.update(|window, cx| {
         window.click("leftover-item-0", cx);
@@ -6070,6 +6222,7 @@ fn cancelled_global_rescan_keeps_cached_results(cx: &mut TestAppContext) {
     cx.update(|window, cx| window.click("scan-global", cx));
     cx.run_until_parked();
     cx.update(|window, cx| window.render_frame(cx));
+    expand_leftover_apps(&view, cx);
     cx.update(|window, cx| {
         window.click("leftover-item-0", cx);
         window.render_frame(cx);
@@ -6181,12 +6334,7 @@ fn manual_leftover_scan_opens_cleanup_confirm_without_redundant_rescan(cx: &mut 
     );
     cx.run_until_parked();
     cx.update(|window, cx| window.render_frame(cx));
-    cx.update(|window, cx| {
-        window.click("nav-cleanup", cx);
-        window.render_frame(cx);
-        window.click("scan-target-input", cx);
-        window.render_frame(cx);
-    });
+    open_scan_from_cleanup_page(cx);
     cx.simulate_input("Contoso");
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
@@ -6382,10 +6530,12 @@ fn global_leftover_scan_shows_review_only_preview(cx: &mut TestAppContext) {
     );
     cx.run_until_parked();
     cx.update(|window, cx| window.render_frame(cx));
-    open_scan_from_cleanup_page(cx);
+    open_cleanup_leftovers_workspace(cx);
     cx.update(|window, _| {
         assert!(window.try_find("cleanup-scan-card").is_some());
         assert!(window.try_find("scan-global").is_some());
+        assert!(window.try_find("cleanup-exact-toggle").is_some());
+        assert!(window.try_find("scan-target-input").is_none());
     });
     cx.update(|window, cx| {
         window.click("scan-global", cx);
@@ -6406,7 +6556,11 @@ fn global_leftover_scan_shows_review_only_preview(cx: &mut TestAppContext) {
         assert_eq!(session.summary().selected_count, 0);
     });
     cx.update(|window, _| {
-        assert!(window.try_find("leftover-global-notice").is_some());
+        assert!(
+            window.try_find("leftover-global-notice").is_none(),
+            "the verbose global scan basis notice is gone"
+        );
+        assert!(window.try_find("scan-target-input").is_none());
         assert_eq!(window.find("scan-global").label(), Some("Rescan this PC"));
     });
     assert_eq!(
@@ -6468,6 +6622,7 @@ fn global_leftover_scan_verifies_selected_items_when_reopened_from_cache(cx: &mu
     });
     cx.run_until_parked();
     cx.update(|window, cx| window.render_frame(cx));
+    expand_leftover_apps(&view, cx);
     cx.update(|window, cx| {
         window.click("leftover-item-0", cx);
         window.click("leftover-item-1", cx);
@@ -6564,6 +6719,7 @@ fn global_leftover_scan_reuses_cache_until_rescan(cx: &mut TestAppContext) {
     cx.run_until_parked();
     cx.update(|window, cx| window.render_frame(cx));
     assert_eq!(scan_global_calls(&actions), 1);
+    expand_leftover_apps(&view, cx);
     cx.update(|window, cx| {
         window.click("leftover-item-0", cx);
         window.render_frame(cx);
@@ -6856,6 +7012,7 @@ fn cleanup_can_delete_permanently_without_backup(cx: &mut TestAppContext) {
     actions.set_clean_outcome(Ok(CleanupOutcome::Deleted {
         deleted_targets: 2,
         skipped_targets: 1,
+        blocked_targets: Vec::new(),
     }));
     let (view, cx) = open_view_with_actions(
         cx,
@@ -6953,6 +7110,160 @@ fn cleanup_failure_returns_to_preview_with_error(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn blocked_cleanup_marks_items_and_review_action_opens_them(cx: &mut TestAppContext) {
+    let actions = Arc::new(FakeActions::new());
+    actions.set_scan_result(Ok(global_leftover_session()));
+    let blocked_targets = vec![
+        TargetOccupancy {
+            target: LeftoverTarget::FileSystem(PathBuf::from(r"C:\Program Files\OldApp")),
+            state: OccupancyState::Occupied {
+                processes: vec![OccupyingProcess {
+                    process_id: 42,
+                    start_time_ticks: 7,
+                    app_name: "OldApp.exe".to_string(),
+                    service_name: None,
+                    kind: OccupierKind::MainWindow,
+                    restartable: false,
+                }],
+                directory_in_use: false,
+            },
+        },
+        TargetOccupancy {
+            target: LeftoverTarget::FileSystem(PathBuf::from(
+                r"C:\Users\Contoso\AppData\Local\OldApp",
+            )),
+            state: OccupancyState::Unknown {
+                reason: OccupancyUnknownReason::AccessDenied,
+            },
+        },
+    ];
+    actions.set_clean_outcome(Ok(CleanupOutcome::Blocked { blocked_targets }));
+    let (view, cx) = open_view_with_actions(
+        cx,
+        FakeSource::ok(fixture_apps()),
+        actions.clone(),
+        Locale::ZhCn,
+    );
+    cx.run_until_parked();
+    cx.update(|window, cx| window.render_frame(cx));
+    open_scan_from_cleanup_page(cx);
+    cx.update(|window, cx| window.click("scan-global", cx));
+    cx.run_until_parked();
+    cx.update(|window, cx| window.render_frame(cx));
+    expand_leftover_apps(&view, cx);
+    cx.update(|window, cx| {
+        window.click("leftover-item-0", cx);
+        window.click("leftover-item-1", cx);
+        window.render_frame(cx);
+    });
+    open_cleanup_confirm(cx);
+    cx.update(|window, cx| {
+        window.click("leftover-cleanup-confirm", cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| window.render_frame(cx));
+    view.read_with(cx, |view, _| {
+        let outcome = view.tasks.outcome().expect("blocked cleanup outcome");
+        assert_eq!(outcome.tone, NoticeTone::Warning);
+        assert_eq!(outcome.action, Some(TaskOutcomeAction::ReviewLeftovers));
+        assert_eq!(outcome.title, "所选残留暂无法清理");
+        assert!(
+            outcome
+                .body
+                .contains("没有清理任何项目：2 项被占用或无法确认"),
+            "{}",
+            outcome.body
+        );
+        assert!(view.cleanup_leftover_review.is_some());
+    });
+    cx.update(|window, cx| {
+        window.click("task-outcome-review", cx);
+        window.render_frame(cx);
+    });
+    view.read_with(cx, |view, cx| {
+        assert_eq!(view.page, super::InventoryPage::Cleanup);
+        assert!(view.tasks.outcome().is_none());
+        let review = inline_review(view);
+        assert!(matches!(review.cleanup, CleanupState::Idle));
+        assert_eq!(review.view.read(cx).session().summary().selected_count, 2);
+    });
+    cx.update(|window, _| {
+        assert!(window.try_find("leftover-preview").is_some());
+        assert!(window.try_find("leftover-occupancy-marker-0").is_some());
+        assert!(window.try_find("leftover-occupancy-marker-1").is_some());
+    });
+}
+
+#[gpui_kit::test]
+fn partial_cleanup_keeps_only_blocked_items_and_marks_them(cx: &mut TestAppContext) {
+    let actions = Arc::new(FakeActions::new());
+    actions.set_scan_result(Ok(global_leftover_session()));
+    let blocked_target =
+        LeftoverTarget::FileSystem(PathBuf::from(r"C:\Users\Contoso\AppData\Local\OldApp"));
+    actions.set_clean_outcome(Ok(CleanupOutcome::Completed {
+        manifest: cleanup_manifest(),
+        skipped_targets: 0,
+        blocked_targets: vec![TargetOccupancy {
+            target: blocked_target.clone(),
+            state: OccupancyState::Unknown {
+                reason: OccupancyUnknownReason::AccessDenied,
+            },
+        }],
+    }));
+    let (view, cx) = open_view_with_actions(
+        cx,
+        FakeSource::ok(fixture_apps()),
+        actions.clone(),
+        Locale::En,
+    );
+    cx.run_until_parked();
+    cx.update(|window, cx| window.render_frame(cx));
+    open_scan_from_cleanup_page(cx);
+    cx.update(|window, cx| window.click("scan-global", cx));
+    cx.run_until_parked();
+    cx.update(|window, cx| window.render_frame(cx));
+    expand_leftover_apps(&view, cx);
+    cx.update(|window, cx| {
+        window.click("leftover-item-0", cx);
+        window.click("leftover-item-1", cx);
+        window.render_frame(cx);
+    });
+    open_cleanup_confirm(cx);
+    cx.update(|window, cx| {
+        window.click("leftover-cleanup-confirm", cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| window.render_frame(cx));
+    view.read_with(cx, |view, cx| {
+        let outcome = view.tasks.outcome().expect("partial cleanup outcome");
+        assert_eq!(outcome.tone, NoticeTone::Warning);
+        assert_eq!(outcome.action, Some(TaskOutcomeAction::ReviewLeftovers));
+        assert_eq!(outcome.title, "Partially cleaned leftovers");
+        assert!(
+            outcome
+                .body
+                .contains("Skipped 1 item(s) that are in use or could not be verified"),
+            "{}",
+            outcome.body
+        );
+        assert!(view.cleanup_leftover_review.is_some());
+        let review = inline_review(view);
+        assert!(matches!(review.cleanup, CleanupState::Idle));
+        let session = review.view.read(cx).session();
+        assert_eq!(session.preview().counts().total(), 1);
+        assert_eq!(session.summary().selected_count, 1);
+        assert_eq!(
+            session.preview().items[0].target.sort_key(),
+            blocked_target.sort_key()
+        );
+    });
+    cx.update(|window, _| {
+        assert!(window.try_find("leftover-occupancy-marker-0").is_some());
+        assert!(window.try_find("leftover-occupancy-marker-1").is_none());
+    });
+}
+
+#[gpui_kit::test]
 fn cleanup_reports_nothing_to_do_when_targets_already_disappeared(cx: &mut TestAppContext) {
     let actions = Arc::new(FakeActions::new());
     actions.set_clean_outcome(Ok(CleanupOutcome::NothingToDo));
@@ -7012,6 +7323,7 @@ fn cleanup_rescan_drops_vanished_leftovers_and_preserves_choices(cx: &mut TestAp
     cx.update(|window, cx| window.render_frame(cx));
     begin_uninstall(cx);
     run_uninstall(cx);
+    expand_leftover_apps(&view, cx);
     cx.update(|window, cx| {
         window.click("leftover-item-2", cx);
         window.render_frame(cx);
@@ -7272,6 +7584,7 @@ fn cleanup_success_mentions_targets_that_already_disappeared(cx: &mut TestAppCon
     actions.set_clean_outcome(Ok(CleanupOutcome::Completed {
         manifest: cleanup_manifest(),
         skipped_targets: 1,
+        blocked_targets: Vec::new(),
     }));
     let (view, cx) = open_view_with_actions(
         cx,
@@ -8069,6 +8382,10 @@ fn cleanup_scan_card_fits_at_supported_scales(cx: &mut TestAppContext) {
         window.render_frame(cx);
     });
     settle_cleanup_motion(cx);
+    cx.update(|window, _| {
+        assert!(window.try_find("cleanup-exact-toggle").is_some());
+        assert!(window.try_find("scan-target-input").is_none());
+    });
     let handle = cx.windows()[0];
     for scale in [1.0_f32, 1.25, 1.5, 2.0] {
         cx.simulate_window_scale_factor_change(handle, scale);
@@ -8077,8 +8394,7 @@ fn cleanup_scan_card_fits_at_supported_scales(cx: &mut TestAppContext) {
             window.render_frame(cx);
             let card = window.find("cleanup-scan-card").bounds();
             let global = window.find("scan-global").bounds();
-            let input = window.find("scan-target-input").bounds();
-            let start = window.find("cleanup-scan-exact").bounds();
+            let toggle = window.find("cleanup-exact-toggle").bounds();
             assert!(card.origin.x >= px(0.) && card.origin.y >= px(0.));
             assert!(
                 card.origin.x + card.size.width <= px(901.),
@@ -8086,25 +8402,34 @@ fn cleanup_scan_card_fits_at_supported_scales(cx: &mut TestAppContext) {
             );
             assert!(global.size.width > px(0.), "global scan visible at {scale}");
             assert!(global.origin.x + global.size.width <= px(901.));
+            assert!(
+                toggle.size.width > px(0.),
+                "exact toggle visible at {scale}"
+            );
+            assert!(toggle.origin.x + toggle.size.width <= px(901.));
+            if window.try_find("scan-target-input").is_none() {
+                window.click("cleanup-exact-toggle", cx);
+                window.render_frame(cx);
+            }
+            let input = window.find("scan-target-input").bounds();
+            let start = window.find("cleanup-scan-exact").bounds();
             assert!(input.size.width > px(0.), "scan input visible at {scale}");
             assert!(start.size.width > px(0.), "scan button visible at {scale}");
             assert!(start.origin.x + start.size.width <= px(901.));
         });
     }
     let report = fake_broken_ref_report();
-    let broken_rows = report.broken.len();
     let skipped_rows = report.skipped_offline_or_removable.len();
     view.update(cx, |view, cx| {
         view.cleanup_section = crate::cleanup_page::CleanupSection::BrokenReferences;
         view.cleanup_motion = None;
-        view.cleanup_broken_row_sizes = capture_row_sizes(broken_rows, 96.);
         view.cleanup_broken_skipped_row_sizes = capture_row_sizes(skipped_rows, 96.);
         view.broken_ref_selection.clear();
         view.broken_ref_selection
             .insert("shell:contoso".to_string());
         view.sweep_report = Some(std::rc::Rc::new(report));
+        view.rebuild_broken_ref_list();
         view.sweep_report_options = Some((false, true));
-        view.sweep_scanning = false;
         cx.notify();
     });
     for scale in [1.0_f32, 1.25, 1.5, 2.0] {
@@ -8137,9 +8462,8 @@ fn cleanup_scan_card_fits_at_supported_scales(cx: &mut TestAppContext) {
         let advisories = fake_runtime_advisories();
         view.cleanup_section = crate::cleanup_page::CleanupSection::Runtimes;
         view.cleanup_motion = None;
-        view.cleanup_runtime_row_sizes = capture_row_sizes(advisories.len(), 92.);
         view.runtime_advisories = Some(std::rc::Rc::new(advisories));
-        view.runtime_scanning = false;
+        view.rebuild_runtime_list();
         cx.notify();
     });
     for scale in [1.0_f32, 1.25, 1.5, 2.0] {
@@ -8209,11 +8533,12 @@ fn global_leftover_preview_scrolls_with_long_results(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     cx.update(|window, cx| window.render_frame(cx));
+    expand_leftover_apps(&view, cx);
     let (initial_range, total_rows) = view.read_with(cx, |view, cx| {
         let preview = inline_review(view).view.read(cx);
         (
             preview.visible_row_range(),
-            preview.session().preview().items.len() + 1,
+            preview.session().preview().items.len() + 2,
         )
     });
     assert!(
@@ -8966,6 +9291,8 @@ fn search_shortcut_follows_the_active_page_and_delete_is_list_only(cx: &mut Test
     cx.update(|window, cx| {
         window.render_frame(cx);
         let view = view.read(cx);
+        assert!(view.cleanup_exact_scan_open);
+        assert!(window.try_find("scan-target-input").is_some());
         assert!(
             view.scan_target_input
                 .read(cx)
@@ -9060,6 +9387,7 @@ fn closed_review_stays_available_with_selection_and_scroll(cx: &mut TestAppConte
             eprintln!("{id}: {:?}", window.find(id).bounds());
         }
     });
+    expand_leftover_apps(&view, cx);
     reveal_leftover_items(cx);
     let first_visible_item = view.read_with(cx, |view, cx| {
         let items = inline_review(view).view.read(cx).visible_items();
@@ -9205,6 +9533,18 @@ fn large_global_review_stays_virtualized_and_reopens_from_view_last_results(
     });
     cx.run_until_parked();
     cx.update(|window, cx| window.render_frame(cx));
+    view.read_with(cx, |view, cx| {
+        let preview = inline_review(view).view.read(cx);
+        assert_eq!(preview.visible_row_range(), 0..1);
+        assert!(preview.visible_items().is_empty());
+    });
+    cx.update(|window, _| {
+        assert!(
+            window.try_find("leftover-item-0").is_none(),
+            "large results start collapsed by app"
+        );
+    });
+    expand_leftover_apps(&view, cx);
 
     let (review_id, first_range) = view.read_with(cx, |view, cx| {
         let preview = inline_review(view).view.clone();
@@ -9275,7 +9615,11 @@ fn large_global_review_stays_virtualized_and_reopens_from_view_last_results(
         let preview = inline_review(view).view.read(cx);
         (preview.visible_row_range(), preview.scroll_top())
     });
-    assert_eq!(last_range.end, ITEM_COUNT + 2);
+    assert_eq!(
+        last_range.end,
+        ITEM_COUNT + 2,
+        "the inferred-app and files headers precede every item"
+    );
     assert!(last_range.end - last_range.start < 32);
     cx.update(|window, _| {
         assert!(
@@ -11105,6 +11449,7 @@ fn backing_out_of_cached_cleanup_confirm_re_verifies_newly_checked_cached_items(
     cx.update(|window, cx| window.click("scan-global", cx));
     cx.run_until_parked();
     cx.update(|window, cx| window.render_frame(cx));
+    expand_leftover_apps(&_view, cx);
     reveal_leftover_items(cx);
     cx.update(|window, cx| {
         window.render_frame(cx);
@@ -11117,6 +11462,7 @@ fn backing_out_of_cached_cleanup_confirm_re_verifies_newly_checked_cached_items(
     cx.update(|window, cx| window.click("scan-global", cx));
     cx.run_until_parked();
     cx.update(|window, cx| window.render_frame(cx));
+    expand_leftover_apps(&_view, cx);
     reveal_leftover_items(cx);
 
     // First Clean click verifies selected item 0 (item 1 remains unselected & unverified).
@@ -11883,7 +12229,8 @@ fn m12_sweep_runtimes_portable_and_cache_slimming_flows_work(cx: &mut TestAppCon
         assert!(window.try_find("cleanup-page").is_some());
         assert!(window.try_find("cleanup-scan-card").is_some());
         assert!(window.try_find("scan-global").is_some());
-        assert!(window.try_find("cleanup-scan-exact").is_some());
+        assert!(window.try_find("cleanup-exact-toggle").is_some());
+        assert!(window.try_find("scan-target-input").is_none());
         assert!(window.try_find("cleanup-broken-card").is_none());
         assert!(window.try_find("cleanup-runtimes-card").is_none());
         window.click("cleanup-section-broken", cx);
@@ -11900,7 +12247,16 @@ fn m12_sweep_runtimes_portable_and_cache_slimming_flows_work(cx: &mut TestAppCon
         assert!(window.try_find("cleanup-sweep-result").is_some());
         assert!(window.try_find("cleanup-broken-item-0").is_some());
         assert!(window.try_find("cleanup-broken-item-1").is_some());
+        assert!(window.try_find("cleanup-broken-skipped-item-0").is_none());
+        window.click("cleanup-broken-skipped-toggle", cx);
+        window.render_frame(cx);
         assert!(window.try_find("cleanup-broken-skipped-item-0").is_some());
+        window.click("cleanup-broken-skipped-toggle", cx);
+        window.render_frame(cx);
+    });
+    settle_cleanup_motion(cx);
+    cx.update(|window, cx| {
+        assert!(window.try_find("cleanup-broken-skipped-item-0").is_none());
         assert!(window.try_find("cleanup-broken-empty").is_none());
         assert!(
             window.find("cleanup-broken-result").bounds().size.height > px(120.),
@@ -12078,10 +12434,15 @@ fn cleanup_page_fits_at_supported_scales_and_both_languages(cx: &mut TestAppCont
             settle_cleanup_motion(cx);
             cx.update(|window, cx| {
                 window.render_frame(cx);
+                if window.try_find("scan-target-input").is_none() {
+                    window.click("cleanup-exact-toggle", cx);
+                    window.render_frame(cx);
+                }
                 assert_cleanup_controls_visible(
                     window,
                     &[
                         "cleanup-scan-card",
+                        "cleanup-exact-toggle",
                         "scan-global",
                         "scan-target-input",
                         "cleanup-scan-exact",
@@ -12101,6 +12462,8 @@ fn cleanup_page_fits_at_supported_scales_and_both_languages(cx: &mut TestAppCont
                         "cleanup-scan-broken",
                         "cleanup-firewall",
                         "cleanup-skip-offline",
+                        "cleanup-broken-group-path-select-all",
+                        "cleanup-broken-group-path-clean",
                         "cleanup-broken-item-0",
                         "cleanup-broken-copy-0",
                         "cleanup-broken-open-registry-0",
@@ -12251,6 +12614,1249 @@ fn cleanup_broken_refs_support_single_and_batch_cleanup_with_backup_choice(
             (vec!["shell:contoso".to_string()], true),
         ]
     );
+}
+
+#[gpui_kit::test]
+fn cleanup_broken_ref_scan_reports_progress_and_cancel_keeps_previous_report(
+    cx: &mut TestAppContext,
+) {
+    let actions = Arc::new(FakeActions::new());
+    let (view, cx) = open_view_with_actions(
+        cx,
+        FakeSource::ok(fixture_apps()),
+        actions.clone(),
+        Locale::En,
+    );
+    cx.run_until_parked();
+    cx.update(|window, cx| window.render_frame(cx));
+    cx.update(|window, cx| {
+        window.click("nav-cleanup", cx);
+        window.render_frame(cx);
+        window.click("cleanup-section-broken", cx);
+        window.render_frame(cx);
+        window.click("cleanup-scan-broken", cx);
+        window.render_frame(cx);
+    });
+    let id = view.read_with(cx, |view, _| {
+        view.tasks
+            .active()
+            .expect("broken-reference scan task")
+            .id()
+    });
+    cx.update(|window, _| {
+        assert!(window.try_find("task-dock").is_some());
+        assert!(window.try_find("broken-ref-progress").is_some());
+        assert!(window.try_find("broken-ref-progress-stage").is_some());
+        assert!(window.try_find("broken-ref-progress-bar").is_some());
+        assert!(window.try_find("broken-ref-progress-cancel").is_some());
+    });
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            assert!(view.tasks.apply_progress(
+                id,
+                TaskStage::BrokenRefScan(BrokenRefScanProgress {
+                    phase: BrokenRefScanPhase::FirewallRules,
+                    phase_index: 3,
+                    phase_count: 5,
+                    entries_checked: 42,
+                    candidates_found: 7,
+                }),
+            ));
+            cx.notify();
+        });
+    });
+    cx.update(|window, cx| window.render_frame(cx));
+    cx.update(|window, _| {
+        assert!(window.try_find("broken-ref-progress-checked").is_some());
+        assert!(window.try_find("broken-ref-progress-found").is_some());
+        assert!(window.try_find("broken-ref-progress-stage").is_some());
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| window.render_frame(cx));
+    view.read_with(cx, |view, _| {
+        assert!(view.tasks.active().is_none());
+        assert!(view.sweep_report.is_some());
+    });
+    cx.update(|window, _| {
+        assert!(window.try_find("task-dock").is_none());
+        assert!(window.try_find("cleanup-sweep-result").is_some());
+    });
+
+    // Cancelling a rescan keeps the previous report and offers a retry.
+    cx.update(|window, cx| {
+        window.click("cleanup-scan-broken", cx);
+        window.render_frame(cx);
+        window.click("broken-ref-progress-cancel", cx);
+        window.render_frame(cx);
+    });
+    cx.update(|window, _| {
+        assert!(window.try_find("broken-ref-progress-cancelling").is_some());
+        assert_eq!(
+            window.find("broken-ref-progress-cancel").label(),
+            Some("Cancelling…")
+        );
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| window.render_frame(cx));
+    view.read_with(cx, |view, _| {
+        assert!(view.tasks.active().is_none());
+        assert!(view.sweep_report.is_some());
+        let outcome = view.tasks.outcome().expect("cancelled outcome");
+        assert_eq!(outcome.title, "Scan cancelled");
+    });
+    cx.update(|window, cx| {
+        assert!(window.try_find("task-outcome-retry").is_some());
+        window.click("task-outcome-retry", cx);
+        window.render_frame(cx);
+    });
+    cx.run_until_parked();
+    let scans = actions
+        .calls()
+        .into_iter()
+        .filter(|call| call.starts_with("scan_broken_refs:"))
+        .count();
+    assert_eq!(scans, 3, "initial scan, cancelled rescan, and retry");
+}
+
+#[gpui_kit::test]
+fn cleanup_runtime_analysis_reports_determinate_progress_and_cancels(cx: &mut TestAppContext) {
+    let actions = Arc::new(FakeActions::new());
+    let (view, cx) = open_view_with_actions(
+        cx,
+        FakeSource::ok(fixture_apps()),
+        actions.clone(),
+        Locale::En,
+    );
+    cx.run_until_parked();
+    cx.update(|window, cx| window.render_frame(cx));
+    cx.update(|window, cx| {
+        window.click("nav-cleanup", cx);
+        window.render_frame(cx);
+        window.click("cleanup-section-runtimes", cx);
+        window.render_frame(cx);
+        window.click("cleanup-scan-runtimes", cx);
+        window.render_frame(cx);
+    });
+    let id = view.read_with(cx, |view, _| {
+        view.tasks
+            .active()
+            .expect("shared-runtime analysis task")
+            .id()
+    });
+    cx.update(|window, _| {
+        assert!(window.try_find("task-dock").is_some());
+        assert!(window.try_find("runtime-progress").is_some());
+        assert!(window.try_find("runtime-progress-stage").is_some());
+        assert!(window.try_find("runtime-progress-bar").is_some());
+        assert!(window.try_find("runtime-progress-apps").is_some());
+        assert!(window.try_find("runtime-progress-cancel").is_some());
+        assert!(
+            window.try_find("runtime-progress-current").is_none(),
+            "the current app stays folded into details"
+        );
+    });
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            assert!(view.tasks.apply_progress(
+                id,
+                TaskStage::RuntimeAnalysis(RuntimeAnalysisProgress {
+                    completed: 2,
+                    total: 4,
+                    current_app: Some("Contoso Editor".to_string()),
+                    files_scanned: 17,
+                }),
+            ));
+            cx.notify();
+        });
+    });
+    cx.update(|window, cx| window.render_frame(cx));
+    cx.update(|window, cx| {
+        assert!(window.try_find("runtime-progress-files").is_some());
+        assert!(window.try_find("runtime-progress-current").is_none());
+        window.click("task-details-toggle", cx);
+        window.render_frame(cx);
+    });
+    cx.update(|window, _| {
+        assert!(window.try_find("runtime-progress-current").is_some());
+    });
+    cx.update(|window, cx| {
+        window.click("runtime-progress-cancel", cx);
+        window.render_frame(cx);
+    });
+    cx.update(|window, _| {
+        assert!(window.try_find("runtime-progress-cancelling").is_some());
+        assert_eq!(
+            window.find("runtime-progress-cancel").label(),
+            Some("Cancelling…")
+        );
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| window.render_frame(cx));
+    view.read_with(cx, |view, _| {
+        assert!(view.tasks.active().is_none());
+        assert!(view.runtime_advisories.is_none());
+        let outcome = view.tasks.outcome().expect("cancelled outcome");
+        assert_eq!(outcome.title, "Scan cancelled");
+    });
+    cx.update(|window, cx| {
+        assert!(window.try_find("task-outcome-retry").is_some());
+        window.click("task-outcome-retry", cx);
+        window.render_frame(cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| window.render_frame(cx));
+    view.read_with(cx, |view, _| {
+        assert!(view.tasks.active().is_none());
+        assert!(view.tasks.outcome().is_none());
+        assert!(view.runtime_advisories.is_some());
+    });
+    let analyses = actions
+        .calls()
+        .into_iter()
+        .filter(|call| call.starts_with("analyze_shared_runtimes:"))
+        .count();
+    assert_eq!(analyses, 2, "cancelled analysis and retry");
+}
+
+#[gpui_kit::test]
+fn cleanup_broken_ref_groups_collapse_and_pin_headers(cx: &mut TestAppContext) {
+    let candidate = |id: &str, kind: BrokenRefKind, index: usize| BrokenRefCandidate {
+        id: id.to_string(),
+        kind,
+        source_location: match kind {
+            BrokenRefKind::UserPathEntry => r"HKCU\Environment\Path".to_string(),
+            BrokenRefKind::FirewallRule => {
+                format!(
+                    r"HKLM\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules\{{contoso-{index}}}"
+                )
+            }
+            _ => format!(r"HKCU\Software\Classes\Contoso\shell\{index}\command"),
+        },
+        raw_value: format!(r"C:\Tools\Gone{index}.exe"),
+        target_path: format!(r"C:\Tools\Gone{index}.exe"),
+        volume: VolumeDisposition::FixedLocal,
+        actionable: true,
+        note: String::new(),
+    };
+    let mut broken = Vec::new();
+    for index in 0..20 {
+        broken.push(candidate(
+            &format!("path:{index}"),
+            BrokenRefKind::UserPathEntry,
+            index,
+        ));
+    }
+    for index in 0..20 {
+        broken.push(candidate(
+            &format!("firewall:{index}"),
+            BrokenRefKind::FirewallRule,
+            100 + index,
+        ));
+    }
+    let report = BrokenRefSweepReport {
+        scanned_count: 100,
+        broken,
+        skipped_offline_or_removable: Vec::new(),
+    };
+    let (view, cx) = open_view(cx, FakeSource::ok(fixture_apps()), Locale::En);
+    cx.run_until_parked();
+    let handle = cx.windows()[0];
+    cx.simulate_window_resize(handle, size(px(900.), px(560.)));
+    cx.update(|window, cx| window.render_frame(cx));
+    view.update(cx, |view, cx| {
+        view.page = super::InventoryPage::Cleanup;
+        view.cleanup_section = crate::cleanup_page::CleanupSection::BrokenReferences;
+        view.cleanup_motion = None;
+        view.resolved_appearance.motion = EffectiveMotion::Off;
+        view.sweep_report = Some(std::rc::Rc::new(report));
+        view.sweep_report_options = Some((false, true));
+        view.broken_ref_collapsed_groups.clear();
+        view.rebuild_broken_ref_list();
+        cx.notify();
+    });
+    cx.update(|window, cx| window.render_frame(cx));
+    cx.update(|window, cx| {
+        assert!(window.try_find("cleanup-broken-group-path").is_some());
+        let frame = window.find("cleanup-broken-list-frame").bounds();
+        let result = window.find("cleanup-broken-result").bounds();
+        assert!(
+            window.try_find("cleanup-broken-item-0").is_some(),
+            "broken list frame: {frame:?}, result: {result:?}"
+        );
+        window.click("cleanup-broken-group-path", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("cleanup-broken-item-0").is_none());
+        assert!(window.try_find("cleanup-broken-group-firewall").is_some());
+        assert!(window.try_find("cleanup-broken-item-20").is_some());
+        window.click("cleanup-broken-group-path", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("cleanup-broken-item-0").is_some());
+    });
+
+    let scroll_to = |cx: &mut VisualTestContext, view: &Entity<InventoryView>, top: f32| {
+        view.update(cx, |view, cx| {
+            view.cleanup_broken_scroll
+                .set_offset(point(px(0.), px(-top)));
+            cx.notify();
+        });
+        cx.update(|window, cx| window.render_frame(cx));
+    };
+    scroll_to(cx, &view, 200.);
+    let frame_top =
+        cx.update(|window, _| window.find("cleanup-broken-list-frame").bounds().origin.y);
+    cx.update(|window, _| {
+        let pinned = window.find("cleanup-broken-group-pinned-path").bounds();
+        assert!(
+            (pinned.origin.y - frame_top).abs() <= px(1.),
+            "the path group sticks to the list top: {pinned:?} vs {frame_top:?}"
+        );
+    });
+    let firewall_top = view.read_with(cx, |view, _| {
+        let row = view.cleanup_broken_list.header_rows[1];
+        view.cleanup_broken_list.tops[row].as_f32()
+    });
+    scroll_to(cx, &view, firewall_top - 10.);
+    cx.update(|window, _| {
+        let pinned = window.find("cleanup-broken-group-pinned-path").bounds();
+        assert!(
+            pinned.origin.y < frame_top - px(20.),
+            "the firewall group pushes the path header out: {pinned:?} vs {frame_top:?}"
+        );
+    });
+    scroll_to(cx, &view, firewall_top);
+    cx.update(|window, _| {
+        assert!(
+            window
+                .try_find("cleanup-broken-group-pinned-path")
+                .is_none()
+        );
+        assert!(window.try_find("cleanup-broken-group-firewall").is_some());
+    });
+    scroll_to(cx, &view, firewall_top + 1.);
+    cx.update(|window, _| {
+        assert!(
+            window
+                .try_find("cleanup-broken-group-pinned-firewall")
+                .is_some()
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn cleanup_broken_ref_group_controls_select_and_clean_only_actionable_items(
+    cx: &mut TestAppContext,
+) {
+    let candidate = |id: &str, kind: BrokenRefKind, actionable: bool| BrokenRefCandidate {
+        id: id.to_string(),
+        kind,
+        source_location: match kind {
+            BrokenRefKind::UserPathEntry => r"HKCU\Environment\Path".to_string(),
+            _ => r"HKCU\Software\Classes\Contoso\shell\open\command".to_string(),
+        },
+        raw_value: format!(r"C:\Tools\{id}.exe"),
+        target_path: format!(r"C:\Tools\{id}.exe"),
+        volume: VolumeDisposition::FixedLocal,
+        actionable,
+        note: String::new(),
+    };
+    let report = BrokenRefSweepReport {
+        scanned_count: 4,
+        broken: vec![
+            candidate("path:0", BrokenRefKind::UserPathEntry, true),
+            candidate("path:1", BrokenRefKind::UserPathEntry, true),
+            candidate("path:2", BrokenRefKind::UserPathEntry, false),
+            candidate("shell:contoso", BrokenRefKind::ShellContextVerb, true),
+        ],
+        skipped_offline_or_removable: Vec::new(),
+    };
+    let (view, cx) = open_view(cx, FakeSource::ok(fixture_apps()), Locale::En);
+    cx.run_until_parked();
+    let handle = cx.windows()[0];
+    cx.simulate_window_resize(handle, size(px(900.), px(720.)));
+    view.update(cx, |view, cx| {
+        view.page = super::InventoryPage::Cleanup;
+        view.cleanup_section = crate::cleanup_page::CleanupSection::BrokenReferences;
+        view.cleanup_motion = None;
+        view.resolved_appearance.motion = EffectiveMotion::Off;
+        view.sweep_report = Some(std::rc::Rc::new(report));
+        view.sweep_report_options = Some((false, true));
+        view.broken_ref_collapsed_groups.clear();
+        view.broken_ref_selection.clear();
+        view.rebuild_broken_ref_list();
+        cx.notify();
+    });
+    cx.update(|window, cx| window.render_frame(cx));
+
+    cx.update(|window, cx| {
+        let frame = window.find("cleanup-broken-list-frame").bounds();
+        let frame_right = frame.origin.x + frame.size.width;
+        for id in [
+            "cleanup-broken-group-path-select-all",
+            "cleanup-broken-group-path-clean",
+            "cleanup-broken-delete-0",
+        ] {
+            let control = window.find(id).bounds();
+            assert!(
+                control.origin.x + control.size.width <= frame_right - px(16.),
+                "{id} must stay clear of the overlay scrollbar: {control:?} vs {frame:?}"
+            );
+        }
+        assert!(window.try_find("cleanup-broken-item-0").is_some());
+        window.click("cleanup-broken-check-0", cx);
+        window.render_frame(cx);
+    });
+    view.read_with(cx, |view, _| {
+        assert!(view.broken_ref_selection.contains("path:0"));
+        assert!(!view.broken_ref_selection.contains("path:1"));
+    });
+
+    cx.update(|window, cx| {
+        window.click("cleanup-broken-group-path-select-all", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("cleanup-broken-item-0").is_some(),
+            "select-all must not collapse the group"
+        );
+    });
+    view.read_with(cx, |view, _| {
+        assert!(view.broken_ref_selection.contains("path:0"));
+        assert!(view.broken_ref_selection.contains("path:1"));
+        assert!(!view.broken_ref_selection.contains("path:2"));
+        assert!(!view.broken_ref_selection.contains("shell:contoso"));
+    });
+
+    cx.update(|window, cx| {
+        window.click("cleanup-broken-group-path-select-all", cx);
+        window.render_frame(cx);
+    });
+    view.read_with(cx, |view, _| {
+        assert!(!view.broken_ref_selection.contains("path:0"));
+        assert!(!view.broken_ref_selection.contains("path:1"));
+        assert!(!view.broken_ref_selection.contains("path:2"));
+    });
+
+    cx.update(|window, cx| {
+        window.click("cleanup-broken-group-path-clean", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("cleanup-broken-item-0").is_some(),
+            "group cleanup must not collapse the group"
+        );
+    });
+    view.read_with(cx, |view, _| match &view.modal {
+        Some(Modal::BrokenRefCleanupConfirm { candidates, backup }) => {
+            assert_eq!(
+                candidates
+                    .iter()
+                    .map(|candidate| candidate.id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["path:0", "path:1"]
+            );
+            assert!(*backup);
+        }
+        _ => panic!("expected broken-reference confirmation"),
+    });
+    cx.update(|window, cx| {
+        window.click("broken-ref-cleanup-cancel", cx);
+        window.render_frame(cx);
+    });
+    view.read_with(cx, |view, _| assert!(view.modal.is_none()));
+}
+
+#[gpui_kit::test]
+fn cleanup_runtime_groups_collapse_and_pin_headers(cx: &mut TestAppContext) {
+    let advisory = |index: usize, status: RuntimeAdvisoryStatus| RuntimeAdvisory {
+        app_id: if index == 0 {
+            "contoso".to_string()
+        } else {
+            format!("contoso-runtime-{index}")
+        },
+        runtime_name: format!("Contoso Runtime {index}"),
+        family: RuntimeFamily::VcRedist2015To2022,
+        status,
+        referencing_apps: match status {
+            RuntimeAdvisoryStatus::ReferencedByApps => vec!["Contoso Editor".to_string()],
+            RuntimeAdvisoryStatus::NoStaticReferenceFound => Vec::new(),
+        },
+        shared_dll_ref_count: None,
+        auto_selected: false,
+        note: String::new(),
+    };
+    let mut advisories = Vec::new();
+    for index in 0..20 {
+        advisories.push(advisory(index, RuntimeAdvisoryStatus::ReferencedByApps));
+    }
+    for index in 20..30 {
+        advisories.push(advisory(
+            index,
+            RuntimeAdvisoryStatus::NoStaticReferenceFound,
+        ));
+    }
+    let (view, cx) = open_view(cx, FakeSource::ok(fixture_apps()), Locale::En);
+    cx.run_until_parked();
+    let handle = cx.windows()[0];
+    cx.simulate_window_resize(handle, size(px(900.), px(560.)));
+    cx.update(|window, cx| window.render_frame(cx));
+    view.update(cx, |view, cx| {
+        view.page = super::InventoryPage::Cleanup;
+        view.cleanup_section = crate::cleanup_page::CleanupSection::Runtimes;
+        view.cleanup_motion = None;
+        view.resolved_appearance.motion = EffectiveMotion::Off;
+        view.runtime_advisories = Some(std::rc::Rc::new(advisories));
+        view.runtime_collapsed_groups.clear();
+        view.rebuild_runtime_list();
+        cx.notify();
+    });
+    cx.update(|window, cx| window.render_frame(cx));
+    cx.update(|window, cx| {
+        let frame = window.find("cleanup-runtimes-list-frame").bounds();
+        let locate = window.find("cleanup-locate-0").bounds();
+        assert!(
+            locate.origin.x + locate.size.width <= frame.origin.x + frame.size.width - px(16.),
+            "runtime row actions must stay clear of the overlay scrollbar: {locate:?} vs {frame:?}"
+        );
+        assert!(
+            window
+                .try_find("cleanup-runtimes-group-referenced")
+                .is_some()
+        );
+        assert!(window.try_find("cleanup-runtime-item-0").is_some());
+        window.click("cleanup-runtimes-group-referenced", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("cleanup-runtime-item-0").is_none());
+        assert!(
+            window
+                .try_find("cleanup-runtimes-group-unreferenced")
+                .is_some()
+        );
+        assert!(window.try_find("cleanup-runtime-item-20").is_some());
+        window.click("cleanup-runtimes-group-referenced", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("cleanup-runtime-item-0").is_some());
+    });
+
+    let scroll_to = |cx: &mut VisualTestContext, view: &Entity<InventoryView>, top: f32| {
+        view.update(cx, |view, cx| {
+            view.cleanup_runtime_scroll
+                .set_offset(point(px(0.), px(-top)));
+            cx.notify();
+        });
+        cx.update(|window, cx| window.render_frame(cx));
+    };
+    scroll_to(cx, &view, 200.);
+    let frame_top =
+        cx.update(|window, _| window.find("cleanup-runtimes-list-frame").bounds().origin.y);
+    cx.update(|window, _| {
+        let pinned = window
+            .find("cleanup-runtimes-group-pinned-referenced")
+            .bounds();
+        assert!(
+            (pinned.origin.y - frame_top).abs() <= px(1.),
+            "the referenced group sticks to the list top: {pinned:?} vs {frame_top:?}"
+        );
+    });
+    let unreferenced_top = view.read_with(cx, |view, _| {
+        let row = view.cleanup_runtime_list.header_rows[1];
+        view.cleanup_runtime_list.tops[row].as_f32()
+    });
+    scroll_to(cx, &view, unreferenced_top - 10.);
+    cx.update(|window, _| {
+        let pinned = window
+            .find("cleanup-runtimes-group-pinned-referenced")
+            .bounds();
+        assert!(
+            pinned.origin.y < frame_top - px(20.),
+            "the unreferenced group pushes the previous header out: {pinned:?} vs {frame_top:?}"
+        );
+    });
+    scroll_to(cx, &view, unreferenced_top);
+    cx.update(|window, _| {
+        assert!(
+            window
+                .try_find("cleanup-runtimes-group-pinned-referenced")
+                .is_none()
+        );
+        assert!(
+            window
+                .try_find("cleanup-runtimes-group-unreferenced")
+                .is_some()
+        );
+    });
+    scroll_to(cx, &view, unreferenced_top + 1.);
+    cx.update(|window, _| {
+        assert!(
+            window
+                .try_find("cleanup-runtimes-group-pinned-unreferenced")
+                .is_some()
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn cleanup_broken_ref_groups_animate_collapse_and_expand(cx: &mut TestAppContext) {
+    let candidate = |id: &str, kind: BrokenRefKind, index: usize| BrokenRefCandidate {
+        id: id.to_string(),
+        kind,
+        source_location: match kind {
+            BrokenRefKind::UserPathEntry => r"HKCU\Environment\Path".to_string(),
+            BrokenRefKind::FirewallRule => format!(
+                r"HKLM\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules\{{contoso-{index}}}"
+            ),
+            _ => format!(r"HKCU\Software\Classes\Contoso\shell\{index}\command"),
+        },
+        raw_value: format!(r"C:\Tools\Gone{index}.exe"),
+        target_path: format!(r"C:\Tools\Gone{index}.exe"),
+        volume: VolumeDisposition::FixedLocal,
+        actionable: true,
+        note: String::new(),
+    };
+    let mut broken = Vec::new();
+    for index in 0..3 {
+        broken.push(candidate(
+            &format!("path:{index}"),
+            BrokenRefKind::UserPathEntry,
+            index,
+        ));
+    }
+    for index in 0..3 {
+        broken.push(candidate(
+            &format!("firewall:{index}"),
+            BrokenRefKind::FirewallRule,
+            100 + index,
+        ));
+    }
+    let report = BrokenRefSweepReport {
+        scanned_count: 10,
+        broken,
+        skipped_offline_or_removable: Vec::new(),
+    };
+    let (view, cx) = open_view(cx, FakeSource::ok(fixture_apps()), Locale::En);
+    cx.run_until_parked();
+    let handle = cx.windows()[0];
+    cx.simulate_window_resize(handle, size(px(900.), px(800.)));
+    view.update(cx, |view, cx| {
+        view.page = super::InventoryPage::Cleanup;
+        view.cleanup_section = crate::cleanup_page::CleanupSection::BrokenReferences;
+        view.cleanup_motion = None;
+        view.resolved_appearance.motion = EffectiveMotion::Full;
+        view.sweep_report = Some(std::rc::Rc::new(report));
+        view.sweep_report_options = Some((false, true));
+        view.broken_ref_collapsed_groups.clear();
+        view.broken_ref_group_motion = None;
+        view.rebuild_broken_ref_list();
+        cx.notify();
+    });
+    cx.update(|window, cx| window.render_frame(cx));
+
+    let firewall_y = |cx: &mut VisualTestContext| {
+        cx.update(|window, _| {
+            window
+                .find("cleanup-broken-group-firewall")
+                .bounds()
+                .origin
+                .y
+        })
+    };
+    let open_y = firewall_y(cx);
+
+    cx.update(|window, cx| {
+        window.click("cleanup-broken-group-path", cx);
+        window.render_frame(cx);
+    });
+    view.read_with(cx, |view, _| {
+        assert!(view.broken_ref_group_motion.is_some());
+    });
+    cx.executor().advance_clock(Duration::from_millis(80));
+    cx.update(|window, cx| {
+        assert!(window.simulate_next_frame(cx) > 0);
+        window.render_frame(cx);
+    });
+    let collapsing_y = firewall_y(cx);
+    assert!(
+        collapsing_y < open_y,
+        "the firewall group should move up during collapse: {open_y:?} -> {collapsing_y:?}"
+    );
+
+    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+    });
+    let collapsed_y = firewall_y(cx);
+    assert!(
+        collapsed_y <= collapsing_y,
+        "collapse should settle at its compact position"
+    );
+    view.read_with(cx, |view, _| {
+        assert!(view.broken_ref_group_motion.is_none());
+        assert!(view.broken_ref_collapsed_groups.contains("path"));
+    });
+
+    cx.update(|window, cx| {
+        window.click("cleanup-broken-group-path", cx);
+        window.render_frame(cx);
+    });
+    view.read_with(cx, |view, _| {
+        assert!(view.broken_ref_group_motion.is_some());
+    });
+    cx.executor().advance_clock(Duration::from_millis(80));
+    cx.update(|window, cx| {
+        assert!(window.simulate_next_frame(cx) > 0);
+        window.render_frame(cx);
+    });
+    let expanding_y = firewall_y(cx);
+    assert!(
+        expanding_y > collapsed_y && expanding_y < open_y,
+        "the firewall group should move down progressively during expand: {collapsed_y:?} -> {expanding_y:?} -> {open_y:?}"
+    );
+
+    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+    });
+    let reopened_y = firewall_y(cx);
+    assert!((reopened_y - open_y).abs() <= px(1.));
+    view.read_with(cx, |view, _| {
+        assert!(view.broken_ref_group_motion.is_none());
+        assert!(!view.broken_ref_collapsed_groups.contains("path"));
+    });
+}
+
+#[gpui_kit::test]
+fn cleanup_runtime_groups_animate_collapse_and_expand(cx: &mut TestAppContext) {
+    let advisory = |index: usize, status: RuntimeAdvisoryStatus| RuntimeAdvisory {
+        app_id: format!("contoso-runtime-{index}"),
+        runtime_name: format!("Contoso Runtime {index}"),
+        family: RuntimeFamily::VcRedist2015To2022,
+        status,
+        referencing_apps: match status {
+            RuntimeAdvisoryStatus::ReferencedByApps => vec!["Contoso Editor".to_string()],
+            RuntimeAdvisoryStatus::NoStaticReferenceFound => Vec::new(),
+        },
+        shared_dll_ref_count: None,
+        auto_selected: false,
+        note: String::new(),
+    };
+    let mut advisories = Vec::new();
+    for index in 0..3 {
+        advisories.push(advisory(index, RuntimeAdvisoryStatus::ReferencedByApps));
+    }
+    for index in 3..6 {
+        advisories.push(advisory(
+            index,
+            RuntimeAdvisoryStatus::NoStaticReferenceFound,
+        ));
+    }
+    let (view, cx) = open_view(cx, FakeSource::ok(fixture_apps()), Locale::En);
+    cx.run_until_parked();
+    let handle = cx.windows()[0];
+    cx.simulate_window_resize(handle, size(px(900.), px(800.)));
+    view.update(cx, |view, cx| {
+        view.page = super::InventoryPage::Cleanup;
+        view.cleanup_section = crate::cleanup_page::CleanupSection::Runtimes;
+        view.cleanup_motion = None;
+        view.resolved_appearance.motion = EffectiveMotion::Full;
+        view.runtime_advisories = Some(std::rc::Rc::new(advisories));
+        view.runtime_collapsed_groups.clear();
+        view.runtime_group_motion = None;
+        view.rebuild_runtime_list();
+        cx.notify();
+    });
+    cx.update(|window, cx| window.render_frame(cx));
+
+    let unreferenced_y = |cx: &mut VisualTestContext| {
+        cx.update(|window, _| {
+            window
+                .find("cleanup-runtimes-group-unreferenced")
+                .bounds()
+                .origin
+                .y
+        })
+    };
+    let open_y = unreferenced_y(cx);
+
+    cx.update(|window, cx| {
+        window.click("cleanup-runtimes-group-referenced", cx);
+        window.render_frame(cx);
+    });
+    view.read_with(cx, |view, _| {
+        assert!(view.runtime_group_motion.is_some());
+    });
+    cx.executor().advance_clock(Duration::from_millis(80));
+    cx.update(|window, cx| {
+        assert!(window.simulate_next_frame(cx) > 0);
+        window.render_frame(cx);
+    });
+    let collapsing_y = unreferenced_y(cx);
+    assert!(
+        collapsing_y < open_y,
+        "the unreferenced group should move up during collapse: {open_y:?} -> {collapsing_y:?}"
+    );
+
+    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+    });
+    let collapsed_y = unreferenced_y(cx);
+    assert!(
+        collapsed_y <= collapsing_y,
+        "collapse should settle at its compact position"
+    );
+    view.read_with(cx, |view, _| {
+        assert!(view.runtime_group_motion.is_none());
+        assert!(view.runtime_collapsed_groups.contains("referenced"));
+    });
+
+    cx.update(|window, cx| {
+        window.click("cleanup-runtimes-group-referenced", cx);
+        window.render_frame(cx);
+    });
+    view.read_with(cx, |view, _| {
+        assert!(view.runtime_group_motion.is_some());
+    });
+    cx.executor().advance_clock(Duration::from_millis(80));
+    cx.update(|window, cx| {
+        assert!(window.simulate_next_frame(cx) > 0);
+        window.render_frame(cx);
+    });
+    let expanding_y = unreferenced_y(cx);
+    assert!(
+        expanding_y > collapsed_y && expanding_y < open_y,
+        "the unreferenced group should move down progressively during expand: {collapsed_y:?} -> {expanding_y:?} -> {open_y:?}"
+    );
+
+    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+    });
+    let reopened_y = unreferenced_y(cx);
+    assert!((reopened_y - open_y).abs() <= px(1.));
+    view.read_with(cx, |view, _| {
+        assert!(view.runtime_group_motion.is_none());
+        assert!(!view.runtime_collapsed_groups.contains("referenced"));
+    });
+}
+
+#[gpui_kit::test]
+fn cleanup_broken_skipped_panel_animates_collapse_and_expand(cx: &mut TestAppContext) {
+    let skipped = (0..2)
+        .map(|index| BrokenRefCandidate {
+            id: format!("skipped:{index}"),
+            kind: BrokenRefKind::UserPathEntry,
+            source_location: r"HKCU\Environment\Path".to_string(),
+            raw_value: format!(r"Z:\Tools\Gone{index}.exe"),
+            target_path: format!(r"Z:\Tools\Gone{index}.exe"),
+            volume: VolumeDisposition::RemovableOrOffline,
+            actionable: false,
+            note: String::new(),
+        })
+        .collect::<Vec<_>>();
+    let report = BrokenRefSweepReport {
+        scanned_count: 10,
+        broken: vec![BrokenRefCandidate {
+            id: "path:0".to_string(),
+            kind: BrokenRefKind::UserPathEntry,
+            source_location: r"HKCU\Environment\Path".to_string(),
+            raw_value: r"C:\Tools\Gone.exe".to_string(),
+            target_path: r"C:\Tools\Gone.exe".to_string(),
+            volume: VolumeDisposition::FixedLocal,
+            actionable: true,
+            note: String::new(),
+        }],
+        skipped_offline_or_removable: skipped,
+    };
+    let (view, cx) = open_view(cx, FakeSource::ok(fixture_apps()), Locale::En);
+    cx.run_until_parked();
+    let handle = cx.windows()[0];
+    cx.simulate_window_resize(handle, size(px(900.), px(800.)));
+    view.update(cx, |view, cx| {
+        view.page = super::InventoryPage::Cleanup;
+        view.cleanup_section = crate::cleanup_page::CleanupSection::BrokenReferences;
+        view.cleanup_motion = None;
+        view.resolved_appearance.motion = EffectiveMotion::Full;
+        view.sweep_report = Some(std::rc::Rc::new(report));
+        view.sweep_report_options = Some((false, true));
+        view.broken_ref_collapsed_groups.clear();
+        view.broken_ref_group_motion = None;
+        view.broken_ref_skipped_open = false;
+        view.broken_ref_skipped_motion = None;
+        view.cleanup_broken_skipped_row_sizes = capture_row_sizes(2, 96.);
+        view.rebuild_broken_ref_list();
+        cx.notify();
+    });
+    cx.update(|window, cx| window.render_frame(cx));
+
+    let panel_height = |cx: &mut VisualTestContext| {
+        cx.update(|window, _| {
+            window
+                .find("cleanup-broken-skipped-result")
+                .bounds()
+                .size
+                .height
+        })
+    };
+    let collapsed_height = panel_height(cx);
+    assert!(collapsed_height < px(40.));
+
+    cx.update(|window, cx| {
+        window.click("cleanup-broken-skipped-toggle", cx);
+        window.render_frame(cx);
+    });
+    view.read_with(cx, |view, _| {
+        assert!(view.broken_ref_skipped_motion.is_some());
+    });
+    cx.executor().advance_clock(Duration::from_millis(80));
+    cx.update(|window, cx| {
+        assert!(window.simulate_next_frame(cx) > 0);
+        window.render_frame(cx);
+    });
+    let expanding_height = panel_height(cx);
+    assert!(
+        expanding_height > collapsed_height && expanding_height < px(132.),
+        "the skipped panel should grow progressively: {collapsed_height:?} -> {expanding_height:?}"
+    );
+
+    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+    });
+    let open_height = panel_height(cx);
+    assert!((open_height - px(132.)).abs() <= px(1.));
+    view.read_with(cx, |view, _| {
+        assert!(view.broken_ref_skipped_motion.is_none());
+        assert!(view.broken_ref_skipped_open);
+    });
+
+    cx.update(|window, cx| {
+        window.click("cleanup-broken-skipped-toggle", cx);
+        window.render_frame(cx);
+    });
+    cx.executor().advance_clock(Duration::from_millis(80));
+    cx.update(|window, cx| {
+        assert!(window.simulate_next_frame(cx) > 0);
+        window.render_frame(cx);
+    });
+    let collapsing_height = panel_height(cx);
+    assert!(
+        collapsing_height < open_height && collapsing_height > collapsed_height,
+        "the skipped panel should shrink progressively: {open_height:?} -> {collapsing_height:?}"
+    );
+
+    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+    });
+    let closed_height = panel_height(cx);
+    assert!((closed_height - collapsed_height).abs() <= px(1.));
+    view.read_with(cx, |view, _| {
+        assert!(view.broken_ref_skipped_motion.is_none());
+        assert!(!view.broken_ref_skipped_open);
+    });
+}
+
+#[gpui_kit::test]
+fn cleanup_broken_refs_wheel_scroll_glides_and_settles(cx: &mut TestAppContext) {
+    let candidate = |index: usize| BrokenRefCandidate {
+        id: format!("path:{index}"),
+        kind: BrokenRefKind::UserPathEntry,
+        source_location: r"HKCU\Environment\Path".to_string(),
+        raw_value: format!(r"C:\Tools\Gone{index}.exe"),
+        target_path: format!(r"C:\Tools\Gone{index}.exe"),
+        volume: VolumeDisposition::FixedLocal,
+        actionable: true,
+        note: String::new(),
+    };
+    let report = BrokenRefSweepReport {
+        scanned_count: 20,
+        broken: (0..20).map(candidate).collect(),
+        skipped_offline_or_removable: Vec::new(),
+    };
+    let (view, cx) = open_view(cx, FakeSource::ok(fixture_apps()), Locale::En);
+    cx.run_until_parked();
+    let handle = cx.windows()[0];
+    cx.simulate_window_resize(handle, size(px(900.), px(560.)));
+    view.update(cx, |view, cx| {
+        view.page = super::InventoryPage::Cleanup;
+        view.cleanup_section = crate::cleanup_page::CleanupSection::BrokenReferences;
+        view.cleanup_motion = None;
+        view.resolved_appearance.motion = EffectiveMotion::Full;
+        view.sweep_report = Some(std::rc::Rc::new(report));
+        view.sweep_report_options = Some((false, true));
+        view.broken_ref_collapsed_groups.clear();
+        view.broken_ref_group_motion = None;
+        view.rebuild_broken_ref_list();
+        view.cleanup_broken_scroll.set_offset(point(px(0.), px(0.)));
+        cx.notify();
+    });
+    cx.update(|window, cx| window.render_frame(cx));
+
+    let position =
+        cx.update(|window, _| window.find("cleanup-broken-list-frame").bounds().center());
+    cx.simulate_event(ScrollEvent {
+        position,
+        delta: ScrollDelta::Lines(point(0., -3.)),
+        ..Default::default()
+    });
+    cx.update(|window, cx| window.render_frame(cx));
+
+    cx.executor().advance_clock(Duration::from_millis(16));
+    cx.update(|window, cx| {
+        assert!(window.simulate_next_frame(cx) > 0);
+        window.render_frame(cx);
+    });
+    let intermediate = view.read_with(cx, |view, _| view.cleanup_broken_scroll.offset().y);
+    assert!(
+        intermediate < px(-1.) && intermediate > px(-99.),
+        "broken reference scrolling should move through intermediate offsets, got {intermediate:?}"
+    );
+
+    cx.executor().advance_clock(Duration::from_millis(400));
+    cx.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+    });
+    let settled = view.read_with(cx, |view, _| view.cleanup_broken_scroll.offset().y);
+    assert!(
+        (settled - px(-100.)).abs() <= px(1.),
+        "broken reference scrolling should settle at the requested target, got {settled:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn cleanup_runtimes_wheel_scroll_glides_and_settles(cx: &mut TestAppContext) {
+    let advisories = (0..20)
+        .map(|index| RuntimeAdvisory {
+            app_id: format!("contoso-runtime-{index}"),
+            runtime_name: format!("Contoso Runtime {index}"),
+            family: RuntimeFamily::VcRedist2015To2022,
+            status: RuntimeAdvisoryStatus::ReferencedByApps,
+            referencing_apps: vec!["Contoso Editor".to_string()],
+            shared_dll_ref_count: None,
+            auto_selected: false,
+            note: String::new(),
+        })
+        .collect::<Vec<_>>();
+    let (view, cx) = open_view(cx, FakeSource::ok(fixture_apps()), Locale::En);
+    cx.run_until_parked();
+    let handle = cx.windows()[0];
+    cx.simulate_window_resize(handle, size(px(900.), px(560.)));
+    view.update(cx, |view, cx| {
+        view.page = super::InventoryPage::Cleanup;
+        view.cleanup_section = crate::cleanup_page::CleanupSection::Runtimes;
+        view.cleanup_motion = None;
+        view.resolved_appearance.motion = EffectiveMotion::Full;
+        view.runtime_advisories = Some(std::rc::Rc::new(advisories));
+        view.runtime_collapsed_groups.clear();
+        view.runtime_group_motion = None;
+        view.rebuild_runtime_list();
+        view.cleanup_runtime_scroll
+            .set_offset(point(px(0.), px(0.)));
+        cx.notify();
+    });
+    cx.update(|window, cx| window.render_frame(cx));
+
+    let position =
+        cx.update(|window, _| window.find("cleanup-runtimes-list-frame").bounds().center());
+    cx.simulate_event(ScrollEvent {
+        position,
+        delta: ScrollDelta::Lines(point(0., -3.)),
+        ..Default::default()
+    });
+    cx.update(|window, cx| window.render_frame(cx));
+
+    cx.executor().advance_clock(Duration::from_millis(16));
+    cx.update(|window, cx| {
+        assert!(window.simulate_next_frame(cx) > 0);
+        window.render_frame(cx);
+    });
+    let intermediate = view.read_with(cx, |view, _| view.cleanup_runtime_scroll.offset().y);
+    assert!(
+        intermediate < px(-1.) && intermediate > px(-99.),
+        "runtime scrolling should move through intermediate offsets, got {intermediate:?}"
+    );
+
+    cx.executor().advance_clock(Duration::from_millis(400));
+    cx.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+    });
+    let settled = view.read_with(cx, |view, _| view.cleanup_runtime_scroll.offset().y);
+    assert!(
+        (settled - px(-100.)).abs() <= px(1.),
+        "runtime scrolling should settle at the requested target, got {settled:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn cleanup_scan_task_dock_fits_at_supported_scales(cx: &mut TestAppContext) {
+    let (view, cx) = open_view(cx, FakeSource::ok(fixture_apps()), Locale::En);
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.tasks.start(
+                "Scanning broken references".to_string(),
+                TaskStage::BrokenRefScan(BrokenRefScanProgress {
+                    phase: BrokenRefScanPhase::FirewallRules,
+                    phase_index: 3,
+                    phase_count: 5,
+                    entries_checked: 42,
+                    candidates_found: 7,
+                }),
+            );
+            view.tasks.toggle_details();
+            cx.notify();
+        });
+    });
+    let handle = cx.windows()[0];
+    for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+        cx.simulate_window_scale_factor_change(handle, scale);
+        cx.simulate_window_resize(handle, size(px(900.), px(560.)));
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            let dock = window.find("task-dock").bounds();
+            let bar = window.find("broken-ref-progress-bar").bounds();
+            let cancel = window.find("broken-ref-progress-cancel").bounds();
+            assert!(dock.origin.x >= px(0.) && dock.origin.y >= px(0.));
+            assert!(
+                dock.origin.x + dock.size.width <= px(901.),
+                "broken-reference task dock overflows horizontally at {scale}"
+            );
+            assert!(
+                dock.origin.y + dock.size.height <= px(561.),
+                "broken-reference task dock overflows vertically at {scale}"
+            );
+            assert!(bar.size.width > px(0.), "progress bar visible at {scale}");
+            assert!(
+                cancel.size.width > px(0.),
+                "cancel button visible at {scale}"
+            );
+            assert!(cancel.origin.x + cancel.size.width <= px(901.));
+        });
+    }
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            let id = view.tasks.active().expect("task").id();
+            assert!(view.tasks.apply_progress(
+                id,
+                TaskStage::RuntimeAnalysis(RuntimeAnalysisProgress {
+                    completed: 2,
+                    total: 4,
+                    current_app: Some("Contoso Editor".to_string()),
+                    files_scanned: 17,
+                }),
+            ));
+            cx.notify();
+        });
+    });
+    for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+        cx.simulate_window_scale_factor_change(handle, scale);
+        cx.simulate_window_resize(handle, size(px(900.), px(560.)));
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            let dock = window.find("task-dock").bounds();
+            let bar = window.find("runtime-progress-bar").bounds();
+            let cancel = window.find("runtime-progress-cancel").bounds();
+            assert!(dock.origin.x >= px(0.) && dock.origin.y >= px(0.));
+            assert!(
+                dock.origin.x + dock.size.width <= px(901.),
+                "runtime task dock overflows horizontally at {scale}"
+            );
+            assert!(
+                dock.origin.y + dock.size.height <= px(561.),
+                "runtime task dock overflows vertically at {scale}"
+            );
+            assert!(bar.size.width > px(0.), "progress bar visible at {scale}");
+            assert!(
+                cancel.size.width > px(0.),
+                "cancel button visible at {scale}"
+            );
+            assert!(cancel.origin.x + cancel.size.width <= px(901.));
+            assert!(window.try_find("runtime-progress-current").is_some());
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn broken_ref_cleanup_confirm_fits_at_supported_scales(cx: &mut TestAppContext) {
+    let actions = Arc::new(FakeActions::new());
+    let (view, cx) =
+        open_view_with_actions(cx, FakeSource::ok(fixture_apps()), actions, Locale::En);
+    cx.run_until_parked();
+    cx.update(|window, cx| window.render_frame(cx));
+    cx.update(|window, cx| {
+        window.click("nav-cleanup", cx);
+        window.render_frame(cx);
+        window.click("cleanup-section-broken", cx);
+        window.render_frame(cx);
+        window.click("cleanup-scan-broken", cx);
+        window.render_frame(cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("cleanup-broken-delete-0", cx);
+        window.render_frame(cx);
+    });
+    view.read_with(cx, |view, _| {
+        assert!(matches!(
+            view.modal,
+            Some(Modal::BrokenRefCleanupConfirm { .. })
+        ));
+    });
+    let handle = cx.windows()[0];
+    for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+        cx.simulate_window_scale_factor_change(handle, scale);
+        cx.simulate_window_resize(handle, size(px(900.), px(560.)));
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            let card = window.find("modal-card").bounds();
+            let body = window.find("broken-ref-cleanup-confirm-body").bounds();
+            assert!(
+                body.origin.x > card.origin.x,
+                "confirm body has horizontal padding at {scale}"
+            );
+            assert!(
+                body.origin.x + body.size.width < card.origin.x + card.size.width,
+                "confirm body fits inside the card at {scale}"
+            );
+            assert!(
+                body.origin.y > card.origin.y,
+                "confirm body clears the header at {scale}"
+            );
+            for id in ["broken-ref-cleanup-cancel", "broken-ref-cleanup-confirm"] {
+                let bounds = window.find(id).bounds();
+                assert!(bounds.size.width > px(0.), "{id} visible at {scale}");
+                assert!(
+                    bounds.origin.x + bounds.size.width <= card.origin.x + card.size.width + px(1.),
+                    "{id} stays inside the card at {scale}"
+                );
+                assert!(
+                    bounds.origin.y + bounds.size.height
+                        <= card.origin.y + card.size.height + px(1.),
+                    "{id} stays inside the card vertically at {scale}"
+                );
+            }
+        });
+    }
+    cx.update(|window, cx| {
+        assert_eq!(
+            window.find("broken-ref-cleanup-cancel").label(),
+            Some("Cancel")
+        );
+        assert!(window.try_find("broken-ref-cleanup-backup-hint").is_some());
+        window.click("broken-ref-cleanup-backup", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("broken-ref-cleanup-backup-hint").is_some());
+        assert_eq!(
+            window.find("broken-ref-cleanup-confirm").label(),
+            Some("Clean without backup")
+        );
+    });
 }
 
 #[gpui_kit::test]
@@ -12532,6 +14138,7 @@ fn cache_slimming_honors_permanent_mode_and_reports_failures(cx: &mut TestAppCon
     actions.set_clean_outcome(Ok(CleanupOutcome::Deleted {
         deleted_targets: 3,
         skipped_targets: 1,
+        blocked_targets: Vec::new(),
     }));
     let (view, cx) = open_view_with_actions(
         cx,

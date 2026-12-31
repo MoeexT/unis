@@ -4,8 +4,9 @@ use std::path::PathBuf;
 
 use unis_core::{
     BackupManifest, BackupSummary, ELEVATION_PROTOCOL_VERSION, ElevatedCleanupMode,
-    ElevatedCleanupRequest, ElevatedCleanupResponse, LeftoverTarget, NormalizedPath, RegistryHive,
-    SystemLocations, normalize_backup_targets,
+    ElevatedCleanupRequest, ElevatedCleanupResponse, LeftoverTarget, NormalizedPath,
+    OccupancyReport, OccupancyState, OccupancyUnknownReason, RegistryHive, SystemLocations,
+    TargetOccupancy, normalize_backup_targets,
 };
 use unis_platform::{
     BackupObserver, BackupPhase, BackupProgress, BackupRequest, BackupRunOutcome, BackupStore,
@@ -59,13 +60,64 @@ pub enum CleanupOutcome {
     Completed {
         manifest: BackupManifest,
         skipped_targets: usize,
+        blocked_targets: Vec<TargetOccupancy>,
     },
     Deleted {
         deleted_targets: usize,
         skipped_targets: usize,
+        blocked_targets: Vec<TargetOccupancy>,
     },
     NothingToDo,
+    Blocked {
+        blocked_targets: Vec<TargetOccupancy>,
+    },
     Cancelled(CleanupCancellation),
+}
+
+impl CleanupOutcome {
+    pub fn blocked_targets(&self) -> &[TargetOccupancy] {
+        match self {
+            Self::Completed {
+                blocked_targets, ..
+            }
+            | Self::Deleted {
+                blocked_targets, ..
+            }
+            | Self::Blocked { blocked_targets } => blocked_targets,
+            Self::NothingToDo | Self::Cancelled(_) => &[],
+        }
+    }
+}
+
+/// Split selected targets into cleanable and occupancy-blocked groups.
+///
+/// Registry targets are `NotApplicable` and stay cleanable. Targets whose
+/// occupancy could not be established are blocked rather than assumed free.
+fn partition_by_occupancy(
+    targets: &[LeftoverTarget],
+    occupancy: &OccupancyReport,
+) -> (Vec<LeftoverTarget>, Vec<TargetOccupancy>) {
+    let mut by_key: std::collections::BTreeMap<String, TargetOccupancy> = occupancy
+        .items
+        .iter()
+        .cloned()
+        .map(|item| (item.target.sort_key(), item))
+        .collect();
+    let mut cleanable = Vec::new();
+    let mut blocked = Vec::new();
+    for target in targets {
+        match by_key.remove(&target.sort_key()) {
+            Some(item) if item.blocks_cleanup() => blocked.push(item),
+            Some(_) => cleanable.push(target.clone()),
+            None => blocked.push(TargetOccupancy {
+                target: target.clone(),
+                state: OccupancyState::Unknown {
+                    reason: OccupancyUnknownReason::NotChecked,
+                },
+            }),
+        }
+    }
+    (cleanable, blocked)
 }
 
 /// Observer polled and notified while a cleanup runs off the UI thread.
@@ -175,11 +227,11 @@ pub fn backup_selected_leftovers_observed_with_elevation(
     if targets.is_empty() {
         return Err(AppError::NoTargetsSelected);
     }
-    let total_targets = targets.len();
+    let selected_targets = targets.len();
     let cancelled_before_capture = || CleanupCancellation {
         phase: CleanupPhase::CheckingOccupancy,
         completed_targets: 0,
-        total_targets,
+        total_targets: selected_targets,
         rolled_back: true,
         mode: CleanupMode::Backup,
     };
@@ -189,15 +241,17 @@ pub fn backup_selected_leftovers_observed_with_elevation(
     observer.progress(CleanupProgress {
         phase: CleanupPhase::CheckingOccupancy,
         completed_targets: 0,
-        total_targets,
+        total_targets: selected_targets,
     });
     let occupancy = check_occupancy_with(&targets, checker);
     if observer.should_cancel() {
         return Ok(CleanupOutcome::Cancelled(cancelled_before_capture()));
     }
-    if occupancy.has_blockers() {
-        return Err(AppError::OccupancyBlocked);
+    let (targets, blocked_targets) = partition_by_occupancy(&targets, &occupancy);
+    if targets.is_empty() {
+        return Ok(CleanupOutcome::Blocked { blocked_targets });
     }
+    let total_targets = targets.len();
 
     let preview = session.preview();
     let run_elevated = |targets: Vec<LeftoverTarget>,
@@ -223,8 +277,15 @@ pub fn backup_selected_leftovers_observed_with_elevation(
             }) => Ok(CleanupOutcome::Completed {
                 manifest,
                 skipped_targets,
+                blocked_targets: blocked_targets.clone(),
             }),
-            Ok(ElevatedCleanupResponse::NothingToDo) => Ok(CleanupOutcome::NothingToDo),
+            Ok(ElevatedCleanupResponse::NothingToDo) => Ok(if blocked_targets.is_empty() {
+                CleanupOutcome::NothingToDo
+            } else {
+                CleanupOutcome::Blocked {
+                    blocked_targets: blocked_targets.clone(),
+                }
+            }),
             Ok(ElevatedCleanupResponse::Failed {
                 deleted_targets,
                 skipped_targets,
@@ -267,8 +328,15 @@ pub fn backup_selected_leftovers_observed_with_elevation(
         }) => Ok(CleanupOutcome::Completed {
             manifest,
             skipped_targets,
+            blocked_targets: blocked_targets.clone(),
         }),
-        Ok(BackupRunOutcome::NothingToDo) => Ok(CleanupOutcome::NothingToDo),
+        Ok(BackupRunOutcome::NothingToDo) => Ok(if blocked_targets.is_empty() {
+            CleanupOutcome::NothingToDo
+        } else {
+            CleanupOutcome::Blocked {
+                blocked_targets: blocked_targets.clone(),
+            }
+        }),
         Ok(BackupRunOutcome::Cancelled(cancellation)) => {
             Ok(CleanupOutcome::Cancelled(CleanupCancellation {
                 phase: cleanup_phase(cancellation.phase),
@@ -301,11 +369,11 @@ pub fn backup_selected_leftovers_observed_with(
     if targets.is_empty() {
         return Err(AppError::NoTargetsSelected);
     }
-    let total_targets = targets.len();
+    let selected_targets = targets.len();
     let cancelled_before_capture = || CleanupCancellation {
         phase: CleanupPhase::CheckingOccupancy,
         completed_targets: 0,
-        total_targets,
+        total_targets: selected_targets,
         rolled_back: true,
         mode: CleanupMode::Backup,
     };
@@ -315,14 +383,15 @@ pub fn backup_selected_leftovers_observed_with(
     observer.progress(CleanupProgress {
         phase: CleanupPhase::CheckingOccupancy,
         completed_targets: 0,
-        total_targets,
+        total_targets: selected_targets,
     });
     let occupancy = check_occupancy_with(&targets, checker);
     if observer.should_cancel() {
         return Ok(CleanupOutcome::Cancelled(cancelled_before_capture()));
     }
-    if occupancy.has_blockers() {
-        return Err(AppError::OccupancyBlocked);
+    let (targets, blocked_targets) = partition_by_occupancy(&targets, &occupancy);
+    if targets.is_empty() {
+        return Ok(CleanupOutcome::Blocked { blocked_targets });
     }
     let preview = session.preview();
     let request = BackupRequest {
@@ -338,8 +407,13 @@ pub fn backup_selected_leftovers_observed_with(
         } => Ok(CleanupOutcome::Completed {
             manifest,
             skipped_targets,
+            blocked_targets: blocked_targets.clone(),
         }),
-        BackupRunOutcome::NothingToDo => Ok(CleanupOutcome::NothingToDo),
+        BackupRunOutcome::NothingToDo => Ok(if blocked_targets.is_empty() {
+            CleanupOutcome::NothingToDo
+        } else {
+            CleanupOutcome::Blocked { blocked_targets }
+        }),
         BackupRunOutcome::Cancelled(cancellation) => {
             Ok(CleanupOutcome::Cancelled(CleanupCancellation {
                 phase: cleanup_phase(cancellation.phase),
@@ -429,16 +503,18 @@ pub fn delete_selected_leftovers_observed_with_elevation(
     if targets.is_empty() {
         return Err(AppError::NoTargetsSelected);
     }
-    let total_targets = targets.len();
-    let cancelled = |phase: CleanupPhase, completed_targets: usize| CleanupCancellation {
-        phase,
-        completed_targets,
-        total_targets,
-        rolled_back: completed_targets == 0,
-        mode: CleanupMode::Permanent,
-    };
+    let selected_targets = targets.len();
+    let cancelled =
+        |total_targets: usize, phase: CleanupPhase, completed_targets: usize| CleanupCancellation {
+            phase,
+            completed_targets,
+            total_targets,
+            rolled_back: completed_targets == 0,
+            mode: CleanupMode::Permanent,
+        };
     if observer.should_cancel() {
         return Ok(CleanupOutcome::Cancelled(cancelled(
+            selected_targets,
             CleanupPhase::CheckingOccupancy,
             0,
         )));
@@ -446,18 +522,21 @@ pub fn delete_selected_leftovers_observed_with_elevation(
     observer.progress(CleanupProgress {
         phase: CleanupPhase::CheckingOccupancy,
         completed_targets: 0,
-        total_targets,
+        total_targets: selected_targets,
     });
     let occupancy = check_occupancy_with(&targets, checker);
     if observer.should_cancel() {
         return Ok(CleanupOutcome::Cancelled(cancelled(
+            selected_targets,
             CleanupPhase::CheckingOccupancy,
             0,
         )));
     }
-    if occupancy.has_blockers() {
-        return Err(AppError::OccupancyBlocked);
+    let (targets, blocked_targets) = partition_by_occupancy(&targets, &occupancy);
+    if targets.is_empty() {
+        return Ok(CleanupOutcome::Blocked { blocked_targets });
     }
+    let total_targets = targets.len();
 
     let preview = session.preview();
     let run_elevated = |targets: Vec<LeftoverTarget>,
@@ -483,8 +562,15 @@ pub fn delete_selected_leftovers_observed_with_elevation(
             }) => Ok(CleanupOutcome::Deleted {
                 deleted_targets,
                 skipped_targets,
+                blocked_targets: blocked_targets.clone(),
             }),
-            Ok(ElevatedCleanupResponse::NothingToDo) => Ok(CleanupOutcome::NothingToDo),
+            Ok(ElevatedCleanupResponse::NothingToDo) => Ok(if blocked_targets.is_empty() {
+                CleanupOutcome::NothingToDo
+            } else {
+                CleanupOutcome::Blocked {
+                    blocked_targets: blocked_targets.clone(),
+                }
+            }),
             Ok(ElevatedCleanupResponse::Failed {
                 deleted_targets,
                 skipped_targets,
@@ -498,6 +584,7 @@ pub fn delete_selected_leftovers_observed_with_elevation(
                 Err(AppError::UnexpectedElevatedOutcome)
             }
             Err(PlatformError::ElevationCancelled) => Ok(CleanupOutcome::Cancelled(cancelled(
+                total_targets,
                 CleanupPhase::Deleting,
                 0,
             ))),
@@ -517,11 +604,19 @@ pub fn delete_selected_leftovers_observed_with_elevation(
         }) => Ok(CleanupOutcome::Deleted {
             deleted_targets,
             skipped_targets,
+            blocked_targets: blocked_targets.clone(),
         }),
-        Ok(DirectDeleteOutcome::NothingToDo) => Ok(CleanupOutcome::NothingToDo),
+        Ok(DirectDeleteOutcome::NothingToDo) => Ok(if blocked_targets.is_empty() {
+            CleanupOutcome::NothingToDo
+        } else {
+            CleanupOutcome::Blocked {
+                blocked_targets: blocked_targets.clone(),
+            }
+        }),
         Ok(DirectDeleteOutcome::Cancelled {
             completed_targets, ..
         }) => Ok(CleanupOutcome::Cancelled(cancelled(
+            total_targets,
             CleanupPhase::Deleting,
             completed_targets,
         ))),
@@ -563,16 +658,18 @@ pub fn delete_selected_leftovers_observed_with(
     if targets.is_empty() {
         return Err(AppError::NoTargetsSelected);
     }
-    let total_targets = targets.len();
-    let cancelled = |phase: CleanupPhase, completed_targets: usize| CleanupCancellation {
-        phase,
-        completed_targets,
-        total_targets,
-        rolled_back: completed_targets == 0,
-        mode: CleanupMode::Permanent,
-    };
+    let selected_targets = targets.len();
+    let cancelled =
+        |total_targets: usize, phase: CleanupPhase, completed_targets: usize| CleanupCancellation {
+            phase,
+            completed_targets,
+            total_targets,
+            rolled_back: completed_targets == 0,
+            mode: CleanupMode::Permanent,
+        };
     if observer.should_cancel() {
         return Ok(CleanupOutcome::Cancelled(cancelled(
+            selected_targets,
             CleanupPhase::CheckingOccupancy,
             0,
         )));
@@ -580,18 +677,21 @@ pub fn delete_selected_leftovers_observed_with(
     observer.progress(CleanupProgress {
         phase: CleanupPhase::CheckingOccupancy,
         completed_targets: 0,
-        total_targets,
+        total_targets: selected_targets,
     });
     let occupancy = check_occupancy_with(&targets, checker);
     if observer.should_cancel() {
         return Ok(CleanupOutcome::Cancelled(cancelled(
+            selected_targets,
             CleanupPhase::CheckingOccupancy,
             0,
         )));
     }
-    if occupancy.has_blockers() {
-        return Err(AppError::OccupancyBlocked);
+    let (targets, blocked_targets) = partition_by_occupancy(&targets, &occupancy);
+    if targets.is_empty() {
+        return Ok(CleanupOutcome::Blocked { blocked_targets });
     }
+    let total_targets = targets.len();
     let mut platform_observer = DirectDeletePlatformObserver { observer };
     match store.delete_targets_with_observer(&targets, &mut platform_observer)? {
         DirectDeleteOutcome::Completed {
@@ -600,11 +700,17 @@ pub fn delete_selected_leftovers_observed_with(
         } => Ok(CleanupOutcome::Deleted {
             deleted_targets,
             skipped_targets,
+            blocked_targets: blocked_targets.clone(),
         }),
-        DirectDeleteOutcome::NothingToDo => Ok(CleanupOutcome::NothingToDo),
+        DirectDeleteOutcome::NothingToDo => Ok(if blocked_targets.is_empty() {
+            CleanupOutcome::NothingToDo
+        } else {
+            CleanupOutcome::Blocked { blocked_targets }
+        }),
         DirectDeleteOutcome::Cancelled {
             completed_targets, ..
         } => Ok(CleanupOutcome::Cancelled(cancelled(
+            total_targets,
             CleanupPhase::Deleting,
             completed_targets,
         ))),
@@ -998,11 +1104,13 @@ mod tests {
         let CleanupOutcome::Completed {
             manifest,
             skipped_targets,
+            blocked_targets,
         } = outcome
         else {
             panic!("expected a completed cleanup");
         };
         assert_eq!(skipped_targets, 0);
+        assert!(blocked_targets.is_empty());
 
         assert_eq!(
             *checker.requests.lock(),
@@ -1023,23 +1131,78 @@ mod tests {
     }
 
     #[test]
-    fn blocks_backup_for_occupied_or_unknown_targets() {
-        for inspection in [
-            PathInspection::inspected(r"C:\Program Files\Contoso", vec![process()], false, None),
-            PathInspection::failed(
-                r"C:\Program Files\Contoso",
-                OccupancyUnknownReason::AccessDenied,
+    fn skips_occupied_or_unknown_targets_and_backs_up_the_rest() {
+        for (inspection, expected_state) in [
+            (
+                PathInspection::inspected(
+                    r"C:\Program Files\Contoso",
+                    vec![process()],
+                    false,
+                    None,
+                ),
+                OccupancyState::Occupied {
+                    processes: vec![process()],
+                    directory_in_use: false,
+                },
+            ),
+            (
+                PathInspection::failed(
+                    r"C:\Program Files\Contoso",
+                    OccupancyUnknownReason::AccessDenied,
+                ),
+                OccupancyState::Unknown {
+                    reason: OccupancyUnknownReason::AccessDenied,
+                },
             ),
         ] {
             let session = preview_session();
             let checker = FakeChecker::new(vec![inspection]);
             let store = FakeStore::new();
-            assert!(matches!(
-                backup_selected_leftovers_with(&session, &checker, &store),
-                Err(AppError::OccupancyBlocked)
-            ));
-            assert!(store.backups.lock().is_empty());
+            let outcome =
+                backup_selected_leftovers_with(&session, &checker, &store).expect("backup");
+            let CleanupOutcome::Completed {
+                manifest,
+                skipped_targets,
+                blocked_targets,
+            } = outcome
+            else {
+                panic!("expected a completed cleanup");
+            };
+            assert_eq!(skipped_targets, 0);
+            assert_eq!(blocked_targets.len(), 1);
+            assert_eq!(blocked_targets[0].target, fs(r"C:\Program Files\Contoso"));
+            assert_eq!(blocked_targets[0].state, expected_state);
+            assert_eq!(manifest.entries.len(), 1);
+            let requests = store.backups.lock();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].targets, vec![registry_key()]);
         }
+    }
+
+    #[test]
+    fn returns_blocked_without_invoking_the_store_when_every_target_is_blocked() {
+        let mut session = preview_session();
+        session.clear_selection();
+        session
+            .set_selected(&fs(r"C:\Program Files\Contoso").sort_key(), true)
+            .expect("select occupied target");
+        let checker = FakeChecker::new(vec![PathInspection::inspected(
+            r"C:\Program Files\Contoso",
+            vec![process()],
+            false,
+            None,
+        )]);
+        let store = FakeStore::new();
+
+        let outcome =
+            backup_selected_leftovers_with(&session, &checker, &store).expect("blocked cleanup");
+
+        let CleanupOutcome::Blocked { blocked_targets } = outcome else {
+            panic!("expected a blocked cleanup");
+        };
+        assert_eq!(blocked_targets.len(), 1);
+        assert_eq!(blocked_targets[0].target, fs(r"C:\Program Files\Contoso"));
+        assert!(store.backups.lock().is_empty());
     }
 
     #[test]
@@ -1278,7 +1441,8 @@ mod tests {
             outcome,
             CleanupOutcome::Completed {
                 manifest,
-                skipped_targets: 0
+                skipped_targets: 0,
+                ..
             } if manifest.entries.len() == 2
         ));
         assert_eq!(
@@ -1473,7 +1637,7 @@ mod tests {
     }
 
     #[test]
-    fn observed_cleanup_still_rejects_occupied_targets() {
+    fn observed_cleanup_skips_occupied_targets_and_backs_up_the_rest() {
         let session = preview_session();
         let checker = FakeChecker::new(vec![PathInspection::inspected(
             r"C:\Program Files\Contoso",
@@ -1487,15 +1651,39 @@ mod tests {
         let result =
             backup_selected_leftovers_observed_with(&session, &checker, &store, &mut observer);
 
-        assert!(matches!(result, Err(AppError::OccupancyBlocked)));
-        assert!(store.requests.lock().is_empty());
+        let CleanupOutcome::Completed {
+            skipped_targets,
+            blocked_targets,
+            ..
+        } = result.expect("partial cleanup")
+        else {
+            panic!("expected a completed cleanup");
+        };
+        assert_eq!(skipped_targets, 0);
+        assert_eq!(blocked_targets.len(), 1);
+        assert_eq!(blocked_targets[0].target, fs(r"C:\Program Files\Contoso"));
+        let requests = store.requests.lock();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].targets, vec![registry_key()]);
         assert_eq!(
             observer.progress,
-            vec![CleanupProgress {
-                phase: CleanupPhase::CheckingOccupancy,
-                completed_targets: 0,
-                total_targets: 2,
-            }]
+            vec![
+                CleanupProgress {
+                    phase: CleanupPhase::CheckingOccupancy,
+                    completed_targets: 0,
+                    total_targets: 2,
+                },
+                CleanupProgress {
+                    phase: CleanupPhase::Capturing,
+                    completed_targets: 0,
+                    total_targets: 1,
+                },
+                CleanupProgress {
+                    phase: CleanupPhase::Capturing,
+                    completed_targets: 1,
+                    total_targets: 1,
+                },
+            ]
         );
     }
 
@@ -1516,6 +1704,7 @@ mod tests {
             CleanupOutcome::Completed {
                 manifest: store.fake.manifest.clone(),
                 skipped_targets: 1,
+                blocked_targets: Vec::new(),
             }
         );
     }
@@ -1642,6 +1831,7 @@ mod tests {
             CleanupOutcome::Deleted {
                 deleted_targets: 2,
                 skipped_targets: 0,
+                blocked_targets: Vec::new(),
             }
         );
         assert_eq!(store.calls.lock()[0].len(), 2);
@@ -1668,7 +1858,7 @@ mod tests {
     }
 
     #[test]
-    fn permanent_cleanup_blocks_occupied_targets_before_deleting() {
+    fn permanent_cleanup_skips_occupied_targets_and_deletes_the_rest() {
         let session = preview_session();
         let checker = FakeChecker::new(vec![PathInspection::inspected(
             r"C:\Program Files\Contoso",
@@ -1676,11 +1866,39 @@ mod tests {
             false,
             None,
         )]);
-        let store = FakeDirectStore::new(DirectDeleteOutcome::NothingToDo);
+        let store = FakeDirectStore::new(DirectDeleteOutcome::Completed {
+            deleted_targets: 1,
+            skipped_targets: 0,
+        });
 
         let result = delete_selected_leftovers_with(&session, &checker, &store);
 
-        assert!(matches!(result, Err(AppError::OccupancyBlocked)));
+        let CleanupOutcome::Deleted {
+            deleted_targets,
+            skipped_targets,
+            blocked_targets,
+        } = result.expect("partial permanent cleanup")
+        else {
+            panic!("expected a permanent cleanup result");
+        };
+        assert_eq!(deleted_targets, 1);
+        assert_eq!(skipped_targets, 0);
+        assert_eq!(blocked_targets.len(), 1);
+        assert_eq!(blocked_targets[0].target, fs(r"C:\Program Files\Contoso"));
+        assert_eq!(*store.calls.lock(), vec![vec![registry_key()]]);
+
+        let mut only_blocked = preview_session();
+        only_blocked.clear_selection();
+        only_blocked
+            .set_selected(&fs(r"C:\Program Files\Contoso").sort_key(), true)
+            .expect("select occupied target");
+        let store = FakeDirectStore::new(DirectDeleteOutcome::NothingToDo);
+        let outcome = delete_selected_leftovers_with(&only_blocked, &checker, &store)
+            .expect("blocked permanent cleanup");
+        let CleanupOutcome::Blocked { blocked_targets } = outcome else {
+            panic!("expected a blocked cleanup");
+        };
+        assert_eq!(blocked_targets.len(), 1);
         assert!(store.calls.lock().is_empty());
     }
 
@@ -1845,6 +2063,7 @@ mod tests {
             CleanupOutcome::Deleted {
                 deleted_targets: 1,
                 skipped_targets: 0,
+                blocked_targets: Vec::new(),
             }
         );
         assert_eq!(broker.requests.lock().len(), 1);

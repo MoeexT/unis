@@ -45,9 +45,10 @@ pub use backup::{
     RestoreReport, WindowsBackupStore, backup_root_with, default_backup_root,
 };
 pub use broken_refs::{
+    BrokenRefScanObserver, BrokenRefScanPhase, BrokenRefScanProgress, NoopBrokenRefScanObserver,
     classify_volume_disposition, load_broken_ref_backup, read_broken_user_path,
     remove_broken_user_path_entry, save_broken_ref_backup, scan_broken_references,
-    write_broken_user_path,
+    scan_broken_references_observed, write_broken_user_path,
 };
 pub use crash::{install_crash_handlers, record_crash_summary};
 pub use discovery::{
@@ -109,7 +110,11 @@ pub use resilience::{
     GraphicsStartupGuard, SelfHealReport, apply_software_rendering_env,
     recover_stale_runtime_artifacts,
 };
-pub use runtime_advisor::{analyze_installed_runtimes, scan_app_folder_for_runtime_refs};
+pub use runtime_advisor::{
+    NoopRuntimeAnalysisObserver, RuntimeAnalysisObserver, RuntimeAnalysisProgress,
+    analyze_installed_runtimes, analyze_installed_runtimes_observed,
+    scan_app_folder_for_runtime_refs,
+};
 pub use self_uninstall::{
     SelfUninstallReport, SelfUninstallTargets, clean_self_data, default_self_uninstall_targets,
     find_inno_uninstaller, installed_inno_uninstaller, launch_inno_uninstaller,

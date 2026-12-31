@@ -1,6 +1,6 @@
 //! Installed-application list, search, sorting, and details view.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,10 +26,10 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use unis_app::{
-    AppIcon, CleanupCancellation, CleanupMode, CleanupOutcome, CleanupPhase, CleanupProgress,
-    HistoryRefresh, LeftoverPreviewSession, LeftoverScanPhase, LeftoverScanProgress,
-    LeftoverSnapshotSession, RestorePlan, RestoreReport, WindowPickerCopy,
-    describe_uninstall_command,
+    AppError, AppIcon, BrokenRefScanPhase, BrokenRefScanProgress, CleanupCancellation, CleanupMode,
+    CleanupOutcome, CleanupPhase, CleanupProgress, HistoryRefresh, LeftoverPreviewSession,
+    LeftoverScanPhase, LeftoverScanProgress, LeftoverSnapshotSession, RestorePlan, RestoreReport,
+    RuntimeAnalysisProgress, WindowPickerCopy, describe_uninstall_command,
 };
 use unis_core::{
     AccentPreference, AccentPreset, AppCategory, AppFilter, AppLanguage, AppSortKey, AppSource,
@@ -40,23 +40,27 @@ use unis_core::{
     NAME_COLUMN_MAX_WIDTH, NAME_COLUMN_MIN_WIDTH, OperationHistory, OwnerObservation, OwnerWindow,
     OwnershipLookup, PUBLISHER_COLUMN_MAX_WIDTH, PUBLISHER_COLUMN_MIN_WIDTH, Palette, RemovalState,
     ResolvedAppearance, SIZE_COLUMN_MAX_WIDTH, SIZE_COLUMN_MIN_WIDTH, SemanticCategory,
-    SlimmingPlan, SortDirection, SortSpec, SurfacePattern, SystemAppearance, ThemePreference,
-    UiSettings, UninstallMode, UninstallPlan, UninstallReceipt, UninstallResult,
+    SlimmingPlan, SortDirection, SortSpec, SurfacePattern, SystemAppearance, TargetOccupancy,
+    ThemePreference, UiSettings, UninstallMode, UninstallPlan, UninstallReceipt, UninstallResult,
     VERSION_COLUMN_MAX_WIDTH, VERSION_COLUMN_MIN_WIDTH, VisibleColumns, WindowMaterialPreference,
     material_unavailable_reason, query_app_indices, registry_key_display_path,
 };
 
 use crate::actions::{AppActions, ScanActionError, SystemActions, UninstallProgress};
-use crate::cleanup_page::{CleanupSection, CleanupSectionMotion, broken_kind_label};
+use crate::cleanup_page::{
+    BrokenRefGroupMotion, BrokenRefListRow, CleanupSection, CleanupSectionMotion,
+    RuntimeGroupMotion, RuntimeListRow, broken_kind_label,
+};
 use crate::components::{
-    ActionTone, action_button, app_icon, disclosure_toggle, fact_line, flag_badge, loading_spinner,
-    loading_state_view, notice_panel, notice_presentation, pane_heading, pill, progress_meter,
-    search_input, state_icon, state_view,
+    ActionTone, action_button, app_icon, disclosure_toggle, fact_line, flag_badge,
+    indeterminate_progress_meter, loading_spinner, loading_state_view, notice_panel,
+    notice_presentation, pane_heading, pill, progress_meter, search_input, state_icon, state_view,
 };
 use crate::context_menu::AppContextMenu;
 use crate::format::{
     format_install_date, format_local_timestamp, format_size_bytes, format_size_kb,
 };
+use crate::group_list::{GroupCollapseMotion, GroupedList};
 use crate::i18n::{Locale, Strings};
 use crate::leftover::{LeftoverPreviewView, target_label};
 use crate::row_motion::{self, RowFrame};
@@ -272,19 +276,24 @@ pub struct InventoryView {
     pub(crate) sweep_report: Option<Rc<unis_core::BrokenRefSweepReport>>,
     pub(crate) sweep_report_options: Option<(bool, bool)>,
     pub(crate) broken_ref_selection: BTreeSet<String>,
-    pub(crate) sweep_scanning: bool,
+    pub(crate) broken_ref_collapsed_groups: HashSet<&'static str>,
+    pub(crate) broken_ref_group_motion: Option<BrokenRefGroupMotion>,
+    pub(crate) broken_ref_skipped_open: bool,
+    pub(crate) broken_ref_skipped_motion: Option<GroupCollapseMotion>,
     pub(crate) runtime_advisories: Option<Rc<Vec<unis_core::RuntimeAdvisory>>>,
-    pub(crate) runtime_scanning: bool,
+    pub(crate) runtime_collapsed_groups: HashSet<&'static str>,
+    pub(crate) runtime_group_motion: Option<RuntimeGroupMotion>,
     pub(crate) cleanup_section: CleanupSection,
     pub(crate) cleanup_motion: Option<CleanupSectionMotion>,
     pub(crate) cleanup_leftover_review: Option<CleanupLeftoverReview>,
     pub(crate) cleanup_leftover_origin_inline: bool,
+    pub(crate) cleanup_exact_scan_open: bool,
     pub(crate) cleanup_broken_scroll: VirtualListScrollHandle,
     pub(crate) cleanup_broken_skipped_scroll: VirtualListScrollHandle,
     pub(crate) cleanup_runtime_scroll: VirtualListScrollHandle,
-    pub(crate) cleanup_broken_row_sizes: Rc<Vec<Size<Pixels>>>,
+    pub(crate) cleanup_broken_list: GroupedList<BrokenRefListRow>,
     pub(crate) cleanup_broken_skipped_row_sizes: Rc<Vec<Size<Pixels>>>,
-    pub(crate) cleanup_runtime_row_sizes: Rc<Vec<Size<Pixels>>>,
+    pub(crate) cleanup_runtime_list: GroupedList<RuntimeListRow>,
     pub(crate) scan_target_input: Entity<InputState>,
     pub(crate) scan_target_error: Option<String>,
     pub(crate) history: HistoryState,
@@ -348,8 +357,6 @@ pub struct InventoryView {
     _icon_task: Option<Task<()>>,
     pub(crate) _enrichment_task: Option<Task<()>>,
     pub(crate) _flow_task: Option<Task<()>>,
-    pub(crate) _sweep_task: Option<Task<()>>,
-    pub(crate) _runtime_task: Option<Task<()>>,
     _backup_task: Option<Task<()>>,
     _settings_load_task: Option<Task<()>>,
     _settings_save_task: Option<Task<()>>,
@@ -1069,19 +1076,24 @@ impl InventoryView {
             sweep_report: None,
             sweep_report_options: None,
             broken_ref_selection: BTreeSet::new(),
-            sweep_scanning: false,
+            broken_ref_collapsed_groups: HashSet::new(),
+            broken_ref_group_motion: None,
+            broken_ref_skipped_open: false,
+            broken_ref_skipped_motion: None,
             runtime_advisories: None,
-            runtime_scanning: false,
+            runtime_collapsed_groups: HashSet::new(),
+            runtime_group_motion: None,
             cleanup_section: CleanupSection::default(),
             cleanup_motion: None,
             cleanup_leftover_review: None,
             cleanup_leftover_origin_inline: false,
+            cleanup_exact_scan_open: false,
             cleanup_broken_scroll: VirtualListScrollHandle::new(),
             cleanup_broken_skipped_scroll: VirtualListScrollHandle::new(),
             cleanup_runtime_scroll: VirtualListScrollHandle::new(),
-            cleanup_broken_row_sizes: Rc::new(Vec::new()),
+            cleanup_broken_list: GroupedList::default(),
             cleanup_broken_skipped_row_sizes: Rc::new(Vec::new()),
-            cleanup_runtime_row_sizes: Rc::new(Vec::new()),
+            cleanup_runtime_list: GroupedList::default(),
             scan_target_input,
             scan_target_error: None,
             history: HistoryState::default(),
@@ -1145,8 +1157,6 @@ impl InventoryView {
             _icon_task: None,
             _enrichment_task: None,
             _flow_task: None,
-            _sweep_task: None,
-            _runtime_task: None,
             _backup_task: None,
             _settings_load_task: None,
             _settings_save_task: None,
@@ -1321,7 +1331,8 @@ impl InventoryView {
         };
         self.snapshot = Some(snapshot.clone());
         self.runtime_advisories = None;
-        self.cleanup_runtime_row_sizes = Rc::new(Vec::new());
+        self.runtime_group_motion = None;
+        self.cleanup_runtime_list = GroupedList::default();
         self.enrichment_cache.clear();
         self.enrichment_in_flight = None;
         self.recompute_intelligence_caches();
@@ -2167,9 +2178,13 @@ impl InventoryView {
                 });
             }
             InventoryPage::Cleanup if self.cleanup_section == CleanupSection::Leftovers => {
-                self.scan_target_input.update(cx, |input, cx| {
-                    input.focus(window, cx);
-                });
+                if self.cleanup_exact_scan_open {
+                    self.scan_target_input.update(cx, |input, cx| {
+                        input.focus(window, cx);
+                    });
+                } else {
+                    self.page_focus.focus(window, cx);
+                }
             }
             InventoryPage::Cleanup | InventoryPage::History => {
                 self.page_focus.focus(window, cx);
@@ -2185,6 +2200,10 @@ impl InventoryView {
     fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.modal.is_some() {
             return;
+        }
+        if self.page == InventoryPage::Cleanup && self.cleanup_section == CleanupSection::Leftovers
+        {
+            self.cleanup_exact_scan_open = true;
         }
         self.focus_active_search(window, cx);
         cx.notify();
@@ -2848,12 +2867,29 @@ impl InventoryView {
         }
         let target = self.scan_target_input.read(cx).value().trim().to_string();
         if target.is_empty() {
+            self.cleanup_exact_scan_open = true;
             self.scan_target_error = Some(self.locale.strings().scan_empty_error.clone());
             cx.notify();
             return;
         }
         self.scan_target_error = None;
         self.start_target_scan(target, window, cx);
+    }
+
+    pub(crate) fn toggle_cleanup_exact_scan(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cleanup_exact_scan_open = !self.cleanup_exact_scan_open;
+        if self.cleanup_exact_scan_open {
+            self.scan_target_input
+                .update(cx, |input, cx| input.focus(window, cx));
+        } else {
+            self.scan_target_error = None;
+            self.page_focus.focus(window, cx);
+        }
+        cx.notify();
     }
 
     pub(crate) fn start_target_leftover_scan(
@@ -3116,7 +3152,10 @@ impl InventoryView {
         let Some(task) = self.tasks.active() else {
             return;
         };
-        if !matches!(task.stage(), TaskStage::Scan(_)) {
+        if !matches!(
+            task.stage(),
+            TaskStage::Scan(_) | TaskStage::BrokenRefScan(_) | TaskStage::RuntimeAnalysis(_)
+        ) {
             return;
         }
         let id = task.id();
@@ -4731,6 +4770,7 @@ impl InventoryView {
             Ok(CleanupOutcome::Completed {
                 manifest,
                 skipped_targets,
+                blocked_targets,
             }) => {
                 self.clear_leftover_cache();
                 self.reload(cx);
@@ -4743,41 +4783,88 @@ impl InventoryView {
                     ("count", count.as_str()),
                     ("size", size.as_str()),
                 ];
-                let template = if skipped_targets == 0 {
-                    &strings.details_slim_done_body
+                if !blocked_targets.is_empty() {
+                    let blocked = blocked_targets.len().to_string();
+                    values.push(("blocked", blocked.as_str()));
+                    let template = if skipped_targets == 0 {
+                        &strings.details_slim_partial_body
+                    } else {
+                        values.push(("skipped", skipped.as_str()));
+                        &strings.details_slim_partial_body_vanished
+                    };
+                    self.tasks.show_outcome(
+                        TaskOutcome::new(
+                            NoticeTone::Warning,
+                            strings.details_slim_partial_title.clone(),
+                            Strings::fill(template, &values),
+                        )
+                        .with_backups(),
+                    );
                 } else {
-                    values.push(("skipped", skipped.as_str()));
-                    &strings.details_slim_done_body_skipped
-                };
-                let outcome = TaskOutcome::new(
-                    NoticeTone::Success,
-                    strings.details_slim_done_title.clone(),
-                    Strings::fill(template, &values),
-                )
-                .with_backups();
-                self.tasks.show_outcome(outcome);
+                    let template = if skipped_targets == 0 {
+                        &strings.details_slim_done_body
+                    } else {
+                        values.push(("skipped", skipped.as_str()));
+                        &strings.details_slim_done_body_skipped
+                    };
+                    let outcome = TaskOutcome::new(
+                        NoticeTone::Success,
+                        strings.details_slim_done_title.clone(),
+                        Strings::fill(template, &values),
+                    )
+                    .with_backups();
+                    self.tasks.show_outcome(outcome);
+                }
             }
             Ok(CleanupOutcome::Deleted {
                 deleted_targets,
                 skipped_targets,
+                blocked_targets,
             }) => {
                 self.clear_leftover_cache();
                 self.reload(cx);
                 let count = deleted_targets.to_string();
                 let skipped = skipped_targets.to_string();
                 let mut values = vec![("count", count.as_str())];
-                let template = if skipped_targets == 0 {
-                    &strings.details_slim_permanent_done_body
+                if !blocked_targets.is_empty() {
+                    let blocked = blocked_targets.len().to_string();
+                    values.push(("blocked", blocked.as_str()));
+                    let template = if skipped_targets == 0 {
+                        &strings.details_slim_partial_body
+                    } else {
+                        values.push(("skipped", skipped.as_str()));
+                        &strings.details_slim_partial_body_vanished
+                    };
+                    self.tasks.show_outcome(TaskOutcome::new(
+                        NoticeTone::Warning,
+                        strings.details_slim_partial_title.clone(),
+                        Strings::fill(template, &values),
+                    ));
                 } else {
-                    values.push(("skipped", skipped.as_str()));
-                    &strings.details_slim_permanent_done_body_skipped
-                };
-                let outcome = TaskOutcome::new(
-                    NoticeTone::Success,
-                    strings.details_slim_permanent_done_title.clone(),
-                    Strings::fill(template, &values),
-                );
-                self.tasks.show_outcome(outcome);
+                    let template = if skipped_targets == 0 {
+                        &strings.details_slim_permanent_done_body
+                    } else {
+                        values.push(("skipped", skipped.as_str()));
+                        &strings.details_slim_permanent_done_body_skipped
+                    };
+                    let outcome = TaskOutcome::new(
+                        NoticeTone::Success,
+                        strings.details_slim_permanent_done_title.clone(),
+                        Strings::fill(template, &values),
+                    );
+                    self.tasks.show_outcome(outcome);
+                }
+            }
+            Ok(CleanupOutcome::Blocked { blocked_targets }) => {
+                let count = blocked_targets.len().to_string();
+                self.tasks.show_outcome(TaskOutcome::new(
+                    NoticeTone::Warning,
+                    strings.details_slim_blocked_title.clone(),
+                    Strings::fill(
+                        &strings.details_slim_blocked_body,
+                        &[("count", count.as_str())],
+                    ),
+                ));
             }
             Ok(CleanupOutcome::NothingToDo) => {
                 self.clear_leftover_cache();
@@ -4839,6 +4926,65 @@ impl InventoryView {
         }
     }
 
+    fn update_review_after_occupancy_skip(
+        &mut self,
+        leftovers: &Entity<LeftoverPreviewView>,
+        blocked: &[TargetOccupancy],
+        remove_cleaned: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let blocked_keys: BTreeSet<String> =
+            blocked.iter().map(|item| item.target.sort_key()).collect();
+        leftovers.update(cx, |view, cx| {
+            if remove_cleaned {
+                let session = view.session().clone();
+                let removed: BTreeSet<String> = session
+                    .selected_targets()
+                    .iter()
+                    .map(LeftoverTarget::sort_key)
+                    .filter(|key| !blocked_keys.contains(key))
+                    .collect();
+                if !removed.is_empty() {
+                    let remaining = session.without_targets(&removed);
+                    view.replace_session(remaining, cx);
+                }
+            }
+            view.set_occupancy(blocked, cx);
+        });
+    }
+
+    fn restore_review_after_incomplete_cleanup(
+        &mut self,
+        leftovers: Entity<LeftoverPreviewView>,
+        app_name: String,
+        reboot_required: bool,
+        rescan: LeftoverRescan,
+        cleanup: CleanupState,
+        cx: &mut Context<Self>,
+    ) {
+        let restored = self.cleanup_leftover_origin_inline
+            && self.restore_inline_cleanup_review(
+                leftovers.clone(),
+                app_name.clone(),
+                reboot_required,
+                rescan.clone(),
+                ReviewFreshness::CachedOrStale,
+                cleanup.clone(),
+            );
+        if !restored {
+            self.cleanup_leftover_origin_inline = false;
+            self.detach_review(
+                leftovers,
+                app_name,
+                reboot_required,
+                rescan,
+                ReviewFreshness::CachedOrStale,
+                cleanup,
+                cx,
+            );
+        }
+    }
+
     fn finish_cleanup(
         &mut self,
         leftovers: Entity<LeftoverPreviewView>,
@@ -4855,11 +5001,8 @@ impl InventoryView {
             Ok(CleanupOutcome::Completed {
                 manifest,
                 skipped_targets,
+                blocked_targets,
             }) => {
-                self.clear_leftover_cache();
-                self.detached_review = None;
-                self.reload(cx);
-                self.refresh_backups(cx);
                 let count = manifest.entries.len().to_string();
                 let size = format_size_bytes(manifest.total_size_bytes());
                 let skipped = skipped_targets.to_string();
@@ -4868,27 +5011,62 @@ impl InventoryView {
                     ("count", count.as_str()),
                     ("size", size.as_str()),
                 ];
-                let template = if skipped_targets == 0 {
-                    &strings.leftover_cleanup_done_body
+                let mut outcome = if blocked_targets.is_empty() {
+                    self.clear_leftover_cache();
+                    self.detached_review = None;
+                    self.reload(cx);
+                    self.refresh_backups(cx);
+                    let template = if skipped_targets == 0 {
+                        &strings.leftover_cleanup_done_body
+                    } else {
+                        values.push(("skipped", skipped.as_str()));
+                        &strings.leftover_cleanup_done_body_skipped
+                    };
+                    let body = Strings::fill(template, &values);
+                    TaskOutcome::new(
+                        NoticeTone::Success,
+                        strings.leftover_cleanup_done_title.clone(),
+                        body,
+                    )
+                    .with_backups()
                 } else {
-                    values.push(("skipped", skipped.as_str()));
-                    &strings.leftover_cleanup_done_body_skipped
+                    self.leftover_cache = LeftoverScanCache::default();
+                    self.reload(cx);
+                    self.refresh_backups(cx);
+                    self.update_review_after_occupancy_skip(&leftovers, &blocked_targets, true, cx);
+                    self.restore_review_after_incomplete_cleanup(
+                        leftovers,
+                        app_name,
+                        reboot_required,
+                        rescan,
+                        CleanupState::Idle,
+                        cx,
+                    );
+                    let blocked = blocked_targets.len().to_string();
+                    values.push(("blocked", blocked.as_str()));
+                    let template = if skipped_targets == 0 {
+                        &strings.leftover_cleanup_partial_body
+                    } else {
+                        values.push(("skipped", skipped.as_str()));
+                        &strings.leftover_cleanup_partial_body_vanished
+                    };
+                    let body = Strings::fill(template, &values);
+                    TaskOutcome::new(
+                        NoticeTone::Warning,
+                        strings.leftover_cleanup_partial_title.clone(),
+                        body,
+                    )
+                    .with_backups()
+                    .with_review()
                 };
-                let body = Strings::fill(template, &values);
                 if let Some(receipt) = &mut receipt {
                     receipt.record_backup_cleanup(
                         manifest.id.clone(),
                         manifest.entries.len(),
-                        skipped_targets,
+                        skipped_targets + blocked_targets.len(),
                     );
                     self.uninstall_receipt = Some(receipt.clone());
                 }
-                let mut outcome = TaskOutcome::new(
-                    NoticeTone::Success,
-                    strings.leftover_cleanup_done_title.clone(),
-                    body,
-                )
-                .with_backups();
                 if let Some(receipt) = receipt {
                     outcome = outcome.with_receipt(receipt);
                 }
@@ -4897,29 +5075,88 @@ impl InventoryView {
             Ok(CleanupOutcome::Deleted {
                 deleted_targets,
                 skipped_targets,
+                blocked_targets,
             }) => {
-                self.clear_leftover_cache();
-                self.detached_review = None;
-                self.reload(cx);
                 let count = deleted_targets.to_string();
                 let skipped = skipped_targets.to_string();
                 let mut values = vec![("count", count.as_str())];
-                let template = if skipped_targets == 0 {
-                    &strings.leftover_permanent_cleanup_done_body
+                let mut outcome = if blocked_targets.is_empty() {
+                    self.clear_leftover_cache();
+                    self.detached_review = None;
+                    self.reload(cx);
+                    let template = if skipped_targets == 0 {
+                        &strings.leftover_permanent_cleanup_done_body
+                    } else {
+                        values.push(("skipped", skipped.as_str()));
+                        &strings.leftover_permanent_cleanup_done_body_skipped
+                    };
+                    let body = Strings::fill(template, &values);
+                    TaskOutcome::new(
+                        NoticeTone::Success,
+                        strings.leftover_permanent_cleanup_done_title.clone(),
+                        body,
+                    )
                 } else {
-                    values.push(("skipped", skipped.as_str()));
-                    &strings.leftover_permanent_cleanup_done_body_skipped
+                    self.leftover_cache = LeftoverScanCache::default();
+                    self.reload(cx);
+                    self.update_review_after_occupancy_skip(&leftovers, &blocked_targets, true, cx);
+                    self.restore_review_after_incomplete_cleanup(
+                        leftovers,
+                        app_name,
+                        reboot_required,
+                        rescan,
+                        CleanupState::Idle,
+                        cx,
+                    );
+                    let blocked = blocked_targets.len().to_string();
+                    values.push(("blocked", blocked.as_str()));
+                    let template = if skipped_targets == 0 {
+                        &strings.leftover_permanent_partial_body
+                    } else {
+                        values.push(("skipped", skipped.as_str()));
+                        &strings.leftover_permanent_partial_body_vanished
+                    };
+                    let body = Strings::fill(template, &values);
+                    TaskOutcome::new(
+                        NoticeTone::Warning,
+                        strings.leftover_permanent_partial_title.clone(),
+                        body,
+                    )
+                    .with_review()
                 };
-                let body = Strings::fill(template, &values);
                 if let Some(receipt) = &mut receipt {
-                    receipt.record_permanent_cleanup(deleted_targets, skipped_targets);
+                    receipt.record_permanent_cleanup(
+                        deleted_targets,
+                        skipped_targets + blocked_targets.len(),
+                    );
                     self.uninstall_receipt = Some(receipt.clone());
                 }
-                let mut outcome = TaskOutcome::new(
-                    NoticeTone::Success,
-                    strings.leftover_permanent_cleanup_done_title.clone(),
-                    body,
+                if let Some(receipt) = receipt {
+                    outcome = outcome.with_receipt(receipt);
+                }
+                self.tasks.show_outcome(outcome);
+            }
+            Ok(CleanupOutcome::Blocked { blocked_targets }) => {
+                self.update_review_after_occupancy_skip(&leftovers, &blocked_targets, false, cx);
+                self.restore_review_after_incomplete_cleanup(
+                    leftovers,
+                    app_name,
+                    reboot_required,
+                    rescan,
+                    CleanupState::Idle,
+                    cx,
                 );
+                let count = blocked_targets.len().to_string();
+                let body = Strings::fill(
+                    &strings.leftover_cleanup_blocked_body,
+                    &[("count", count.as_str())],
+                );
+                let mut outcome = TaskOutcome::new(
+                    NoticeTone::Warning,
+                    strings.leftover_cleanup_blocked_title.clone(),
+                    body,
+                )
+                .with_review();
                 if let Some(receipt) = receipt {
                     outcome = outcome.with_receipt(receipt);
                 }
@@ -4985,7 +5222,7 @@ impl InventoryView {
                 self.tasks.show_outcome(outcome);
             }
             Err(error) => {
-                let body = Strings::fill(&strings.leftover_cleanup_error, &[("detail", &error)]);
+                let body = leftover_cleanup_failure_text(&error, strings);
                 let restored = self.cleanup_leftover_origin_inline
                     && self.restore_inline_cleanup_review(
                         leftovers.clone(),
@@ -6587,7 +6824,7 @@ impl InventoryView {
                 self.render_slim_confirm(app_name, plan, *mode, strings, &tokens, cx),
             ),
             Modal::BrokenRefCleanupConfirm { candidates, backup } => (
-                px(560.),
+                px(620.),
                 self.render_broken_ref_cleanup_confirm(candidates, *backup, strings, &tokens, cx),
             ),
             Modal::Backups { error } => (
@@ -8248,34 +8485,7 @@ impl InventoryView {
         tokens: &theme::Tokens,
     ) -> Vec<AnyElement> {
         let mut alerts = Vec::new();
-        if matches!(rescan, LeftoverRescan::Global) {
-            alerts.push(
-                h_flex()
-                    .id("leftover-global-notice")
-                    .test_support()
-                    .items_start()
-                    .gap(metrics::SPACE_2)
-                    .rounded(metrics::RADIUS_MD)
-                    .border_1()
-                    .border_color(tokens.border)
-                    .bg(tokens.muted)
-                    .px(metrics::SPACE_3)
-                    .py(metrics::SPACE_2)
-                    .child(
-                        Icon::new(IconName::Info)
-                            .with_size(metrics::ICON_SM)
-                            .text_color(tokens.text_muted),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(metrics::FONT_SM)
-                            .text_color(tokens.text_muted)
-                            .child(strings.leftover_global_notice.clone()),
-                    )
-                    .into_any_element(),
-            );
-        } else if matches!(rescan, LeftoverRescan::AfterUninstall { .. }) {
+        if matches!(rescan, LeftoverRescan::AfterUninstall { .. }) {
             alerts.push(
                 h_flex()
                     .id("leftover-after-uninstall-guide")
@@ -8368,10 +8578,7 @@ impl InventoryView {
                             .flex_1()
                             .text_size(metrics::FONT_SM)
                             .text_color(tokens.danger)
-                            .child(Strings::fill(
-                                &strings.leftover_cleanup_error,
-                                &[("detail", error)],
-                            )),
+                            .child(leftover_cleanup_failure_text(error, strings)),
                     )
                     .into_any_element(),
             );
@@ -9051,6 +9258,21 @@ impl InventoryView {
             },
             &[("count", &count)],
         );
+        let (hint_icon, hint_color, hint_title, hint_body) = if backup {
+            (
+                IconName::ShieldCheck,
+                tokens.accent,
+                None,
+                strings.cleanup_broken_backup_hint.clone(),
+            )
+        } else {
+            (
+                IconName::OctagonAlert,
+                tokens.danger,
+                Some(strings.cleanup_broken_permanent_warning_title.clone()),
+                strings.cleanup_broken_permanent_warning.clone(),
+            )
+        };
         let body = v_flex()
             .id("broken-ref-cleanup-confirm-body")
             .test_support()
@@ -9072,23 +9294,41 @@ impl InventoryView {
                     .bg(tokens.muted)
                     .p(metrics::SPACE_3)
                     .children(candidates.iter().take(5).map(|item| {
-                        h_flex()
+                        v_flex()
                             .w_full()
-                            .items_start()
-                            .gap(metrics::SPACE_2)
-                            .child(pill(
-                                broken_kind_label(item.kind, strings),
-                                tokens.warning_subtle,
-                                tokens.warning,
-                            ))
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_start()
+                                    .gap(metrics::SPACE_2)
+                                    .child(div().flex_shrink_0().child(pill(
+                                        broken_kind_label(item.kind, strings),
+                                        tokens.warning_subtle,
+                                        tokens.warning,
+                                    )))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(metrics::FONT_SM)
+                                            .text_color(tokens.text)
+                                            .line_clamp(2)
+                                            .child(item.target_path.clone()),
+                                    ),
+                            )
                             .child(
                                 div()
-                                    .flex_1()
+                                    .w_full()
                                     .min_w_0()
-                                    .text_size(metrics::FONT_SM)
-                                    .text_color(tokens.text)
-                                    .line_clamp(2)
-                                    .child(item.target_path.clone()),
+                                    .truncate()
+                                    .text_size(metrics::FONT_XS)
+                                    .text_color(tokens.text_muted)
+                                    .child(Strings::fill(
+                                        &strings.cleanup_broken_source,
+                                        &[("source", item.source_location.as_str())],
+                                    )),
                             )
                     }))
                     .when(candidates.len() > 5, |this| {
@@ -9104,28 +9344,71 @@ impl InventoryView {
                     }),
             )
             .child(
-                Checkbox::new("broken-ref-cleanup-backup")
-                    .checked(backup)
-                    .label(strings.cleanup_broken_backup_option.clone())
-                    .on_click(cx.listener(|this, checked, _window, cx| {
-                        this.set_broken_ref_backup(*checked, cx);
-                    })),
-            )
-            .when(!backup, |this| {
-                this.child(notice_panel(
-                    NoticeTone::Warning,
-                    strings.cleanup_broken_permanent_warning_title.clone(),
-                    strings.cleanup_broken_permanent_warning.clone(),
-                    tokens,
-                ))
-            });
+                v_flex()
+                    .id("broken-ref-cleanup-backup-panel")
+                    .test_support()
+                    .w_full()
+                    .gap(metrics::SPACE_2)
+                    .rounded(metrics::RADIUS_MD)
+                    .border_1()
+                    .border_color(if backup { tokens.border } else { tokens.danger })
+                    .bg(tokens.muted)
+                    .px(metrics::SPACE_3)
+                    .py(metrics::SPACE_3)
+                    .child(
+                        Checkbox::new("broken-ref-cleanup-backup")
+                            .checked(backup)
+                            .label(strings.cleanup_broken_backup_option.clone())
+                            .on_click(cx.listener(|this, checked, _window, cx| {
+                                this.set_broken_ref_backup(*checked, cx);
+                            })),
+                    )
+                    .child(
+                        h_flex()
+                            .id("broken-ref-cleanup-backup-hint")
+                            .test_support()
+                            .w_full()
+                            .items_start()
+                            .gap(metrics::SPACE_2)
+                            .child(
+                                Icon::new(hint_icon)
+                                    .with_size(metrics::ICON_SM)
+                                    .text_color(hint_color),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(2.))
+                                    .when_some(hint_title, |this, title| {
+                                        this.child(
+                                            div()
+                                                .text_size(metrics::FONT_SM)
+                                                .font_semibold()
+                                                .text_color(tokens.danger)
+                                                .child(title),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .text_size(metrics::FONT_SM)
+                                            .text_color(if backup {
+                                                tokens.text_muted
+                                            } else {
+                                                tokens.danger
+                                            })
+                                            .child(hint_body),
+                                    ),
+                            ),
+                    ),
+            );
 
         let footer = h_flex()
             .gap(metrics::SPACE_2)
             .child(
                 action_button(
                     "broken-ref-cleanup-cancel",
-                    strings.close.clone(),
+                    strings.cleanup_broken_confirm_cancel.clone(),
                     ActionTone::Secondary,
                 )
                 .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx))),
@@ -9160,8 +9443,8 @@ impl InventoryView {
             },
             tokens,
             false,
-            strings.close.clone(),
-            body.into_any_element(),
+            strings.cleanup_broken_confirm_cancel.clone(),
+            self.scroll_body(body.into_any_element(), tokens),
             footer,
             cx,
         )
@@ -9885,6 +10168,15 @@ impl InventoryView {
             return;
         }
         let Some(review) = self.detached_review.take() else {
+            if self.cleanup_leftover_review.is_some() {
+                if self.page != InventoryPage::Cleanup {
+                    self.select_page(InventoryPage::Cleanup, window, cx);
+                }
+                self.apply_cleanup_section(CleanupSection::Leftovers, cx);
+                self.tasks.dismiss_outcome();
+                self.focus_active_search(window, cx);
+                cx.notify();
+            }
             return;
         };
         let age = cx
@@ -9986,6 +10278,8 @@ impl InventoryView {
                     },
                 );
             }
+            ScanRetry::BrokenRefs => self.start_broken_ref_scan(cx),
+            ScanRetry::Runtimes => self.start_runtime_analysis(cx),
             ScanRetry::Observation { observation, label } => {
                 let title = self
                     .locale
@@ -10307,6 +10601,12 @@ impl InventoryView {
             TaskStage::Scan(progress) => {
                 render_scan_progress_body(progress, cancelling, strings, tokens)
             }
+            TaskStage::BrokenRefScan(progress) => {
+                render_broken_ref_scan_progress_body(progress, cancelling, strings, tokens)
+            }
+            TaskStage::RuntimeAnalysis(progress) => {
+                render_runtime_analysis_progress_body(progress, cancelling, strings, tokens)
+            }
             TaskStage::Uninstall { stage, .. } => {
                 render_uninstall_progress_body(*stage, cancelling, strings, tokens)
             }
@@ -10385,6 +10685,45 @@ impl InventoryView {
                             .child(Strings::fill(
                                 &strings.scan_progress_location,
                                 &[("location", location)],
+                            )),
+                    );
+                }
+            }
+            TaskStage::BrokenRefScan(progress) => {
+                if progress.phase_count > 0 {
+                    let current = (progress.phase_index + 1).min(progress.phase_count);
+                    details = details.child(fact_line(
+                        "task-detail-phase",
+                        Strings::fill(
+                            &strings.task_detail_phase,
+                            &[
+                                ("index", &current.to_string()),
+                                ("total", &progress.phase_count.to_string()),
+                            ],
+                        ),
+                        tokens,
+                    ));
+                }
+            }
+            TaskStage::RuntimeAnalysis(progress) => {
+                if let Some(app) = progress
+                    .current_app
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|app| !app.is_empty())
+                {
+                    details = details.child(
+                        div()
+                            .id("runtime-progress-current")
+                            .test_support()
+                            .min_w_0()
+                            .w_full()
+                            .truncate()
+                            .text_size(metrics::FONT_XS)
+                            .text_color(tokens.text_muted)
+                            .child(Strings::fill(
+                                &strings.cleanup_runtimes_progress_current,
+                                &[("app", app)],
                             )),
                     );
                 }
@@ -11174,6 +11513,187 @@ fn render_scan_progress_body(
         .into_any_element()
 }
 
+fn broken_ref_phase_label(strings: &Strings, phase: BrokenRefScanPhase) -> String {
+    match phase {
+        BrokenRefScanPhase::UserPath => strings.cleanup_broken_phase_user_path.clone(),
+        BrokenRefScanPhase::ShellVerbs => strings.cleanup_broken_phase_shell.clone(),
+        BrokenRefScanPhase::UrlProtocols => strings.cleanup_broken_phase_url.clone(),
+        BrokenRefScanPhase::FirewallRules => strings.cleanup_broken_phase_firewall.clone(),
+        BrokenRefScanPhase::Verifying => strings.cleanup_broken_phase_verifying.clone(),
+    }
+}
+
+fn render_broken_ref_scan_progress_body(
+    progress: &BrokenRefScanProgress,
+    cancelling: bool,
+    strings: &'static Strings,
+    tokens: &theme::Tokens,
+) -> AnyElement {
+    let phase_label = broken_ref_phase_label(strings, progress.phase);
+    v_flex()
+        .id("broken-ref-progress")
+        .test_support()
+        .w_full()
+        .gap(metrics::SPACE_3)
+        .child(
+            div()
+                .id("broken-ref-progress-stage")
+                .test_support()
+                .text_size(metrics::FONT_MD)
+                .font_semibold()
+                .text_color(tokens.text)
+                .child(phase_label.clone()),
+        )
+        .child(indeterminate_progress_meter(
+            "broken-ref-progress-bar",
+            tokens.accent,
+            phase_label,
+        ))
+        .when(cancelling, |this| {
+            this.child(
+                div()
+                    .text_size(metrics::FONT_SM)
+                    .text_color(tokens.text_muted)
+                    .child(strings.scan_progress_cancelling_body.clone()),
+            )
+        })
+        .when(cancelling, |this| {
+            this.child(
+                div()
+                    .id("broken-ref-progress-cancelling")
+                    .test_support()
+                    .text_size(metrics::FONT_SM)
+                    .font_semibold()
+                    .text_color(tokens.warning)
+                    .child(strings.scan_cancelling.clone()),
+            )
+        })
+        .child(
+            v_flex()
+                .id("broken-ref-progress-facts")
+                .test_support()
+                .w_full()
+                .gap(metrics::SPACE_1)
+                .when(progress.entries_checked > 0, |this| {
+                    this.child(fact_line(
+                        "broken-ref-progress-checked",
+                        Strings::fill(
+                            &strings.cleanup_broken_progress_checked,
+                            &[("count", &progress.entries_checked.to_string())],
+                        ),
+                        tokens,
+                    ))
+                })
+                .when(progress.candidates_found > 0, |this| {
+                    this.child(fact_line(
+                        "broken-ref-progress-found",
+                        Strings::fill(
+                            &strings.cleanup_broken_progress_found,
+                            &[("count", &progress.candidates_found.to_string())],
+                        ),
+                        tokens,
+                    ))
+                }),
+        )
+        .into_any_element()
+}
+
+fn runtime_progress_percent(progress: &RuntimeAnalysisProgress) -> f32 {
+    if progress.total == 0 {
+        0.
+    } else {
+        (progress.completed.min(progress.total) as f32 / progress.total as f32 * 100.)
+            .clamp(0., 100.)
+    }
+}
+
+fn render_runtime_analysis_progress_body(
+    progress: &RuntimeAnalysisProgress,
+    cancelling: bool,
+    strings: &'static Strings,
+    tokens: &theme::Tokens,
+) -> AnyElement {
+    let title = strings.cleanup_runtimes_scan_title.clone();
+    v_flex()
+        .id("runtime-progress")
+        .test_support()
+        .w_full()
+        .gap(metrics::SPACE_3)
+        .child(
+            div()
+                .id("runtime-progress-stage")
+                .test_support()
+                .text_size(metrics::FONT_MD)
+                .font_semibold()
+                .text_color(tokens.text)
+                .child(title.clone()),
+        )
+        .child(progress_meter(
+            "runtime-progress-bar",
+            runtime_progress_percent(progress),
+            tokens.accent,
+            title,
+        ))
+        .when(cancelling, |this| {
+            this.child(
+                div()
+                    .text_size(metrics::FONT_SM)
+                    .text_color(tokens.text_muted)
+                    .child(strings.scan_progress_cancelling_body.clone()),
+            )
+        })
+        .when(cancelling, |this| {
+            this.child(
+                div()
+                    .id("runtime-progress-cancelling")
+                    .test_support()
+                    .text_size(metrics::FONT_SM)
+                    .font_semibold()
+                    .text_color(tokens.warning)
+                    .child(strings.scan_cancelling.clone()),
+            )
+        })
+        .child(
+            v_flex()
+                .id("runtime-progress-facts")
+                .test_support()
+                .w_full()
+                .gap(metrics::SPACE_1)
+                .when(progress.total > 0, |this| {
+                    this.child(fact_line(
+                        "runtime-progress-apps",
+                        Strings::fill(
+                            &strings.cleanup_runtimes_progress_apps,
+                            &[
+                                ("completed", &progress.completed.to_string()),
+                                ("total", &progress.total.to_string()),
+                            ],
+                        ),
+                        tokens,
+                    ))
+                })
+                .when(progress.files_scanned > 0, |this| {
+                    this.child(fact_line(
+                        "runtime-progress-files",
+                        Strings::fill(
+                            &strings.cleanup_runtimes_progress_files,
+                            &[("count", &progress.files_scanned.to_string())],
+                        ),
+                        tokens,
+                    ))
+                }),
+        )
+        .into_any_element()
+}
+
+fn leftover_cleanup_failure_text(error: &str, strings: &Strings) -> String {
+    if error == AppError::OccupancyBlocked.to_string() {
+        strings.leftover_cleanup_error_occupied.clone()
+    } else {
+        Strings::fill(&strings.leftover_cleanup_error, &[("detail", error)])
+    }
+}
+
 fn cleanup_cancelled_message(cancellation: &CleanupCancellation, strings: &Strings) -> String {
     if cancellation.mode == CleanupMode::Permanent {
         if cancellation.completed_targets == 0 {
@@ -11218,24 +11738,35 @@ fn cleanup_history_kind(
         Ok(CleanupOutcome::Completed {
             manifest,
             skipped_targets,
+            blocked_targets,
         }) => Some(HistoryKind::Cleanup {
             app_name,
             backup_id: Some(manifest.id.clone()),
             quarantined_targets: manifest.entries.len(),
             permanently_deleted_targets: 0,
-            skipped_targets: *skipped_targets,
+            skipped_targets: *skipped_targets + blocked_targets.len(),
             cancelled: false,
             rolled_back: false,
         }),
         Ok(CleanupOutcome::Deleted {
             deleted_targets,
             skipped_targets,
+            blocked_targets,
         }) => Some(HistoryKind::Cleanup {
             app_name,
             backup_id: None,
             quarantined_targets: 0,
             permanently_deleted_targets: *deleted_targets,
-            skipped_targets: *skipped_targets,
+            skipped_targets: *skipped_targets + blocked_targets.len(),
+            cancelled: false,
+            rolled_back: false,
+        }),
+        Ok(CleanupOutcome::Blocked { blocked_targets }) => Some(HistoryKind::Cleanup {
+            app_name,
+            backup_id: None,
+            quarantined_targets: 0,
+            permanently_deleted_targets: 0,
+            skipped_targets: blocked_targets.len(),
             cancelled: false,
             rolled_back: false,
         }),
@@ -11626,7 +12157,7 @@ fn cancel_effect_copy(effect: CancelEffect, strings: &Strings) -> String {
 
 fn task_cancel_label(stage: &TaskStage, cancelling: bool, strings: &Strings) -> String {
     match stage {
-        TaskStage::Scan(_) => {
+        TaskStage::Scan(_) | TaskStage::BrokenRefScan(_) | TaskStage::RuntimeAnalysis(_) => {
             if cancelling {
                 strings.scan_cancelling.clone()
             } else {
@@ -11673,6 +12204,8 @@ fn task_cancel_label(stage: &TaskStage, cancelling: bool, strings: &Strings) -> 
 fn task_cancel_button_id(stage: &TaskStage) -> &'static str {
     match stage {
         TaskStage::Scan(_) => "scan-progress-cancel",
+        TaskStage::BrokenRefScan(_) => "broken-ref-progress-cancel",
+        TaskStage::RuntimeAnalysis(_) => "runtime-progress-cancel",
         TaskStage::Uninstall { .. } => "uninstall-progress-cancel",
         TaskStage::Cleanup { .. } => "cleanup-progress-cancel",
         TaskStage::BackupRestore { .. } => "restore-progress-cancel",
@@ -11726,6 +12259,32 @@ fn task_strip_summary(stage: &TaskStage, cancelling: bool, strings: &Strings) ->
                 format!("{phase} · {completed}/{}", progress.total_units)
             } else {
                 phase
+            }
+        }
+        TaskStage::BrokenRefScan(progress) => {
+            let phase = broken_ref_phase_label(strings, progress.phase);
+            if progress.entries_checked > 0 {
+                format!(
+                    "{phase} · {}",
+                    Strings::fill(
+                        &strings.cleanup_broken_progress_checked,
+                        &[("count", &progress.entries_checked.to_string())],
+                    )
+                )
+            } else {
+                phase
+            }
+        }
+        TaskStage::RuntimeAnalysis(progress) => {
+            let title = strings.cleanup_runtimes_scan_title.clone();
+            if progress.total > 0 {
+                format!(
+                    "{title} · {}/{}",
+                    progress.completed.min(progress.total),
+                    progress.total
+                )
+            } else {
+                title
             }
         }
         TaskStage::Uninstall { stage, pid } => {

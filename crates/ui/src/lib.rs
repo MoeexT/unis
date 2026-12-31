@@ -6,6 +6,7 @@ pub mod cleanup_page;
 pub mod components;
 pub mod context_menu;
 pub mod format;
+mod group_list;
 pub mod i18n;
 pub mod inventory;
 pub mod leftover;

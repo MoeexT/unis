@@ -18,10 +18,10 @@ use unis_app::{
 };
 use unis_core::{
     BackupManifest, ExitOutcome, HistoryKind, InstalledApp, JobState, LeftoverClass,
-    LeftoverPreview, LeftoverSelectionSummary, LeftoverTarget, OperationHistory, OwnerObservation,
-    OwnerWindow, OwnershipLookup, PlannedUninstallCommand, RegistryHive, RegistryKeyRef,
-    RegistryView, RemovalState, SnapshotDiff, UninstallMode, UninstallPlan, UninstallReceipt,
-    UninstallResult,
+    LeftoverPreview, LeftoverSelectionSummary, LeftoverTarget, OccupancyState,
+    OccupancyUnknownReason, OperationHistory, OwnerObservation, OwnerWindow, OwnershipLookup,
+    PlannedUninstallCommand, RegistryHive, RegistryKeyRef, RegistryView, RemovalState,
+    SnapshotDiff, TargetOccupancy, UninstallMode, UninstallPlan, UninstallReceipt, UninstallResult,
 };
 use unis_platform::{
     ElevationBroker, PlatformError, ProcessRunner, RestorePlan, RestorePlanItem, RestoreReport,
@@ -857,7 +857,7 @@ fn run_cli(cli: Cli, backend: &dyn CliBackend, io: &mut CliIo<'_>) -> anyhow::Re
 
             if summary.selected_count == 0 {
                 if json {
-                    write_scan_output(io.output, dry_run, false, &session, None, None)?;
+                    write_scan_output(io.output, dry_run, false, &session, &[], None, None)?;
                 } else if dry_run {
                     writeln!(io.output, "Dry run: nothing would be cleaned.")?;
                 } else if session.preview().is_empty() {
@@ -873,7 +873,7 @@ fn run_cli(cli: Cli, backend: &dyn CliBackend, io: &mut CliIo<'_>) -> anyhow::Re
 
             if dry_run {
                 if json {
-                    write_scan_output(io.output, true, false, &session, None, None)?;
+                    write_scan_output(io.output, true, false, &session, &[], None, None)?;
                 } else if no_backup {
                     writeln!(
                         io.output,
@@ -892,7 +892,7 @@ fn run_cli(cli: Cli, backend: &dyn CliBackend, io: &mut CliIo<'_>) -> anyhow::Re
             };
             if !yes && !confirm(io, prompt)? {
                 if json {
-                    write_scan_output(io.output, false, true, &session, None, None)?;
+                    write_scan_output(io.output, false, true, &session, &[], None, None)?;
                 } else {
                     writeln!(io.output, "Cleanup cancelled.")?;
                 }
@@ -908,6 +908,7 @@ fn run_cli(cli: Cli, backend: &dyn CliBackend, io: &mut CliIo<'_>) -> anyhow::Re
                 CleanupOutcome::Completed {
                     manifest,
                     skipped_targets,
+                    blocked_targets,
                 } => {
                     if json {
                         write_scan_output(
@@ -915,6 +916,7 @@ fn run_cli(cli: Cli, backend: &dyn CliBackend, io: &mut CliIo<'_>) -> anyhow::Re
                             false,
                             false,
                             &session,
+                            &blocked_targets,
                             Some(&manifest),
                             None,
                         )?;
@@ -932,11 +934,15 @@ fn run_cli(cli: Cli, backend: &dyn CliBackend, io: &mut CliIo<'_>) -> anyhow::Re
                                 "Skipped {skipped_targets} selected item(s) that no longer exist."
                             )?;
                         }
+                        if !blocked_targets.is_empty() {
+                            write_blocked_targets(io.output, &blocked_targets)?;
+                        }
                     }
                 }
                 CleanupOutcome::Deleted {
                     deleted_targets,
                     skipped_targets,
+                    blocked_targets,
                 } => {
                     if json {
                         write_scan_output(
@@ -944,6 +950,7 @@ fn run_cli(cli: Cli, backend: &dyn CliBackend, io: &mut CliIo<'_>) -> anyhow::Re
                             false,
                             false,
                             &session,
+                            &blocked_targets,
                             None,
                             Some((deleted_targets, skipped_targets)),
                         )?;
@@ -958,11 +965,33 @@ fn run_cli(cli: Cli, backend: &dyn CliBackend, io: &mut CliIo<'_>) -> anyhow::Re
                                 "Skipped {skipped_targets} selected item(s) that no longer exist."
                             )?;
                         }
+                        if !blocked_targets.is_empty() {
+                            write_blocked_targets(io.output, &blocked_targets)?;
+                        }
+                    }
+                }
+                CleanupOutcome::Blocked { blocked_targets } => {
+                    if json {
+                        write_scan_output(
+                            io.output,
+                            false,
+                            false,
+                            &session,
+                            &blocked_targets,
+                            None,
+                            None,
+                        )?;
+                    } else {
+                        writeln!(
+                            io.output,
+                            "Nothing was cleaned: no selected item was both free and still present."
+                        )?;
+                        write_blocked_targets(io.output, &blocked_targets)?;
                     }
                 }
                 CleanupOutcome::NothingToDo => {
                     if json {
-                        write_scan_output(io.output, false, false, &session, None, None)?;
+                        write_scan_output(io.output, false, false, &session, &[], None, None)?;
                     } else {
                         writeln!(
                             io.output,
@@ -1997,6 +2026,8 @@ struct ScanOutput<'a> {
     preview: &'a LeftoverPreview,
     decisions: unis_core::CleanupDecisionGroups,
     selection: LeftoverSelectionSummary,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    blocked_targets: Vec<TargetOccupancy>,
     #[serde(skip_serializing_if = "Option::is_none")]
     backup: Option<&'a BackupManifest>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2010,6 +2041,7 @@ fn write_scan_output(
     dry_run: bool,
     cancelled: bool,
     session: &LeftoverPreviewSession,
+    blocked: &[TargetOccupancy],
     backup: Option<&BackupManifest>,
     deleted: Option<(usize, usize)>,
 ) -> anyhow::Result<()> {
@@ -2020,6 +2052,7 @@ fn write_scan_output(
         preview: session.preview(),
         decisions,
         selection: session.summary(),
+        blocked_targets: blocked.to_vec(),
         backup,
         deleted_targets: deleted.map(|(deleted_targets, _)| deleted_targets),
         skipped_targets: deleted.map(|(_, skipped_targets)| skipped_targets),
@@ -2227,24 +2260,35 @@ fn cleanup_history_kind(
         CleanupOutcome::Completed {
             manifest,
             skipped_targets,
+            blocked_targets,
         } => Some(HistoryKind::Cleanup {
             app_name,
             backup_id: Some(manifest.id.clone()),
             quarantined_targets: manifest.entries.len(),
             permanently_deleted_targets: 0,
-            skipped_targets: *skipped_targets,
+            skipped_targets: *skipped_targets + blocked_targets.len(),
             cancelled: false,
             rolled_back: false,
         }),
         CleanupOutcome::Deleted {
             deleted_targets,
             skipped_targets,
+            blocked_targets,
         } => Some(HistoryKind::Cleanup {
             app_name,
             backup_id: None,
             quarantined_targets: 0,
             permanently_deleted_targets: *deleted_targets,
-            skipped_targets: *skipped_targets,
+            skipped_targets: *skipped_targets + blocked_targets.len(),
+            cancelled: false,
+            rolled_back: false,
+        }),
+        CleanupOutcome::Blocked { blocked_targets } => Some(HistoryKind::Cleanup {
+            app_name,
+            backup_id: None,
+            quarantined_targets: 0,
+            permanently_deleted_targets: 0,
+            skipped_targets: blocked_targets.len(),
             cancelled: false,
             rolled_back: false,
         }),
@@ -2565,6 +2609,87 @@ fn registry_root_label(key: &RegistryKeyRef) -> &'static str {
         (RegistryHive::CurrentUser, _) => "HKCU",
         (RegistryHive::LocalMachine, RegistryView::Registry64) => "HKLM",
         (RegistryHive::LocalMachine, RegistryView::Registry32) => "HKLM(32)",
+    }
+}
+
+fn write_blocked_targets(
+    output: &mut dyn Write,
+    blocked: &[TargetOccupancy],
+) -> std::io::Result<()> {
+    writeln!(
+        output,
+        "Skipped {} item(s) that are in use or could not be verified:",
+        blocked.len()
+    )?;
+    for item in blocked {
+        writeln!(
+            output,
+            "  {}: {}",
+            display_target(&item.target),
+            occupancy_blocked_reason(&item.state)
+        )?;
+    }
+    Ok(())
+}
+
+fn occupancy_blocked_reason(state: &OccupancyState) -> String {
+    match state {
+        OccupancyState::Occupied {
+            processes,
+            directory_in_use,
+        } => {
+            if processes.is_empty() {
+                if *directory_in_use {
+                    "directory is in use".to_string()
+                } else {
+                    "in use".to_string()
+                }
+            } else {
+                let names = processes
+                    .iter()
+                    .take(3)
+                    .map(|process| {
+                        if !process.app_name.trim().is_empty() {
+                            format!("{} (PID {})", process.app_name.trim(), process.process_id)
+                        } else if let Some(service) = process
+                            .service_name
+                            .as_deref()
+                            .filter(|name| !name.trim().is_empty())
+                        {
+                            format!("{} (PID {})", service.trim(), process.process_id)
+                        } else {
+                            format!("PID {}", process.process_id)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("in use by {names}")
+            }
+        }
+        OccupancyState::Unknown { reason } => {
+            format!(
+                "could not verify occupancy: {}",
+                occupancy_reason_label(reason)
+            )
+        }
+        OccupancyState::Free | OccupancyState::NotApplicable => "available".to_string(),
+    }
+}
+
+fn occupancy_reason_label(reason: &OccupancyUnknownReason) -> String {
+    match reason {
+        OccupancyUnknownReason::InvalidPath => "invalid path".to_string(),
+        OccupancyUnknownReason::ReparsePoint => "path contains a reparse point".to_string(),
+        OccupancyUnknownReason::AccessDenied => "access denied".to_string(),
+        OccupancyUnknownReason::IoError => "I/O error".to_string(),
+        OccupancyUnknownReason::TooManyEntries => "directory has too many entries".to_string(),
+        OccupancyUnknownReason::TooDeep => "directory is nested too deeply".to_string(),
+        OccupancyUnknownReason::TimedOut => "check timed out".to_string(),
+        OccupancyUnknownReason::QueryFailed { code } => {
+            format!("system query failed (code {code})")
+        }
+        OccupancyUnknownReason::NotChecked => "check was not completed".to_string(),
+        OccupancyUnknownReason::Unsupported => "unsupported".to_string(),
     }
 }
 
@@ -3305,6 +3430,7 @@ mod tests {
                 outcome: RefCell::new(CleanupOutcome::Completed {
                     manifest: manifest.clone(),
                     skipped_targets: 0,
+                    blocked_targets: Vec::new(),
                 }),
                 scanned: RefCell::new(Vec::new()),
                 cleaned: RefCell::new(Vec::new()),
@@ -3649,6 +3775,7 @@ mod tests {
         *backend.outcome.borrow_mut() = CleanupOutcome::Completed {
             manifest: backend.manifest.clone(),
             skipped_targets: 1,
+            blocked_targets: Vec::new(),
         };
 
         let (result, output, _) = execute(&["scan", "Contoso App", "--yes"], &backend, "", false);
@@ -3659,11 +3786,72 @@ mod tests {
     }
 
     #[test]
+    fn scan_reports_occupancy_blocked_targets_and_continues() {
+        let backend = FakeServiceBackend::new();
+        let blocked = vec![TargetOccupancy {
+            target: LeftoverTarget::FileSystem(PathBuf::from(r"C:\Program Files\Contoso\blocked")),
+            state: OccupancyState::Unknown {
+                reason: OccupancyUnknownReason::AccessDenied,
+            },
+        }];
+        *backend.outcome.borrow_mut() = CleanupOutcome::Completed {
+            manifest: backend.manifest.clone(),
+            skipped_targets: 0,
+            blocked_targets: blocked,
+        };
+
+        let (result, output, _) = execute(&["scan", "Contoso App", "--yes"], &backend, "", false);
+
+        assert_eq!(result.expect("exit code"), 0);
+        assert!(output.contains("Cleaned 1 item(s) into backup 1700000000-contoso"));
+        assert!(output.contains("Skipped 1 item(s) that are in use or could not be verified:"));
+        assert!(
+            output.contains(
+                r"C:\Program Files\Contoso\blocked: could not verify occupancy: access denied"
+            ),
+            "{output}"
+        );
+    }
+
+    #[test]
+    fn scan_reports_blocked_cleanup_in_json_without_claiming_changes() {
+        let backend = FakeServiceBackend::new();
+        let blocked = vec![TargetOccupancy {
+            target: LeftoverTarget::FileSystem(PathBuf::from(r"C:\Program Files\Contoso\blocked")),
+            state: OccupancyState::Unknown {
+                reason: OccupancyUnknownReason::AccessDenied,
+            },
+        }];
+        *backend.outcome.borrow_mut() = CleanupOutcome::Blocked {
+            blocked_targets: blocked,
+        };
+
+        let (result, output, _) = execute(
+            &["scan", "Contoso App", "--yes", "--json"],
+            &backend,
+            "",
+            false,
+        );
+
+        assert_eq!(result.expect("exit code"), 0);
+        let value: serde_json::Value = serde_json::from_str(&output).expect("json output");
+        assert!(value.get("backup").is_none());
+        assert!(value.get("deleted_targets").is_none());
+        let blocked = value["blocked_targets"]
+            .as_array()
+            .expect("blocked targets");
+        assert_eq!(blocked.len(), 1);
+        assert_eq!(blocked[0]["state"]["state"], "unknown");
+        assert_eq!(blocked[0]["state"]["reason"], "access_denied");
+    }
+
+    #[test]
     fn scan_no_backup_permanently_deletes_without_a_manifest() {
         let backend = FakeServiceBackend::new();
         *backend.outcome.borrow_mut() = CleanupOutcome::Deleted {
             deleted_targets: 2,
             skipped_targets: 1,
+            blocked_targets: Vec::new(),
         };
 
         let (result, output, _) = execute(
@@ -4105,6 +4293,7 @@ mod tests {
         *backend.outcome.borrow_mut() = CleanupOutcome::Deleted {
             deleted_targets: 2,
             skipped_targets: 1,
+            blocked_targets: Vec::new(),
         };
         let (result, _, _) = execute(
             &["scan", "Contoso App", "--no-backup", "--yes", "--json"],

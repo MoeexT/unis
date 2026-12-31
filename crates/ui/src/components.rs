@@ -222,6 +222,20 @@ pub fn progress_meter(
         .accessibility_label(label.into())
 }
 
+/// Indeterminate progress bar for scans whose total is not known in advance.
+pub fn indeterminate_progress_meter(
+    id: &'static str,
+    color: Hsla,
+    label: impl Into<SharedString>,
+) -> Progress {
+    Progress::new(id)
+        .small()
+        .w_full()
+        .color(color)
+        .loading(true)
+        .accessibility_label(label.into())
+}
+
 /// Quiet single-line fact under a task's main phase.
 pub fn fact_line(
     id: &'static str,

@@ -1,5 +1,6 @@
 //! Grouped leftover preview with classification-aware selection.
 
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::Instant;
@@ -18,25 +19,79 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use unis_app::LeftoverPreviewSession;
 use unis_core::{
-    CleanupDecision, CleanupImpact, InferredAppGroup, LeftoverCounts, LeftoverPreviewItem,
-    LeftoverReason, LeftoverReport, LeftoverSelectionSummary, LeftoverSource, LeftoverTarget,
-    OwnershipEvidence, RegistryHive, RegistryView, SemanticCategory, classify_semantic_target,
+    CleanupDecision, CleanupDecisionGroups, CleanupImpact, InferredAppGroup, LeftoverCounts,
+    LeftoverPreviewItem, LeftoverReason, LeftoverReport, LeftoverSelectionSummary, LeftoverSource,
+    LeftoverTarget, OccupancyState, OccupancyUnknownReason, OccupyingProcess, OwnershipEvidence,
+    RegistryHive, RegistryView, SemanticCategory, TargetOccupancy, classify_semantic_target,
 };
 
 use crate::components::{pill, state_icon};
 use crate::format::format_size_bytes;
+use crate::group_list::{
+    CollapsePhase, GroupCollapseMotion, GroupMotionFrame, GroupedList, descendant_range,
+    pinned_headers, scaled_layout,
+};
 use crate::i18n::{Locale, Strings};
 use crate::inventory::InventoryView;
 use crate::row_motion::{self, RowFrame};
-use crate::scroll_motion::SmoothScroll;
+use crate::scroll_motion::{SCROLLBAR_GUTTER, SmoothScroll};
 use crate::theme::{self, metrics};
 
 const SECTION_ROW_HEIGHT: f32 = 56.;
 const APP_ROW_HEIGHT: f32 = 76.;
 const ITEM_ROW_HEIGHT: f32 = 112.;
-const COMPACT_SECTION_ROW_HEIGHT: f32 = 48.;
-const COMPACT_APP_ROW_HEIGHT: f32 = 50.;
-const COMPACT_ITEM_ROW_HEIGHT: f32 = 92.;
+const COMPACT_SECTION_ROW_HEIGHT: f32 = 36.;
+const COMPACT_APP_ROW_HEIGHT: f32 = 32.;
+const COMPACT_KIND_ROW_HEIGHT: f32 = 28.;
+const KIND_ROW_HEIGHT: f32 = 34.;
+const COMPACT_ITEM_ROW_HEIGHT: f32 = 80.;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum LeftoverKind {
+    Files,
+    Registry,
+}
+
+impl LeftoverKind {
+    const ORDER: [Self; 2] = [Self::Files, Self::Registry];
+
+    fn of(target: &LeftoverTarget) -> Self {
+        match target {
+            LeftoverTarget::FileSystem(_) => Self::Files,
+            LeftoverTarget::RegistryKey(_) | LeftoverTarget::RegistryValue { .. } => Self::Registry,
+        }
+    }
+
+    fn slug(self) -> &'static str {
+        match self {
+            Self::Files => "files",
+            Self::Registry => "registry",
+        }
+    }
+
+    fn label(self, strings: &'static Strings) -> String {
+        match self {
+            Self::Files => strings.leftover_kind_files.clone(),
+            Self::Registry => strings.leftover_kind_registry.clone(),
+        }
+    }
+
+    fn icon(self) -> IconName {
+        match self {
+            Self::Files => IconName::Folder,
+            Self::Registry => IconName::Database,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct LeftoverKindGroup {
+    decision: CleanupDecision,
+    app_key: String,
+    kind: LeftoverKind,
+    count: usize,
+    item_indices: Vec<usize>,
+}
 
 #[derive(Clone)]
 enum PreviewRow {
@@ -48,6 +103,9 @@ enum PreviewRow {
     App {
         decision: CleanupDecision,
         group: InferredAppGroup,
+    },
+    Kind {
+        group: LeftoverKindGroup,
     },
     Item {
         index: usize,
@@ -72,6 +130,13 @@ impl PreviewRow {
                     APP_ROW_HEIGHT
                 }
             }
+            Self::Kind { .. } => {
+                if embedded {
+                    COMPACT_KIND_ROW_HEIGHT
+                } else {
+                    KIND_ROW_HEIGHT
+                }
+            }
             Self::Item { .. } => {
                 if embedded {
                     COMPACT_ITEM_ROW_HEIGHT
@@ -80,6 +145,15 @@ impl PreviewRow {
                 }
             }
         })
+    }
+
+    fn level(&self) -> u8 {
+        match self {
+            Self::Section { .. } => 0,
+            Self::App { .. } => 1,
+            Self::Kind { .. } => 2,
+            Self::Item { .. } => 3,
+        }
     }
 }
 
@@ -94,6 +168,7 @@ enum GhostRow {
         decision: CleanupDecision,
         group: InferredAppGroup,
     },
+    Kind(LeftoverKindGroup),
     Item(LeftoverPreviewItem),
 }
 
@@ -106,6 +181,26 @@ struct LeftoverRowExit {
     removed_at: Instant,
 }
 
+#[derive(Clone, Copy)]
+struct HeaderState {
+    collapsed: bool,
+    pinned: bool,
+    interactive: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum LeftoverCollapseTarget {
+    Section(CleanupDecision),
+    App(String),
+    Kind(String),
+}
+
+#[derive(Clone)]
+struct LeftoverGroupMotion {
+    motion: GroupCollapseMotion,
+    target: LeftoverCollapseTarget,
+}
+
 /// Preview pane for the leftovers of one uninstalled application.
 pub struct LeftoverPreviewView {
     session: LeftoverPreviewSession,
@@ -114,12 +209,21 @@ pub struct LeftoverPreviewView {
     scroll_handle: VirtualListScrollHandle,
     rows: Rc<Vec<PreviewRow>>,
     row_sizes: Rc<Vec<Size<Pixels>>>,
+    row_tops: Rc<Vec<Pixels>>,
+    header_rows: Vec<usize>,
+    header_levels: Vec<u8>,
+    collapsed_sections: BTreeSet<CleanupDecision>,
+    collapsed_apps: HashSet<String>,
+    collapsed_kinds: HashSet<String>,
+    single_section: bool,
     visible_rows: Range<usize>,
     counts: LeftoverCounts,
     summary: LeftoverSelectionSummary,
+    occupancy: BTreeMap<String, OccupancyState>,
     row_entries: std::collections::HashMap<String, Instant>,
     pending_row_entries: std::collections::HashMap<String, Instant>,
     exit_rows: Vec<LeftoverRowExit>,
+    group_motion: Option<LeftoverGroupMotion>,
     cleanup_owner: Option<WeakEntity<InventoryView>>,
 }
 
@@ -129,7 +233,18 @@ impl LeftoverPreviewView {
     }
 
     pub fn from_session(session: LeftoverPreviewSession, locale: Locale) -> Self {
-        let (rows, row_sizes) = preview_rows(session.preview(), false);
+        let collapsed_sections = BTreeSet::new();
+        let collapsed_apps = HashSet::new();
+        let collapsed_kinds = HashSet::new();
+        let groups = session.preview().decision_groups();
+        let list = preview_rows(
+            session.preview(),
+            &groups,
+            false,
+            &collapsed_sections,
+            &collapsed_apps,
+            &collapsed_kinds,
+        );
         let counts = session.preview().counts();
         let summary = session.summary();
         Self {
@@ -137,14 +252,23 @@ impl LeftoverPreviewView {
             locale,
             embedded: false,
             scroll_handle: VirtualListScrollHandle::new(),
-            rows,
-            row_sizes,
+            rows: list.rows,
+            row_sizes: list.sizes,
+            row_tops: list.tops,
+            header_rows: list.header_rows,
+            header_levels: list.header_levels,
+            collapsed_sections,
+            collapsed_apps,
+            collapsed_kinds,
+            single_section: groups.sections.len() == 1,
             visible_rows: 0..0,
             counts,
             summary,
+            occupancy: BTreeMap::new(),
             row_entries: std::collections::HashMap::new(),
             pending_row_entries: std::collections::HashMap::new(),
             exit_rows: Vec::new(),
+            group_motion: None,
             cleanup_owner: None,
         }
     }
@@ -152,9 +276,10 @@ impl LeftoverPreviewView {
     /// Omit the heading when the preview is hosted inside a titled dialog.
     pub fn embedded(mut self) -> Self {
         self.embedded = true;
-        let (rows, row_sizes) = preview_rows(self.session.preview(), true);
-        self.rows = rows;
-        self.row_sizes = row_sizes;
+        let groups = self.session.preview().decision_groups();
+        self.collapsed_apps = all_app_collapse_keys(&groups);
+        self.group_motion = None;
+        self.refresh_rows();
         self
     }
 
@@ -167,10 +292,21 @@ impl LeftoverPreviewView {
         &self.session
     }
 
+    /// Mark targets whose occupancy blocked cleanup so their rows explain why.
+    pub(crate) fn set_occupancy(&mut self, blocked: &[TargetOccupancy], cx: &mut Context<Self>) {
+        self.occupancy = blocked
+            .iter()
+            .map(|item| (item.target.sort_key(), item.state.clone()))
+            .collect();
+        cx.notify();
+    }
+
     /// Replace the displayed scan result while keeping the current locale and layout mode.
     pub fn replace_session(&mut self, session: LeftoverPreviewSession, cx: &mut Context<Self>) {
         let motion = theme::motion_spec(theme::effective_motion(cx));
         let now = cx.background_executor().now();
+        let old_groups = self.session.preview().decision_groups();
+        let old_app_keys = all_app_collapse_keys(&old_groups);
         let old_keys = self
             .rows
             .iter()
@@ -206,6 +342,7 @@ impl LeftoverPreviewView {
                             decision: *decision,
                             group: group.clone(),
                         },
+                        PreviewRow::Kind { group } => GhostRow::Kind(group.clone()),
                         PreviewRow::Item { index, .. } => {
                             GhostRow::Item(self.session.preview().items.get(*index)?.clone())
                         }
@@ -221,9 +358,32 @@ impl LeftoverPreviewView {
                 .collect::<Vec<_>>()
         };
         self.session = session;
-        let (rows, row_sizes) = preview_rows(self.session.preview(), self.embedded);
-        self.rows = rows;
-        self.row_sizes = row_sizes;
+        self.occupancy.clear();
+        let groups = self.session.preview().decision_groups();
+        let new_app_keys = all_app_collapse_keys(&groups);
+        if self.embedded {
+            for key in &new_app_keys {
+                if !old_app_keys.contains(key) {
+                    self.collapsed_apps.insert(key.clone());
+                }
+            }
+            self.collapsed_apps.retain(|key| new_app_keys.contains(key));
+        }
+        self.single_section = groups.sections.len() == 1;
+        self.group_motion = None;
+        let list = preview_rows(
+            self.session.preview(),
+            &groups,
+            self.embedded,
+            &self.collapsed_sections,
+            &self.collapsed_apps,
+            &self.collapsed_kinds,
+        );
+        self.rows = list.rows;
+        self.row_sizes = list.sizes;
+        self.row_tops = list.tops;
+        self.header_rows = list.header_rows;
+        self.header_levels = list.header_levels;
         let new_keys = self
             .rows
             .iter()
@@ -264,6 +424,228 @@ impl LeftoverPreviewView {
         cx.notify();
     }
 
+    fn refresh_rows(&mut self) {
+        let groups = self.session.preview().decision_groups();
+        self.single_section = groups.sections.len() == 1;
+        let list = preview_rows(
+            self.session.preview(),
+            &groups,
+            self.embedded,
+            &self.collapsed_sections,
+            &self.collapsed_apps,
+            &self.collapsed_kinds,
+        );
+        self.rows = list.rows;
+        self.row_sizes = list.sizes;
+        self.row_tops = list.tops;
+        self.header_rows = list.header_rows;
+        self.header_levels = list.header_levels;
+    }
+
+    fn target_is_collapsed(&self, target: &LeftoverCollapseTarget) -> bool {
+        match target {
+            LeftoverCollapseTarget::Section(decision) => self.collapsed_sections.contains(decision),
+            LeftoverCollapseTarget::App(key) => self.collapsed_apps.contains(key),
+            LeftoverCollapseTarget::Kind(key) => self.collapsed_kinds.contains(key),
+        }
+    }
+
+    fn set_target_collapsed(&mut self, target: &LeftoverCollapseTarget, collapsed: bool) {
+        match target {
+            LeftoverCollapseTarget::Section(decision) => {
+                if collapsed {
+                    self.collapsed_sections.insert(*decision);
+                } else {
+                    self.collapsed_sections.remove(decision);
+                }
+            }
+            LeftoverCollapseTarget::App(key) => {
+                if collapsed {
+                    self.collapsed_apps.insert(key.clone());
+                } else {
+                    self.collapsed_apps.remove(key);
+                }
+            }
+            LeftoverCollapseTarget::Kind(key) => {
+                if collapsed {
+                    self.collapsed_kinds.insert(key.clone());
+                } else {
+                    self.collapsed_kinds.remove(key);
+                }
+            }
+        }
+    }
+
+    fn target_is_visually_collapsed(&self, target: &LeftoverCollapseTarget) -> bool {
+        self.target_is_collapsed(target)
+            || self.group_motion.as_ref().is_some_and(|active| {
+                active.motion.phase == CollapsePhase::Collapsing && &active.target == target
+            })
+    }
+
+    fn section_is_collapsed(&self, decision: CleanupDecision) -> bool {
+        self.target_is_visually_collapsed(&LeftoverCollapseTarget::Section(decision))
+    }
+
+    fn app_is_collapsed(&self, decision: CleanupDecision, group_key: &str) -> bool {
+        self.target_is_visually_collapsed(&LeftoverCollapseTarget::App(app_collapse_key(
+            decision, group_key,
+        )))
+    }
+
+    fn kind_is_collapsed(&self, key: &str) -> bool {
+        self.target_is_visually_collapsed(&LeftoverCollapseTarget::Kind(key.to_string()))
+    }
+
+    fn header_row_for_target(&self, target: &LeftoverCollapseTarget) -> Option<usize> {
+        self.rows.iter().position(|row| match (row, target) {
+            (
+                PreviewRow::Section { decision, .. },
+                LeftoverCollapseTarget::Section(target_decision),
+            ) => decision == target_decision,
+            (PreviewRow::App { decision, group }, LeftoverCollapseTarget::App(target_key)) => {
+                app_collapse_key(*decision, &group.key) == *target_key
+            }
+            (PreviewRow::Kind { group }, LeftoverCollapseTarget::Kind(target_key)) => {
+                kind_collapse_key(group.decision, &group.app_key, group.kind) == *target_key
+            }
+            _ => false,
+        })
+    }
+
+    fn clear_row_motion_in_range(&mut self, range: Range<usize>) {
+        let keys = self
+            .rows
+            .get(range)
+            .into_iter()
+            .flatten()
+            .filter_map(|row| self.row_key(row))
+            .collect::<HashSet<_>>();
+        self.row_entries.retain(|key, _| !keys.contains(key));
+        self.pending_row_entries
+            .retain(|key, _| !keys.contains(key));
+        self.exit_rows.retain(|exit| !keys.contains(&exit.key));
+    }
+
+    fn prune_row_motions(&mut self) {
+        let keys = self
+            .rows
+            .iter()
+            .filter_map(|row| self.row_key(row))
+            .collect::<HashSet<_>>();
+        self.row_entries.retain(|key, _| keys.contains(key));
+        self.pending_row_entries.retain(|key, _| keys.contains(key));
+        self.exit_rows.retain(|exit| keys.contains(&exit.key));
+    }
+
+    fn finish_group_motion(&mut self) {
+        let Some(active) = self.group_motion.take() else {
+            return;
+        };
+        if active.motion.phase == CollapsePhase::Collapsing {
+            self.set_target_collapsed(&active.target, true);
+            self.refresh_rows();
+            self.prune_row_motions();
+        }
+    }
+
+    fn toggle_group(
+        &mut self,
+        key: String,
+        target: LeftoverCollapseTarget,
+        cx: &mut Context<Self>,
+    ) {
+        let level = theme::effective_motion(cx);
+        let spec = theme::motion_spec(level);
+        let now = cx.background_executor().now();
+
+        if let Some(active) = self.group_motion.clone() {
+            if active.motion.key == key {
+                let frame = active.motion.frame(now, level, spec);
+                if frame.active {
+                    self.group_motion = Some(LeftoverGroupMotion {
+                        motion: GroupCollapseMotion::new(
+                            key,
+                            active.motion.range,
+                            active.motion.phase.reversed(),
+                            now,
+                            frame.height_scale,
+                            frame.opacity,
+                        ),
+                        target: active.target,
+                    });
+                    cx.notify();
+                    return;
+                }
+            }
+            self.finish_group_motion();
+        }
+
+        let collapsed = self.target_is_collapsed(&target);
+        if collapsed {
+            self.set_target_collapsed(&target, false);
+            self.refresh_rows();
+            let Some(header) = self.header_row_for_target(&target) else {
+                cx.notify();
+                return;
+            };
+            let range = descendant_range(&self.rows, header, PreviewRow::level);
+            self.clear_row_motion_in_range(range.clone());
+            if !spec.group_settle.is_zero() {
+                self.group_motion = Some(LeftoverGroupMotion {
+                    motion: GroupCollapseMotion::new(
+                        key,
+                        range,
+                        CollapsePhase::Expanding,
+                        now,
+                        GroupMotionFrame::entering().height_scale,
+                        GroupMotionFrame::entering().opacity,
+                    ),
+                    target,
+                });
+            }
+        } else {
+            let Some(header) = self.header_row_for_target(&target) else {
+                cx.notify();
+                return;
+            };
+            let range = descendant_range(&self.rows, header, PreviewRow::level);
+            self.clear_row_motion_in_range(range.clone());
+            if spec.group_settle.is_zero() {
+                self.set_target_collapsed(&target, true);
+                self.refresh_rows();
+                self.prune_row_motions();
+            } else {
+                let open = GroupMotionFrame::fully_open();
+                self.group_motion = Some(LeftoverGroupMotion {
+                    motion: GroupCollapseMotion::new(
+                        key,
+                        range,
+                        CollapsePhase::Collapsing,
+                        now,
+                        open.height_scale,
+                        open.opacity,
+                    ),
+                    target,
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    fn toggle_section(&mut self, decision: CleanupDecision, cx: &mut Context<Self>) {
+        let key = format!("section-{}", decision_slug(decision));
+        self.toggle_group(key, LeftoverCollapseTarget::Section(decision), cx);
+    }
+
+    fn toggle_app(&mut self, key: String, cx: &mut Context<Self>) {
+        self.toggle_group(key.clone(), LeftoverCollapseTarget::App(key), cx);
+    }
+
+    fn toggle_kind(&mut self, key: String, cx: &mut Context<Self>) {
+        self.toggle_group(key.clone(), LeftoverCollapseTarget::Kind(key), cx);
+    }
+
     fn row_key(&self, row: &PreviewRow) -> Option<String> {
         match row {
             PreviewRow::Section { decision, .. } => {
@@ -272,6 +654,11 @@ impl LeftoverPreviewView {
             PreviewRow::App { decision, group } => {
                 Some(format!("app-{}-{}", decision_slug(*decision), group.key))
             }
+            PreviewRow::Kind { group } => Some(kind_collapse_key(
+                group.decision,
+                &group.app_key,
+                group.kind,
+            )),
             PreviewRow::Item { index, .. } => self
                 .session
                 .preview()
@@ -327,7 +714,7 @@ impl LeftoverPreviewView {
             .iter()
             .find_map(|row| match row {
                 PreviewRow::Item { index, .. } => Some(*index),
-                PreviewRow::Section { .. } | PreviewRow::App { .. } => None,
+                _ => None,
             })
     }
 
@@ -339,7 +726,7 @@ impl LeftoverPreviewView {
         rows.iter()
             .filter_map(|row| match row {
                 PreviewRow::Item { index, .. } => Some(*index),
-                PreviewRow::Section { .. } | PreviewRow::App { .. } => None,
+                _ => None,
             })
             .collect()
     }
@@ -347,6 +734,14 @@ impl LeftoverPreviewView {
     #[cfg(test)]
     pub(crate) fn scroll_top(&self) -> Pixels {
         -self.scroll_handle.offset().y
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expand_all_apps(&mut self, cx: &mut Context<Self>) {
+        self.collapsed_apps.clear();
+        self.group_motion = None;
+        self.refresh_rows();
+        cx.notify();
     }
 
     pub fn locale(&self) -> Locale {
@@ -381,6 +776,72 @@ impl LeftoverPreviewView {
         self.session.clear_selection();
         self.refresh_summary();
         cx.notify();
+    }
+
+    fn group_selection_counts(&self, indices: &[usize]) -> (usize, usize) {
+        let preview = self.session.preview();
+        let selection = self.session.selection();
+        let mut selectable = 0;
+        let mut selected = 0;
+        for index in indices {
+            let Some(item) = preview.items.get(*index) else {
+                continue;
+            };
+            if !item.is_selectable() {
+                continue;
+            }
+            selectable += 1;
+            if selection.is_selected(&item.key()) {
+                selected += 1;
+            }
+        }
+        (selected, selectable)
+    }
+
+    fn set_group_selected(&mut self, indices: &[usize], selected: bool, cx: &mut Context<Self>) {
+        let keys = indices
+            .iter()
+            .filter_map(|index| self.session.preview().items.get(*index))
+            .filter(|item| item.is_selectable())
+            .map(|item| item.key())
+            .collect::<Vec<_>>();
+        for key in keys {
+            let _ = self.session.set_selected(&key, selected);
+        }
+        self.refresh_summary();
+        cx.notify();
+    }
+
+    fn render_group_select_all(
+        &self,
+        id: String,
+        indices: &[usize],
+        strings: &'static Strings,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (selected, selectable) = self.group_selection_counts(indices);
+        if selectable == 0 {
+            return div().into_any_element();
+        }
+        let checked = selectable > 0 && selected == selectable;
+        let indeterminate = selected > 0 && selected < selectable;
+        let label = if checked {
+            strings.cleanup_group_clear_selection.clone()
+        } else {
+            strings.cleanup_group_select_all.clone()
+        };
+        let indices = indices.to_vec();
+        Checkbox::new(id)
+            .small()
+            .checked(checked)
+            .indeterminate(indeterminate)
+            .tooltip(label.clone())
+            .accessibility_label(label)
+            .on_click(cx.listener(move |this, checked, _, cx| {
+                cx.stop_propagation();
+                this.set_group_selected(&indices, *checked, cx);
+            }))
+            .into_any_element()
     }
 
     fn render_selection_bar(
@@ -420,6 +881,9 @@ impl LeftoverPreviewView {
             .flex_shrink_0()
             .items_center()
             .gap(metrics::SPACE_2)
+            .when(self.single_section, |this| {
+                this.child(self.render_select_all_control(strings, cx))
+            })
             .child(
                 Button::new("leftover-reset-selection")
                     .secondary()
@@ -443,19 +907,100 @@ impl LeftoverPreviewView {
             )
     }
 
+    fn render_select_all_control(
+        &self,
+        strings: &'static Strings,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let indices = (0..self.session.preview().items.len()).collect::<Vec<_>>();
+        let (selected, selectable) = self.group_selection_counts(&indices);
+        if selectable == 0 {
+            return div().into_any_element();
+        }
+        let checked = selected == selectable;
+        let indeterminate = selected > 0 && selected < selectable;
+        let label = strings.leftover_select_all.clone();
+        Checkbox::new("leftover-select-all")
+            .small()
+            .label(label.clone())
+            .checked(checked)
+            .indeterminate(indeterminate)
+            .tooltip(label.clone())
+            .accessibility_label(label)
+            .on_click(cx.listener(move |this, checked, _, cx| {
+                cx.stop_propagation();
+                this.set_group_selected(&indices, *checked, cx);
+            }))
+            .into_any_element()
+    }
+
     fn render_section_header(
         &self,
         decision: CleanupDecision,
         count: usize,
         size_bytes: u64,
+        state: HeaderState,
         strings: &'static Strings,
         tokens: &theme::Tokens,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
+        let HeaderState {
+            collapsed,
+            pinned,
+            interactive,
+        } = state;
         let (label, hint, icon, color) = decision_presentation(decision, strings, tokens);
         let size = (size_bytes > 0).then(|| format_size_bytes(size_bytes));
+        let id = if pinned {
+            format!("leftover-section-pinned-{}", decision_slug(decision))
+        } else {
+            format!("leftover-section-{}", decision_slug(decision))
+        };
+        let select_id = format!("{id}-select-all");
+        let group_indices = if interactive {
+            self.session()
+                .preview()
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| item.decision() == decision)
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let on_click = cx.listener(move |this, _, _, cx| this.toggle_section(decision, cx));
+        let chevron = Icon::new(if collapsed {
+            IconName::ChevronRight
+        } else {
+            IconName::ChevronDown
+        })
+        .with_size(metrics::ICON_SM)
+        .text_color(tokens.text_muted);
+        let status_icon = Icon::new(icon)
+            .with_size(metrics::ICON_SM)
+            .text_color(color);
+        let label = div()
+            .flex_shrink_0()
+            .text_size(metrics::FONT_SM)
+            .font_semibold()
+            .text_color(tokens.text)
+            .child(label.to_string());
+        let count_pill = pill(count.to_string(), tokens.surface, tokens.text_muted);
+        let size = size.map(|size| {
+            div()
+                .flex_shrink_0()
+                .text_size(metrics::FONT_XS)
+                .text_color(tokens.text_muted)
+                .child(size)
+        });
+        let hint = div()
+            .text_size(metrics::FONT_XS)
+            .text_color(tokens.text_muted)
+            .child(hint.to_string());
 
-        let row = v_flex()
-            .id(format!("leftover-section-{}", decision_slug(decision)))
+        let row = h_flex()
+            .id(id)
             .test_support()
             .w_full()
             .h(if self.embedded {
@@ -468,7 +1013,7 @@ impl LeftoverPreviewView {
             .when(self.embedded, |this| {
                 this.border_b_1()
                     .border_color(tokens.border)
-                    .bg(tokens.background.opacity(0.45))
+                    .bg(tokens.muted)
             })
             .when(!self.embedded, |this| {
                 this.rounded_t(metrics::RADIUS_MD)
@@ -476,68 +1021,83 @@ impl LeftoverPreviewView {
                     .border_r_1()
                     .border_t_1()
                     .border_color(tokens.border)
-                    .bg(tokens.surface)
+                    .bg(tokens.muted)
+                    .when(collapsed, |this| {
+                        this.border_b_1().rounded_b(metrics::RADIUS_MD)
+                    })
+            })
+            .when(interactive, |this| {
+                this.cursor_pointer()
+                    .hover(|hover| hover.bg(tokens.hover))
+                    .on_click(on_click)
             });
-        row.child(
-            v_flex()
-                .w_full()
-                .h_full()
-                .justify_center()
-                .gap(metrics::SPACE_1)
+        if self.embedded {
+            row.items_center()
+                .gap(metrics::SPACE_2)
                 .px(metrics::SPACE_3)
-                .py(if self.embedded {
-                    metrics::SPACE_1
-                } else {
-                    metrics::SPACE_2
+                .child(chevron)
+                .child(status_icon)
+                .child(label)
+                .child(count_pill)
+                .when_some(size, |this, size| this.child(size))
+                .child(hint.flex_1().min_w_0().truncate())
+                .when(interactive, |this| {
+                    this.child(self.render_group_select_all(select_id, &group_indices, strings, cx))
                 })
-                .when(!self.embedded, |this| this.bg(tokens.muted))
-                .child(
+                .into_any_element()
+        } else {
+            row.child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .justify_center()
+                    .gap(metrics::SPACE_1)
+                    .px(metrics::SPACE_3)
+                    .py(metrics::SPACE_2)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(metrics::SPACE_2)
+                            .child(chevron)
+                            .child(status_icon)
+                            .child(label)
+                            .child(count_pill)
+                            .when_some(size, |this, size| this.child(size)),
+                    )
+                    .child(hint.w_full()),
+            )
+            .when(interactive, |this| {
+                this.pr(metrics::SPACE_3).child(
                     h_flex()
+                        .h_full()
                         .items_center()
-                        .gap(metrics::SPACE_2)
-                        .child(
-                            Icon::new(icon)
-                                .with_size(metrics::ICON_SM)
-                                .text_color(color),
-                        )
-                        .child(
-                            div()
-                                .text_size(metrics::FONT_SM)
-                                .font_semibold()
-                                .text_color(tokens.text)
-                                .child(label.to_string()),
-                        )
-                        .child(pill(
-                            count.to_string(),
-                            tokens.background,
-                            tokens.text_muted,
-                        ))
-                        .when_some(size, |this, size| {
-                            this.child(
-                                div()
-                                    .text_size(metrics::FONT_XS)
-                                    .text_color(tokens.text_muted)
-                                    .child(size),
-                            )
-                        }),
+                        .child(self.render_group_select_all(
+                            select_id,
+                            &group_indices,
+                            strings,
+                            cx,
+                        )),
                 )
-                .child(
-                    div()
-                        .text_size(metrics::FONT_XS)
-                        .text_color(tokens.text_muted)
-                        .child(hint.to_string()),
-                ),
-        )
-        .into_any_element()
+            })
+            .into_any_element()
+        }
     }
 
     fn render_app_header(
         &self,
         decision: CleanupDecision,
         group: &InferredAppGroup,
+        state: HeaderState,
         strings: &'static Strings,
         tokens: &theme::Tokens,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
+        let HeaderState {
+            collapsed,
+            pinned,
+            interactive,
+        } = state;
         let name = if group.app_name.trim().is_empty() {
             strings.leftover_unidentified_app.clone()
         } else {
@@ -558,13 +1118,80 @@ impl LeftoverPreviewView {
             &strings.leftover_impact_summary,
             &[("impact", &impact_text(&group.possible_impacts, strings))],
         );
-
-        let mut row = v_flex()
-            .id(format!(
-                "leftover-app-{}-{}",
+        let app_key = app_collapse_key(decision, &group.key);
+        let on_click = cx.listener(move |this, _, _, cx| this.toggle_app(app_key.clone(), cx));
+        let id = if pinned {
+            format!(
+                "leftover-app-pinned-{}-{}",
                 decision_slug(decision),
                 group.key
-            ))
+            )
+        } else {
+            format!("leftover-app-{}-{}", decision_slug(decision), group.key)
+        };
+        let select_id = format!("{id}-select-all");
+
+        let inline_summary = format!("{evidence}{}{impact}", strings.cleanup_list_separator);
+        let header_bg = if pinned {
+            tokens.background
+        } else {
+            tokens.background.opacity(0.55)
+        };
+        let mut title_row = h_flex()
+            .w_full()
+            .items_center()
+            .gap(metrics::SPACE_2)
+            .child(
+                Icon::new(if collapsed {
+                    IconName::ChevronRight
+                } else {
+                    IconName::ChevronDown
+                })
+                .with_size(metrics::ICON_SM)
+                .text_color(tokens.text_muted),
+            )
+            .child(
+                Icon::new(IconName::Package)
+                    .with_size(metrics::ICON_SM)
+                    .text_color(tokens.text_muted),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .when(!self.embedded, |this| this.flex_1())
+                    .truncate()
+                    .text_size(metrics::FONT_SM)
+                    .font_semibold()
+                    .child(name),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(metrics::FONT_XS)
+                    .text_color(tokens.text_muted)
+                    .child(meta),
+            );
+        if self.embedded {
+            title_row = title_row.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(metrics::FONT_XS)
+                    .text_color(tokens.text_muted)
+                    .child(inline_summary),
+            );
+        }
+        if interactive {
+            title_row = title_row.child(self.render_group_select_all(
+                select_id,
+                &group.item_indices,
+                strings,
+                cx,
+            ));
+        }
+        let mut row = v_flex()
+            .id(id)
             .test_support()
             .w_full()
             .h(if self.embedded {
@@ -575,7 +1202,7 @@ impl LeftoverPreviewView {
             .flex_none()
             .overflow_hidden()
             .justify_center()
-            .gap(px(2.))
+            .gap(if self.embedded { px(0.) } else { px(2.) })
             .px(metrics::SPACE_3)
             .py(if self.embedded {
                 metrics::SPACE_1
@@ -583,58 +1210,25 @@ impl LeftoverPreviewView {
                 metrics::SPACE_2
             })
             .when(self.embedded, |this| {
-                this.border_b_1()
-                    .border_color(tokens.border)
-                    .bg(tokens.background.opacity(0.25))
+                this.border_b_1().border_color(tokens.border).bg(header_bg)
             })
             .when(!self.embedded, |this| {
                 this.border_l_1()
                     .border_r_1()
                     .border_t_1()
                     .border_color(tokens.border)
-                    .bg(tokens.background.opacity(0.55))
+                    .bg(header_bg)
+                    .when(collapsed, |this| {
+                        this.border_b_1().rounded_b(metrics::RADIUS_MD)
+                    })
             })
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap(metrics::SPACE_2)
-                    .child(
-                        Icon::new(IconName::Package)
-                            .with_size(metrics::ICON_SM)
-                            .text_color(tokens.text_muted),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .truncate()
-                            .text_size(metrics::FONT_SM)
-                            .font_semibold()
-                            .child(name),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(metrics::FONT_XS)
-                            .text_color(tokens.text_muted)
-                            .child(meta),
-                    ),
-            );
-        if self.embedded {
-            row = row.child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(metrics::FONT_XS)
-                    .text_color(tokens.text_muted)
-                    .child(format!(
-                        "{evidence}{}{impact}",
-                        strings.cleanup_list_separator
-                    )),
-            );
-        } else {
+            .when(interactive, |this| {
+                this.cursor_pointer()
+                    .hover(|hover| hover.bg(tokens.hover))
+                    .on_click(on_click)
+            })
+            .child(title_row);
+        if !self.embedded {
             row = row
                 .child(
                     div()
@@ -656,6 +1250,93 @@ impl LeftoverPreviewView {
                 );
         }
         row.into_any_element()
+    }
+
+    fn render_kind_header(
+        &self,
+        group: &LeftoverKindGroup,
+        state: HeaderState,
+        strings: &'static Strings,
+        tokens: &theme::Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let HeaderState {
+            collapsed,
+            pinned,
+            interactive,
+        } = state;
+        let key = kind_collapse_key(group.decision, &group.app_key, group.kind);
+        let id = if pinned {
+            format!("leftover-kind-pinned-{key}")
+        } else {
+            format!("leftover-kind-{key}")
+        };
+        let select_id = format!("{id}-select-all");
+        let on_click = cx.listener(move |this, _, _, cx| this.toggle_kind(key.clone(), cx));
+        h_flex()
+            .id(id)
+            .test_support()
+            .w_full()
+            .h(if self.embedded {
+                px(COMPACT_KIND_ROW_HEIGHT)
+            } else {
+                px(KIND_ROW_HEIGHT)
+            })
+            .flex_none()
+            .overflow_hidden()
+            .items_center()
+            .gap(metrics::SPACE_2)
+            .pl(if self.embedded {
+                metrics::SPACE_5
+            } else {
+                metrics::SPACE_4
+            })
+            .pr(metrics::SPACE_3)
+            .border_b_1()
+            .border_color(tokens.border)
+            .bg(tokens.surface)
+            .when(interactive, |this| {
+                this.cursor_pointer()
+                    .hover(|hover| hover.bg(tokens.hover))
+                    .on_click(on_click)
+            })
+            .child(
+                Icon::new(if collapsed {
+                    IconName::ChevronRight
+                } else {
+                    IconName::ChevronDown
+                })
+                .with_size(metrics::ICON_SM)
+                .text_color(tokens.text_muted),
+            )
+            .child(
+                Icon::new(group.kind.icon())
+                    .with_size(metrics::ICON_SM)
+                    .text_color(tokens.text_muted),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(metrics::FONT_XS)
+                    .font_semibold()
+                    .text_color(tokens.text_muted)
+                    .child(group.kind.label(strings)),
+            )
+            .child(pill(
+                group.count.to_string(),
+                tokens.muted,
+                tokens.text_muted,
+            ))
+            .when(interactive, |this| {
+                this.child(div().flex_1())
+                    .child(self.render_group_select_all(
+                        select_id,
+                        &group.item_indices,
+                        strings,
+                        cx,
+                    ))
+            })
+            .into_any_element()
     }
 
     fn render_item(
@@ -681,6 +1362,11 @@ impl LeftoverPreviewView {
                 ("impact", impact_label(item.impact(), strings)),
             ],
         );
+        let occupancy_note = self
+            .occupancy
+            .get(&key)
+            .and_then(|state| occupancy_note(state, strings));
+        let has_occupancy_note = occupancy_note.is_some();
         let checkbox_label =
             Strings::fill(&strings.leftover_checkbox_label, &[("target", &target)]);
         let target_color = if protected {
@@ -780,9 +1466,22 @@ impl LeftoverPreviewView {
                         div()
                             .w_full()
                             .text_size(metrics::FONT_XS)
-                            .text_color(tokens.text_muted)
+                            .text_color(if has_occupancy_note {
+                                tokens.warning
+                            } else {
+                                tokens.text_muted
+                            })
+                            .when(has_occupancy_note, |this| this.font_semibold())
                             .line_clamp(if self.embedded { 1 } else { 2 })
-                            .child(explanation),
+                            .child(occupancy_note.unwrap_or(explanation))
+                            .when(has_occupancy_note, |this| {
+                                this.child(
+                                    div()
+                                        .id(format!("leftover-occupancy-marker-{index}"))
+                                        .test_support()
+                                        .size(px(0.)),
+                                )
+                            }),
                     ),
             )
             .when(!protected, |this| {
@@ -844,16 +1543,49 @@ impl LeftoverPreviewView {
         exit: &LeftoverRowExit,
         strings: &'static Strings,
         tokens: &theme::Tokens,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         match &exit.row {
             GhostRow::Section {
                 decision,
                 item_count,
                 size_bytes,
-            } => self.render_section_header(*decision, *item_count, *size_bytes, strings, tokens),
-            GhostRow::App { decision, group } => {
-                self.render_app_header(*decision, group, strings, tokens)
-            }
+            } => self.render_section_header(
+                *decision,
+                *item_count,
+                *size_bytes,
+                HeaderState {
+                    collapsed: false,
+                    pinned: false,
+                    interactive: false,
+                },
+                strings,
+                tokens,
+                cx,
+            ),
+            GhostRow::App { decision, group } => self.render_app_header(
+                *decision,
+                group,
+                HeaderState {
+                    collapsed: false,
+                    pinned: false,
+                    interactive: false,
+                },
+                strings,
+                tokens,
+                cx,
+            ),
+            GhostRow::Kind(group) => self.render_kind_header(
+                group,
+                HeaderState {
+                    collapsed: false,
+                    pinned: false,
+                    interactive: false,
+                },
+                strings,
+                tokens,
+                cx,
+            ),
             GhostRow::Item(item) => {
                 let target = target_label(&item.target);
                 let source = source_label(item.source, strings);
@@ -938,7 +1670,8 @@ impl LeftoverPreviewView {
     fn render_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let strings = self.locale.strings();
         let tokens = theme::tokens(cx);
-        let motion = theme::motion_spec(theme::effective_motion(cx));
+        let motion_level = theme::effective_motion(cx);
+        let motion = theme::motion_spec(motion_level);
         let now = cx.background_executor().now();
         let view_id = cx.entity().entity_id();
         self.row_entries.retain(|_, started| {
@@ -947,10 +1680,24 @@ impl LeftoverPreviewView {
         self.pending_row_entries.retain(|_, started| {
             !motion.row_fade.is_zero() && now.saturating_duration_since(*started) < motion.row_fade
         });
-        let smooth_scroll = matches!(
-            theme::effective_motion(cx),
-            unis_core::EffectiveMotion::Full
-        );
+        let group_frame = self.group_motion.as_ref().map(|active| {
+            (
+                active.motion.range.clone(),
+                active.motion.frame(now, motion_level, motion),
+            )
+        });
+        let group_frame = match group_frame {
+            Some((range, frame)) if frame.active => {
+                theme::request_render_frame(window, view_id);
+                Some((range, frame))
+            }
+            Some(_) => {
+                self.finish_group_motion();
+                None
+            }
+            None => None,
+        };
+        let smooth_scroll = matches!(motion_level, unis_core::EffectiveMotion::Full);
         let mono_font = cx.theme().mono_font_family.clone();
         let preview = self.session.preview();
         let counts = self.counts;
@@ -986,7 +1733,7 @@ impl LeftoverPreviewView {
                     .top(top)
                     .h(exit.height)
                     .opacity(frame.opacity)
-                    .child(self.render_ghost_row(exit, strings, &tokens))
+                    .child(self.render_ghost_row(exit, strings, &tokens, cx))
                     .into_any_element(),
             );
         }
@@ -1037,7 +1784,7 @@ impl LeftoverPreviewView {
                 .justify_between()
                 .gap(metrics::SPACE_3)
                 .px(metrics::SPACE_3)
-                .py(metrics::SPACE_1)
+                .py(px(3.))
                 .bg(tokens.muted)
                 .border_b_1()
                 .border_color(tokens.border)
@@ -1051,7 +1798,7 @@ impl LeftoverPreviewView {
                             this.child(
                                 div()
                                     .flex_shrink_0()
-                                    .text_size(metrics::FONT_SM)
+                                    .text_size(metrics::FONT_XS)
                                     .font_semibold()
                                     .text_color(tokens.text)
                                     .child(selected_text),
@@ -1059,7 +1806,7 @@ impl LeftoverPreviewView {
                             .child(
                                 div()
                                     .flex_shrink_0()
-                                    .text_size(metrics::FONT_SM)
+                                    .text_size(metrics::FONT_XS)
                                     .text_color(tokens.text_muted)
                                     .child("·"),
                             )
@@ -1106,8 +1853,75 @@ impl LeftoverPreviewView {
         };
 
         let rows = self.rows.clone();
-        let row_sizes = self.row_sizes.clone();
+        let (row_sizes, row_tops) = match group_frame.as_ref() {
+            Some((range, frame)) if frame.height_scale < 0.9999 => {
+                scaled_layout(&self.row_sizes, range.clone(), frame.height_scale)
+            }
+            _ => (self.row_sizes.clone(), self.row_tops.clone()),
+        };
         let scroll_handle = self.scroll_handle.base_handle().clone();
+        let pinned_overlays: Vec<AnyElement> = pinned_headers(
+            -self.scroll_handle.offset().y,
+            &self.header_rows,
+            &self.header_levels,
+            &row_tops,
+            &row_sizes,
+        )
+        .into_iter()
+        .filter_map(|pinned| {
+            let height = row_sizes.get(pinned.row)?.height;
+            let header = match self.rows.get(pinned.row)?.clone() {
+                PreviewRow::Section {
+                    decision,
+                    item_count,
+                    size_bytes,
+                } => {
+                    let collapsed = self.section_is_collapsed(decision);
+                    self.render_section_header(
+                        decision,
+                        item_count,
+                        size_bytes,
+                        HeaderState {
+                            collapsed,
+                            pinned: true,
+                            interactive: true,
+                        },
+                        strings,
+                        &tokens,
+                        cx,
+                    )
+                }
+                PreviewRow::App { decision, group } => {
+                    let collapsed = self.app_is_collapsed(decision, &group.key);
+                    self.render_app_header(
+                        decision,
+                        &group,
+                        HeaderState {
+                            collapsed,
+                            pinned: true,
+                            interactive: true,
+                        },
+                        strings,
+                        &tokens,
+                        cx,
+                    )
+                }
+                _ => return None,
+            };
+            Some(
+                div()
+                    .absolute()
+                    .top(pinned.slot)
+                    .left_0()
+                    .right(SCROLLBAR_GUTTER)
+                    .h(height)
+                    .overflow_hidden()
+                    .occlude()
+                    .child(div().relative().top(pinned.slide).child(header))
+                    .into_any_element(),
+            )
+        })
+        .collect();
         let list = (!empty || !exit_elements.is_empty()).then(|| {
             let mut frame = div()
                 .id("leftover-preview-list-frame")
@@ -1117,81 +1931,168 @@ impl LeftoverPreviewView {
                 .min_h_0()
                 .w_full();
             if !empty {
-                frame = frame
-                    .child(SmoothScroll::new(
-                        "leftover-smooth-scroll",
-                        scroll_handle,
-                        v_virtual_list(
-                            preview_entity,
-                            "leftover-preview-list",
-                            row_sizes,
-                            move |this, range, window, cx| {
-                                this.visible_rows = range.clone();
-                                let mut animating = false;
-                                let elements = range
-                                    .filter_map(|row_index| {
-                                        let row = rows.get(row_index)?.clone();
-                                        let key = this.row_key(&row)?;
-                                        let height = row.height(this.embedded);
-                                        let frame = this.row_frame(&key, motion, now);
-                                        if frame.active {
-                                            animating = true;
-                                        }
-                                        let element = match row {
-                                            PreviewRow::Section {
-                                                decision,
-                                                item_count,
-                                                size_bytes,
-                                            } => this.render_section_header(
-                                                decision, item_count, size_bytes, strings, &tokens,
-                                            ),
-                                            PreviewRow::App { decision, group } => this
-                                                .render_app_header(
-                                                    decision, &group, strings, &tokens,
-                                                ),
-                                            PreviewRow::Item {
-                                                index,
-                                                last_in_group,
-                                            } => {
-                                                let item =
-                                                    this.session.preview().items.get(index)?;
-                                                this.render_item(
-                                                    index,
-                                                    item,
-                                                    last_in_group,
-                                                    strings,
-                                                    &tokens,
-                                                    &mono_font,
-                                                    cx,
-                                                )
-                                            }
-                                        };
-                                        Some(if frame.active {
+                let row_render_sizes = row_sizes.clone();
+                let group_frame_for_rows = group_frame.clone();
+                let list = v_virtual_list(
+                    preview_entity,
+                    "leftover-preview-list",
+                    row_sizes,
+                    move |this, range, window, cx| {
+                        this.visible_rows = range.clone();
+                        let mut animating = false;
+                        let elements = range
+                            .filter_map(|row_index| {
+                                let row = rows.get(row_index)?.clone();
+                                let key = this.row_key(&row)?;
+                                let full_height = row.height(this.embedded);
+                                let height = row_render_sizes
+                                    .get(row_index)
+                                    .map(|size| size.height)
+                                    .unwrap_or(full_height);
+                                let in_group = group_frame_for_rows
+                                    .as_ref()
+                                    .is_some_and(|(range, _)| range.contains(&row_index));
+                                let frame = if in_group {
+                                    RowFrame {
+                                        opacity: 1.0,
+                                        offset: px(0.),
+                                        active: false,
+                                    }
+                                } else {
+                                    this.row_frame(&key, motion, now)
+                                };
+                                if frame.active {
+                                    animating = true;
+                                }
+                                let element = match row {
+                                    PreviewRow::Section {
+                                        decision,
+                                        item_count,
+                                        size_bytes,
+                                    } => {
+                                        let collapsed = this.section_is_collapsed(decision);
+                                        this.render_section_header(
+                                            decision,
+                                            item_count,
+                                            size_bytes,
+                                            HeaderState {
+                                                collapsed,
+                                                pinned: false,
+                                                interactive: true,
+                                            },
+                                            strings,
+                                            &tokens,
+                                            cx,
+                                        )
+                                    }
+                                    PreviewRow::App { decision, group } => {
+                                        let collapsed = this.app_is_collapsed(decision, &group.key);
+                                        this.render_app_header(
+                                            decision,
+                                            &group,
+                                            HeaderState {
+                                                collapsed,
+                                                pinned: false,
+                                                interactive: true,
+                                            },
+                                            strings,
+                                            &tokens,
+                                            cx,
+                                        )
+                                    }
+                                    PreviewRow::Kind { group } => {
+                                        let key = kind_collapse_key(
+                                            group.decision,
+                                            &group.app_key,
+                                            group.kind,
+                                        );
+                                        let collapsed = this.kind_is_collapsed(&key);
+                                        this.render_kind_header(
+                                            &group,
+                                            HeaderState {
+                                                collapsed,
+                                                pinned: false,
+                                                interactive: true,
+                                            },
+                                            strings,
+                                            &tokens,
+                                            cx,
+                                        )
+                                    }
+                                    PreviewRow::Item {
+                                        index,
+                                        last_in_group,
+                                    } => {
+                                        let item = this.session.preview().items.get(index)?;
+                                        this.render_item(
+                                            index,
+                                            item,
+                                            last_in_group,
+                                            strings,
+                                            &tokens,
+                                            &mono_font,
+                                            cx,
+                                        )
+                                    }
+                                };
+                                let group_opacity = group_frame_for_rows
+                                    .as_ref()
+                                    .filter(|_| in_group)
+                                    .map(|(_, frame)| frame.opacity)
+                                    .unwrap_or(1.0);
+                                Some(if frame.active || in_group {
+                                    let wrapper = div()
+                                        .w_full()
+                                        .h(height)
+                                        .flex_none()
+                                        .overflow_hidden()
+                                        .opacity(frame.opacity * group_opacity)
+                                        .when(frame.offset != px(0.), |this| {
+                                            this.relative().top(frame.offset)
+                                        });
+                                    wrapper
+                                        .child(
                                             div()
                                                 .w_full()
-                                                .h(height)
+                                                .h(full_height)
                                                 .flex_none()
-                                                .opacity(frame.opacity)
-                                                .when(frame.offset != px(0.), |this| {
-                                                    this.relative().top(frame.offset)
-                                                })
-                                                .child(element)
-                                                .into_any_element()
-                                        } else {
-                                            element
-                                        })
-                                    })
-                                    .collect::<Vec<AnyElement>>();
-                                if animating {
-                                    theme::request_render_frame(window, view_id);
-                                }
-                                elements
-                            },
+                                                .child(element),
+                                        )
+                                        .into_any_element()
+                                } else {
+                                    element
+                                })
+                            })
+                            .collect::<Vec<AnyElement>>();
+                        if animating {
+                            theme::request_render_frame(window, view_id);
+                        }
+                        elements
+                    },
+                )
+                .track_scroll(&self.scroll_handle)
+                .size_full();
+                let list = div()
+                    .relative()
+                    .size_full()
+                    .child(
+                        div()
+                            .relative()
+                            .size_full()
+                            .pr(SCROLLBAR_GUTTER)
+                            .child(list),
+                    )
+                    .children(pinned_overlays);
+                frame = frame
+                    .child(
+                        SmoothScroll::new(
+                            "leftover-smooth-scroll",
+                            scroll_handle,
+                            list,
+                            smooth_scroll,
                         )
-                        .track_scroll(&self.scroll_handle)
-                        .size_full(),
-                        smooth_scroll,
-                    ))
+                        .notify_entity(view_id),
+                    )
                     .vertical_scrollbar(&self.scroll_handle);
             }
             if !exit_elements.is_empty() {
@@ -1200,7 +2101,7 @@ impl LeftoverPreviewView {
                         .absolute()
                         .top_0()
                         .left_0()
-                        .right_0()
+                        .right(SCROLLBAR_GUTTER)
                         .bottom_0()
                         .overflow_hidden()
                         .children(exit_elements),
@@ -1262,40 +2163,105 @@ fn decision_slug(decision: CleanupDecision) -> &'static str {
     }
 }
 
+fn app_collapse_key(decision: CleanupDecision, key: &str) -> String {
+    format!("{}:{key}", decision_slug(decision))
+}
+
+fn kind_collapse_key(decision: CleanupDecision, app_key: &str, kind: LeftoverKind) -> String {
+    format!("{}:{app_key}:{}", decision_slug(decision), kind.slug())
+}
+
+fn all_app_collapse_keys(groups: &CleanupDecisionGroups) -> HashSet<String> {
+    groups
+        .sections
+        .iter()
+        .flat_map(|section| {
+            section
+                .apps
+                .iter()
+                .map(move |group| app_collapse_key(section.decision, &group.key))
+        })
+        .collect()
+}
+
 fn preview_rows(
     preview: &unis_core::LeftoverPreview,
+    groups: &CleanupDecisionGroups,
     embedded: bool,
-) -> (Rc<Vec<PreviewRow>>, Rc<Vec<Size<Pixels>>>) {
+    collapsed_sections: &BTreeSet<CleanupDecision>,
+    collapsed_apps: &HashSet<String>,
+    collapsed_kinds: &HashSet<String>,
+) -> GroupedList<PreviewRow> {
     let mut rows = Vec::new();
-    for section in preview.decision_groups().sections {
-        rows.push(PreviewRow::Section {
-            decision: section.decision,
-            item_count: section.item_count,
-            size_bytes: section.size_bytes,
-        });
-        for group in section.apps {
-            let last_position = group.item_indices.len().saturating_sub(1);
-            let item_indices = group.item_indices.clone();
+    let mut header_rows = Vec::new();
+    let mut header_levels = Vec::new();
+    let flatten_single_section = groups.sections.len() == 1;
+    for section in &groups.sections {
+        if !flatten_single_section {
+            header_rows.push(rows.len());
+            header_levels.push(0);
+            rows.push(PreviewRow::Section {
+                decision: section.decision,
+                item_count: section.item_count,
+                size_bytes: section.size_bytes,
+            });
+            if collapsed_sections.contains(&section.decision) {
+                continue;
+            }
+        }
+        for group in &section.apps {
+            let app_key = app_collapse_key(section.decision, &group.key);
+            let app_collapsed = collapsed_apps.contains(&app_key);
+            header_rows.push(rows.len());
+            header_levels.push(if flatten_single_section { 0 } else { 1 });
             rows.push(PreviewRow::App {
                 decision: section.decision,
-                group,
+                group: group.clone(),
             });
-            rows.extend(
-                item_indices
-                    .into_iter()
-                    .enumerate()
-                    .map(|(position, index)| PreviewRow::Item {
+            if app_collapsed {
+                continue;
+            }
+            for kind in LeftoverKind::ORDER {
+                let indices = group
+                    .item_indices
+                    .iter()
+                    .copied()
+                    .filter(|index| {
+                        preview
+                            .items
+                            .get(*index)
+                            .is_some_and(|item| LeftoverKind::of(&item.target) == kind)
+                    })
+                    .collect::<Vec<_>>();
+                if indices.is_empty() {
+                    continue;
+                }
+                let kind_key = kind_collapse_key(section.decision, &group.key, kind);
+                let kind_item_indices = indices.clone();
+                rows.push(PreviewRow::Kind {
+                    group: LeftoverKindGroup {
+                        decision: section.decision,
+                        app_key: group.key.clone(),
+                        kind,
+                        count: indices.len(),
+                        item_indices: kind_item_indices,
+                    },
+                });
+                if collapsed_kinds.contains(&kind_key) {
+                    continue;
+                }
+                let last_position = indices.len().saturating_sub(1);
+                rows.extend(indices.into_iter().enumerate().map(|(position, index)| {
+                    PreviewRow::Item {
                         index,
                         last_in_group: position == last_position,
-                    }),
-            );
+                    }
+                }));
+            }
         }
     }
-    let sizes = rows
-        .iter()
-        .map(|row| size(px(1.), row.height(embedded)))
-        .collect();
-    (Rc::new(rows), Rc::new(sizes))
+    GroupedList::new(rows, header_rows, |row| row.height(embedded))
+        .with_header_levels(header_levels)
 }
 
 fn decision_presentation(
@@ -1538,6 +2504,89 @@ pub(crate) fn reason_label(reason: LeftoverReason, strings: &'static Strings) ->
     }
 }
 
+fn occupancy_note(state: &OccupancyState, strings: &'static Strings) -> Option<String> {
+    match state {
+        OccupancyState::Occupied {
+            processes,
+            directory_in_use,
+        } => {
+            if processes.is_empty() {
+                Some(if *directory_in_use {
+                    strings.leftover_occupancy_directory_in_use.clone()
+                } else {
+                    strings.leftover_occupancy_in_use.clone()
+                })
+            } else {
+                let processes = process_summary(processes);
+                Some(Strings::fill(
+                    &strings.leftover_occupancy_in_use_processes,
+                    &[("processes", &processes)],
+                ))
+            }
+        }
+        OccupancyState::Unknown { reason } => {
+            let reason = occupancy_reason_label(reason, strings);
+            Some(Strings::fill(
+                &strings.leftover_occupancy_unknown,
+                &[("reason", &reason)],
+            ))
+        }
+        OccupancyState::Free | OccupancyState::NotApplicable => None,
+    }
+}
+
+fn process_summary(processes: &[OccupyingProcess]) -> String {
+    let mut labels: Vec<String> = processes
+        .iter()
+        .take(2)
+        .map(|process| {
+            if !process.app_name.trim().is_empty() {
+                format!("{} (PID {})", process.app_name.trim(), process.process_id)
+            } else if let Some(service) = process
+                .service_name
+                .as_deref()
+                .filter(|name| !name.trim().is_empty())
+            {
+                format!("{} (PID {})", service.trim(), process.process_id)
+            } else {
+                format!("PID {}", process.process_id)
+            }
+        })
+        .collect();
+    if processes.len() > 2 {
+        labels.push(format!("+{}", processes.len() - 2));
+    }
+    labels.join(", ")
+}
+
+fn occupancy_reason_label(reason: &OccupancyUnknownReason, strings: &'static Strings) -> String {
+    match reason {
+        OccupancyUnknownReason::InvalidPath => {
+            strings.leftover_occupancy_reason_invalid_path.clone()
+        }
+        OccupancyUnknownReason::ReparsePoint => {
+            strings.leftover_occupancy_reason_reparse_point.clone()
+        }
+        OccupancyUnknownReason::AccessDenied => {
+            strings.leftover_occupancy_reason_access_denied.clone()
+        }
+        OccupancyUnknownReason::IoError => strings.leftover_occupancy_reason_io_error.clone(),
+        OccupancyUnknownReason::TooManyEntries => {
+            strings.leftover_occupancy_reason_too_many_entries.clone()
+        }
+        OccupancyUnknownReason::TooDeep => strings.leftover_occupancy_reason_too_deep.clone(),
+        OccupancyUnknownReason::TimedOut => strings.leftover_occupancy_reason_timed_out.clone(),
+        OccupancyUnknownReason::QueryFailed { code } => Strings::fill(
+            &strings.leftover_occupancy_reason_query_failed,
+            &[("code", &code.to_string())],
+        ),
+        OccupancyUnknownReason::NotChecked => strings.leftover_occupancy_reason_not_checked.clone(),
+        OccupancyUnknownReason::Unsupported => {
+            strings.leftover_occupancy_reason_unsupported.clone()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -1545,7 +2594,9 @@ mod tests {
 
     use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode};
     use gpui_kit::test::TestWindowExt as _;
-    use gpui_kit::{Entity, TestAppContext, VisualTestContext, px, size};
+    use gpui_kit::{
+        Entity, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px, size,
+    };
     use unis_core::{
         LeftoverCandidate, LeftoverClass, OwnershipEvidence, PathFacts, RegistryKeyRef,
         SnapshotDiff,
@@ -1859,6 +2910,369 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn group_select_all_toggles_cleanable_items_without_collapsing(cx: &mut TestAppContext) {
+        let (view, cx) = open_preview(cx, report(), Locale::ZhCn);
+        let handle = cx.windows()[0];
+        cx.simulate_window_resize(handle, size(px(900.), px(1180.)));
+        set_test_motion(cx, unis_core::EffectiveMotion::Off);
+        cx.update(|window, cx| window.render_frame(cx));
+
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.session().summary().selected_count, 2);
+        });
+        cx.update(|window, cx| {
+            assert!(
+                window
+                    .try_find("leftover-section-untouched-select-all")
+                    .is_none(),
+                "a section without selectable items has no select-all control"
+            );
+            window.click("leftover-section-recommended-select-all", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("leftover-item-0").is_some());
+            assert!(window.try_find("leftover-item-1").is_some());
+        });
+        view.read_with(cx, |view, _| {
+            let summary = view.session().summary();
+            assert_eq!(summary.selected_count, 0);
+            assert_eq!(summary.selected_safe, 0);
+        });
+
+        cx.update(|window, cx| {
+            window.click(
+                "leftover-kind-recommended:contosoeditor:files-select-all",
+                cx,
+            );
+            window.render_frame(cx);
+            assert!(window.try_find("leftover-item-0").is_some());
+            assert!(window.try_find("leftover-item-1").is_some());
+        });
+        view.read_with(cx, |view, _| {
+            let summary = view.session().summary();
+            assert_eq!(summary.selected_count, 1);
+            assert_eq!(summary.selected_safe, 1);
+            let preview = view.session().preview();
+            let selection = view.session().selection();
+            assert!(selection.is_selected(&preview.items[0].key()));
+            assert!(!selection.is_selected(&preview.items[1].key()));
+        });
+
+        cx.update(|window, cx| {
+            window.click("leftover-section-recommended-select-all", cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.session().summary().selected_count, 2);
+        });
+
+        cx.update(|window, cx| {
+            window.click("leftover-app-recommended-contosoeditor-select-all", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("leftover-item-0").is_some());
+        });
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.session().summary().selected_count, 0);
+        });
+
+        cx.update(|window, cx| {
+            window.click("leftover-app-recommended-contosoeditor-select-all", cx);
+            window.render_frame(cx);
+            window.click("leftover-section-needs-decision-select-all", cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, _| {
+            let summary = view.session().summary();
+            assert_eq!(summary.selected_count, 3);
+            assert_eq!(summary.selected_safe, 2);
+            assert_eq!(summary.selected_review, 1);
+            let preview = view.session().preview();
+            let protected_key = preview
+                .items
+                .iter()
+                .find(|item| item.classification == LeftoverClass::Protected)
+                .map(LeftoverPreviewItem::key)
+                .expect("protected item");
+            assert!(!view.session().selection().is_selected(&protected_key));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn sections_and_app_groups_collapse_and_expand(cx: &mut TestAppContext) {
+        let (view, cx) = open_preview(cx, report(), Locale::ZhCn);
+        let handle = cx.windows()[0];
+        cx.simulate_window_resize(handle, size(px(900.), px(1180.)));
+        set_test_motion(cx, unis_core::EffectiveMotion::Off);
+        cx.update(|window, cx| window.render_frame(cx));
+
+        cx.update(|window, cx| {
+            assert!(window.try_find("leftover-item-0").is_some());
+            assert!(window.try_find("leftover-item-1").is_some());
+            assert!(
+                window
+                    .try_find("leftover-kind-recommended:contosoeditor:files")
+                    .is_some()
+            );
+            assert!(
+                window
+                    .try_find("leftover-kind-recommended:contosoeditor:registry")
+                    .is_some()
+            );
+            window.click("leftover-section-recommended", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("leftover-item-0").is_none());
+            assert!(window.try_find("leftover-item-1").is_none());
+            assert!(window.try_find("leftover-item-2").is_some());
+            assert!(window.try_find("leftover-section-recommended").is_some());
+            window.click("leftover-section-recommended", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("leftover-item-0").is_some());
+            assert!(window.try_find("leftover-item-1").is_some());
+            window.click("leftover-app-recommended-contosoeditor", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("leftover-item-0").is_none());
+            assert!(window.try_find("leftover-item-1").is_none());
+            assert!(window.try_find("leftover-item-2").is_some());
+            window.click("leftover-app-recommended-contosoeditor", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("leftover-item-0").is_some());
+            window.click("leftover-kind-recommended:contosoeditor:files", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("leftover-item-0").is_none());
+            assert!(
+                window.try_find("leftover-item-1").is_some(),
+                "collapsing files leaves the registry items visible"
+            );
+            window.click("leftover-kind-recommended:contosoeditor:files", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("leftover-item-0").is_some());
+        });
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.session().summary().selected_count, 2);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn collapsing_and_expanding_groups_animates_their_height(cx: &mut TestAppContext) {
+        let (view, cx) = open_preview(cx, report(), Locale::En);
+        let handle = cx.windows()[0];
+        cx.simulate_window_resize(handle, size(px(900.), px(1180.)));
+        set_test_motion(cx, unis_core::EffectiveMotion::Full);
+        cx.update(|window, cx| window.render_frame(cx));
+        let next_section_y = |cx: &mut VisualTestContext| {
+            cx.update(|window, _| {
+                window
+                    .find("leftover-section-needs-decision")
+                    .bounds()
+                    .origin
+                    .y
+            })
+        };
+        let open_y = next_section_y(cx);
+
+        cx.update(|window, cx| {
+            window.click("leftover-section-recommended", cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, _| {
+            assert!(view.group_motion.is_some());
+        });
+        cx.executor().advance_clock(Duration::from_millis(80));
+        cx.update(|window, cx| {
+            assert!(window.simulate_next_frame(cx) > 0);
+            window.render_frame(cx);
+        });
+        let collapsing_y = next_section_y(cx);
+        assert!(
+            collapsing_y < open_y,
+            "the next group should move up during collapse: {open_y:?} -> {collapsing_y:?}"
+        );
+
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+        });
+        let collapsed_y = next_section_y(cx);
+        assert!(
+            collapsed_y <= collapsing_y,
+            "collapse should settle at its final compact position"
+        );
+        view.read_with(cx, |view, _| {
+            assert!(view.group_motion.is_none());
+            assert!(
+                view.collapsed_sections
+                    .contains(&unis_core::CleanupDecision::Recommended)
+            );
+        });
+
+        cx.update(|window, cx| {
+            window.click("leftover-section-recommended", cx);
+            window.render_frame(cx);
+        });
+        cx.executor().advance_clock(Duration::from_millis(80));
+        cx.update(|window, cx| {
+            assert!(window.simulate_next_frame(cx) > 0);
+            window.render_frame(cx);
+        });
+        let expanding_y = next_section_y(cx);
+        assert!(
+            expanding_y > collapsed_y && expanding_y < open_y,
+            "the following group should move down progressively during expand: {collapsed_y:?} -> {expanding_y:?} -> {open_y:?}"
+        );
+
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+        });
+        let reopened_y = next_section_y(cx);
+        assert!((reopened_y - open_y).abs() <= px(1.));
+        view.read_with(cx, |view, _| {
+            assert!(view.group_motion.is_none());
+            assert!(
+                !view
+                    .collapsed_sections
+                    .contains(&unis_core::CleanupDecision::Recommended)
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn pinned_section_header_follows_scroll_and_is_pushed_by_next_section(cx: &mut TestAppContext) {
+        let mut report = report_with_item_names(
+            &(0..25)
+                .map(|index| format!("old-{index:02}"))
+                .collect::<Vec<_>>(),
+        );
+        for index in 0..10 {
+            report.items.push(unis_core::ClassifiedLeftover {
+                candidate: LeftoverCandidate {
+                    target: LeftoverTarget::FileSystem(PathBuf::from(format!(
+                        r"C:\Program Files\Contoso\review-{index:02}"
+                    ))),
+                    source: LeftoverSource::ApplicationData,
+                    ownership: OwnershipEvidence::NameMatch,
+                    path_facts: Some(PathFacts::default()),
+                },
+                classification: LeftoverClass::NeedsReview,
+                reason: LeftoverReason::NameMatchRequiresReview,
+                observed_size_bytes: Some(1024),
+            });
+        }
+        let (view, cx) = open_preview(cx, report, Locale::ZhCn);
+        let handle = cx.windows()[0];
+        cx.simulate_window_resize(handle, size(px(900.), px(560.)));
+        set_test_motion(cx, unis_core::EffectiveMotion::Off);
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|window, _| {
+            assert!(
+                window
+                    .try_find("leftover-section-pinned-recommended")
+                    .is_none()
+            );
+        });
+
+        let scroll_to =
+            |cx: &mut VisualTestContext, view: &Entity<LeftoverPreviewView>, top: f32| {
+                view.update(cx, |view, cx| {
+                    view.scroll_handle.set_offset(point(px(0.), px(-top)));
+                    cx.notify();
+                });
+                cx.update(|window, cx| window.render_frame(cx));
+            };
+
+        scroll_to(cx, &view, 300.);
+        let frame_top =
+            cx.update(|window, _| window.find("leftover-preview-list-frame").bounds().origin.y);
+        cx.update(|window, _| {
+            let pinned = window.find("leftover-section-pinned-recommended").bounds();
+            assert!(
+                (pinned.origin.y - frame_top).abs() <= px(1.),
+                "the active section header sticks to the viewport top: {pinned:?} vs {frame_top:?}"
+            );
+            let app = window
+                .find("leftover-app-pinned-recommended-contosoeditor")
+                .bounds();
+            assert!(
+                (app.origin.y - (frame_top + px(56.))).abs() <= px(1.),
+                "the app sub-group sticks below the section header: {app:?} vs {frame_top:?}"
+            );
+        });
+
+        let next_section_top = view.read_with(cx, |view, _| {
+            let row = view
+                .header_rows
+                .iter()
+                .zip(&view.header_levels)
+                .skip(1)
+                .find_map(|(row, level)| (*level == 0).then_some(*row))
+                .expect("next section header");
+            view.row_tops[row].as_f32()
+        });
+        scroll_to(cx, &view, next_section_top - 10.);
+        cx.update(|window, _| {
+            let pinned = window.find("leftover-section-pinned-recommended").bounds();
+            assert!(
+                pinned.origin.y < frame_top - px(20.),
+                "the next section pushes the pinned header up: {pinned:?} vs {frame_top:?}"
+            );
+        });
+
+        scroll_to(cx, &view, next_section_top);
+        cx.update(|window, _| {
+            assert!(
+                window
+                    .try_find("leftover-section-pinned-recommended")
+                    .is_none()
+            );
+            assert!(window.try_find("leftover-section-needs-decision").is_some());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn wheel_scroll_glides_through_intermediate_offsets_and_settles(cx: &mut TestAppContext) {
+        let names = (0..25)
+            .map(|index| format!("old-{index:02}"))
+            .collect::<Vec<_>>();
+        let (view, cx) = open_preview(cx, report_with_item_names(&names), Locale::En);
+        let handle = cx.windows()[0];
+        cx.simulate_window_resize(handle, size(px(900.), px(560.)));
+        set_test_motion(cx, unis_core::EffectiveMotion::Full);
+        cx.update(|window, cx| window.render_frame(cx));
+
+        let position =
+            cx.update(|window, _| window.find("leftover-preview-list-frame").bounds().center());
+        cx.simulate_event(ScrollEvent {
+            position,
+            delta: ScrollDelta::Lines(point(0., -3.)),
+            ..Default::default()
+        });
+        cx.update(|window, cx| window.render_frame(cx));
+
+        cx.executor().advance_clock(Duration::from_millis(16));
+        cx.update(|window, cx| {
+            assert!(window.simulate_next_frame(cx) > 0);
+            window.render_frame(cx);
+        });
+        let intermediate = view.read_with(cx, |view, _| view.scroll_handle.offset().y);
+        assert!(
+            intermediate < px(-1.) && intermediate > px(-99.),
+            "wheel scrolling should move through intermediate offsets, got {intermediate:?}"
+        );
+
+        cx.executor().advance_clock(Duration::from_millis(400));
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+        });
+        let settled = view.read_with(cx, |view, _| view.scroll_handle.offset().y);
+        assert!(
+            (settled - px(-100.)).abs() <= px(1.),
+            "wheel scrolling should settle at the requested target, got {settled:?}"
+        );
+    }
+
+    #[gpui_kit::test]
     fn shows_snapshot_comparison_summary_when_diff_is_present(cx: &mut TestAppContext) {
         let mut with_diff = report();
         with_diff.diff = Some(SnapshotDiff::default());
@@ -1895,6 +3309,180 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn row_controls_reserve_space_for_the_overlay_scrollbar(cx: &mut TestAppContext) {
+        let names = (0..30)
+            .map(|index| format!("entry-{index:02}"))
+            .collect::<Vec<_>>();
+        let (view, cx) = open_preview(cx, report_with_item_names(&names), Locale::En);
+        view.update(cx, |view, cx| view.expand_all_apps(cx));
+        let handle = cx.windows()[0];
+        cx.simulate_window_resize(handle, size(px(900.), px(560.)));
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|window, _| {
+            let frame = window.find("leftover-preview-list-frame").bounds();
+            let frame_right = frame.origin.x + frame.size.width;
+            for id in [
+                "leftover-app-recommended-contosoeditor-select-all",
+                "leftover-kind-recommended:contosoeditor:files-select-all",
+                "leftover-clean-item-0",
+            ] {
+                let control = window.find(id).bounds();
+                assert!(
+                    control.origin.x + control.size.width <= frame_right - px(16.),
+                    "{id} must stay clear of the overlay scrollbar: {control:?} vs {frame:?}"
+                );
+            }
+            let root = window.find("leftover-preview").bounds();
+            let select_all = window.find("leftover-select-all").bounds();
+            assert!(select_all.size.width > px(0.));
+            assert!(
+                select_all.origin.x >= root.origin.x
+                    && select_all.origin.x + select_all.size.width
+                        <= root.origin.x + root.size.width + px(1.),
+                "global select-all stays inside the preview: {select_all:?} vs {root:?}"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn embedded_group_select_all_fits_at_supported_scales_and_both_languages(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        for locale in [Locale::En, Locale::ZhCn] {
+            let (view, cx) = cx.add_window_view(move |_window, _cx| {
+                LeftoverPreviewView::new(&report(), locale).embedded()
+            });
+            view.update(cx, |view, cx| view.expand_all_apps(cx));
+            let handle = *cx.windows().last().expect("preview window");
+            for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+                cx.simulate_window_scale_factor_change(handle, scale);
+                cx.simulate_window_resize(handle, size(px(900.), px(560.)));
+                cx.update(|window, cx| {
+                    window.render_frame(cx);
+                    let root = window.find("leftover-preview").bounds();
+                    for id in [
+                        "leftover-section-recommended-select-all",
+                        "leftover-app-recommended-contosoeditor-select-all",
+                        "leftover-kind-recommended:contosoeditor:files-select-all",
+                    ] {
+                        let control = window.find(id).bounds();
+                        assert!(
+                            control.size.width > px(0.),
+                            "{id} visible at {scale} in {locale:?}"
+                        );
+                        assert!(
+                            control.origin.x >= root.origin.x
+                                && control.origin.x + control.size.width
+                                    <= root.origin.x + root.size.width + px(1.),
+                            "{id} stays inside the embedded preview at {scale} in {locale:?}: {control:?} vs {root:?}"
+                        );
+                    }
+                });
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn single_decision_section_is_flattened_and_selects_all(cx: &mut TestAppContext) {
+        let names = (0..4)
+            .map(|index| format!("entry-{index:02}"))
+            .collect::<Vec<_>>();
+        let mut report = report_with_item_names(&names);
+        for item in &mut report.items {
+            item.classification = unis_core::LeftoverClass::NeedsReview;
+            item.reason = unis_core::LeftoverReason::NameMatchRequiresReview;
+        }
+        let app_key = unis_app::LeftoverPreviewSession::from_report(&report)
+            .preview()
+            .decision_groups()
+            .sections[0]
+            .apps[0]
+            .key
+            .clone();
+        cx.update(gpui_kit::init);
+        let (view, cx) = cx.add_window_view(move |_window, _cx| {
+            LeftoverPreviewView::new(&report, Locale::En).embedded()
+        });
+        let handle = *cx.windows().last().expect("preview window");
+        cx.simulate_window_resize(handle, size(px(900.), px(560.)));
+        set_test_motion(cx, unis_core::EffectiveMotion::Off);
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|window, _| {
+            assert!(
+                window.try_find("leftover-section-needs-decision").is_none(),
+                "a single decision section loses its redundant top-level row"
+            );
+            assert!(window.try_find("leftover-select-all").is_some());
+            assert!(
+                window.try_find("leftover-item-0").is_none(),
+                "embedded results start collapsed by app"
+            );
+        });
+        cx.update(|window, cx| {
+            window.click("leftover-select-all", cx);
+            window.render_frame(cx);
+        });
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.session().summary().selected_count, 4);
+        });
+        cx.update(|window, cx| {
+            window.click(format!("leftover-app-needs-decision-{app_key}"), cx);
+            window.render_frame(cx);
+        });
+        cx.update(|window, _| {
+            assert!(window.try_find("leftover-item-0").is_some());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn single_section_selection_controls_fit_at_supported_scales_and_both_languages(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        for locale in [Locale::En, Locale::ZhCn] {
+            let mut report = report_with_item_names(
+                &(0..4)
+                    .map(|index| format!("entry-{index:02}"))
+                    .collect::<Vec<_>>(),
+            );
+            for item in &mut report.items {
+                item.classification = unis_core::LeftoverClass::NeedsReview;
+                item.reason = unis_core::LeftoverReason::NameMatchRequiresReview;
+            }
+            let (_view, cx) = cx.add_window_view(move |_window, _cx| {
+                LeftoverPreviewView::new(&report, locale).embedded()
+            });
+            let handle = *cx.windows().last().expect("preview window");
+            for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+                cx.simulate_window_scale_factor_change(handle, scale);
+                cx.simulate_window_resize(handle, size(px(900.), px(560.)));
+                cx.update(|window, cx| {
+                    window.render_frame(cx);
+                    let root = window.find("leftover-preview").bounds();
+                    for id in [
+                        "leftover-select-all",
+                        "leftover-reset-selection",
+                        "leftover-clear-selection",
+                    ] {
+                        let control = window.find(id).bounds();
+                        assert!(
+                            control.size.width > px(0.),
+                            "{id} visible at {scale} in {locale:?}"
+                        );
+                        assert!(
+                            control.origin.x >= root.origin.x
+                                && control.origin.x + control.size.width
+                                    <= root.origin.x + root.size.width + px(1.),
+                            "{id} stays inside the preview at {scale} in {locale:?}: {control:?} vs {root:?}"
+                        );
+                    }
+                });
+            }
+        }
+    }
+
+    #[gpui_kit::test]
     fn keeps_preview_controls_inside_the_window_at_supported_scales(cx: &mut TestAppContext) {
         let (view, cx) = open_preview(cx, report(), Locale::En);
         cx.update(|window, cx| window.render_frame(cx));
@@ -1907,6 +3495,9 @@ mod tests {
                 let root = window.find("leftover-preview").bounds();
                 let reset = window.find("leftover-reset-selection").bounds();
                 let clear = window.find("leftover-clear-selection").bounds();
+                let group_select = window
+                    .find("leftover-section-recommended-select-all")
+                    .bounds();
                 assert!(root.size.width > px(100.), "root width at {scale}");
                 assert!(
                     root.origin.x + root.size.width <= px(901.),
@@ -1914,6 +3505,13 @@ mod tests {
                 );
                 assert!(reset.size.width > px(0.), "reset visible at {scale}");
                 assert!(clear.size.width > px(0.), "clear visible at {scale}");
+                assert!(
+                    group_select.size.width > px(0.)
+                        && group_select.origin.x >= root.origin.x
+                        && group_select.origin.x + group_select.size.width
+                            <= root.origin.x + root.size.width + px(1.),
+                    "group select-all stays inside the preview at {scale}: {group_select:?} vs {root:?}"
+                );
             });
         }
         view.read_with(cx, |view, _| {
@@ -2063,7 +3661,7 @@ mod tests {
             assert_eq!(
                 view.visible_rows.len(),
                 6,
-                "four items plus the decision and inferred-app headers"
+                "four items plus the inferred-app and files headers"
             );
         });
         cx.update(|window, cx| {

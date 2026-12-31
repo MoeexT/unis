@@ -5,9 +5,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use unis_app::{
-    AppError, CleanupMode, CleanupObserver, CleanupOutcome, CleanupProgress, DiagnosticReport,
-    LeftoverPreviewSession, LeftoverScanObserver, LeftoverScanPhase, LeftoverScanProgress,
-    LeftoverSnapshotSession, RestorePlan, RestoreReport, UninstallObserver, WindowPickerCopy,
+    AppError, AuxScanError, BrokenRefScanObserver, BrokenRefScanProgress, CleanupMode,
+    CleanupObserver, CleanupOutcome, CleanupProgress, DiagnosticReport, LeftoverPreviewSession,
+    LeftoverScanObserver, LeftoverScanPhase, LeftoverScanProgress, LeftoverSnapshotSession,
+    RestorePlan, RestoreReport, RuntimeAnalysisObserver, RuntimeAnalysisProgress,
+    UninstallObserver, WindowPickerCopy,
 };
 use unis_core::{
     AppEnrichment, BackupSummary, BrokenRefCandidate, BrokenRefCleanupOutcome,
@@ -295,13 +297,15 @@ pub trait AppActions: Send + Sync + 'static {
         })
     }
 
-    /// Scan broken references (404 sweeper) read-only.
+    /// Scan broken references (404 sweeper) read-only while reporting progress.
     fn scan_broken_refs(
         &self,
         _include_firewall: bool,
         _skip_offline_drives: bool,
-    ) -> BrokenRefSweepReport {
-        BrokenRefSweepReport::default()
+        _cancel: &AtomicBool,
+        _progress: &mut dyn FnMut(BrokenRefScanProgress),
+    ) -> Result<BrokenRefSweepReport, AuxScanError> {
+        Ok(BrokenRefSweepReport::default())
     }
 
     /// Remove selected broken references after an optional quarantine backup.
@@ -313,9 +317,14 @@ pub trait AppActions: Send + Sync + 'static {
         Err("broken-reference cleanup is unavailable".to_string())
     }
 
-    /// Analyze shared runtimes statically on demand.
-    fn analyze_shared_runtimes(&self, _apps: &[InstalledApp]) -> Vec<RuntimeAdvisory> {
-        Vec::new()
+    /// Analyze shared runtimes statically on demand while reporting progress.
+    fn analyze_shared_runtimes(
+        &self,
+        _apps: &[InstalledApp],
+        _cancel: &AtomicBool,
+        _progress: &mut dyn FnMut(RuntimeAnalysisProgress),
+    ) -> Result<Vec<RuntimeAdvisory>, AuxScanError> {
+        Ok(Vec::new())
     }
 
     /// Build an in-place cache slimming / config reset plan for an app.
@@ -596,8 +605,11 @@ impl AppActions for SystemActions {
         &self,
         include_firewall: bool,
         skip_offline_drives: bool,
-    ) -> BrokenRefSweepReport {
-        unis_app::scan_broken_refs(include_firewall, skip_offline_drives)
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(BrokenRefScanProgress),
+    ) -> Result<BrokenRefSweepReport, AuxScanError> {
+        let mut observer = BrokenRefScanProgressObserver { progress, cancel };
+        unis_app::scan_broken_refs_observed(include_firewall, skip_offline_drives, &mut observer)
     }
 
     fn clean_broken_refs(
@@ -608,8 +620,14 @@ impl AppActions for SystemActions {
         unis_app::clean_broken_refs(candidates, backup).map_err(|error| error.to_string())
     }
 
-    fn analyze_shared_runtimes(&self, apps: &[InstalledApp]) -> Vec<RuntimeAdvisory> {
-        unis_app::analyze_shared_runtimes(apps)
+    fn analyze_shared_runtimes(
+        &self,
+        apps: &[InstalledApp],
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(RuntimeAnalysisProgress),
+    ) -> Result<Vec<RuntimeAdvisory>, AuxScanError> {
+        let mut observer = RuntimeAnalysisProgressObserver { progress, cancel };
+        unis_app::analyze_shared_runtimes_observed(apps, &mut observer)
     }
 
     fn plan_app_slimming(&self, app: &InstalledApp, include_config: bool) -> SlimmingPlan {
@@ -658,6 +676,36 @@ struct ScanProgressObserver<'a> {
 
 impl LeftoverScanObserver for ScanProgressObserver<'_> {
     fn progress(&mut self, progress: LeftoverScanProgress) {
+        (self.progress)(progress);
+    }
+
+    fn should_cancel(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+}
+
+struct BrokenRefScanProgressObserver<'a> {
+    progress: &'a mut dyn FnMut(BrokenRefScanProgress),
+    cancel: &'a AtomicBool,
+}
+
+impl BrokenRefScanObserver for BrokenRefScanProgressObserver<'_> {
+    fn progress(&mut self, progress: BrokenRefScanProgress) {
+        (self.progress)(progress);
+    }
+
+    fn should_cancel(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+}
+
+struct RuntimeAnalysisProgressObserver<'a> {
+    progress: &'a mut dyn FnMut(RuntimeAnalysisProgress),
+    cancel: &'a AtomicBool,
+}
+
+impl RuntimeAnalysisObserver for RuntimeAnalysisProgressObserver<'_> {
+    fn progress(&mut self, progress: RuntimeAnalysisProgress) {
         (self.progress)(progress);
     }
 

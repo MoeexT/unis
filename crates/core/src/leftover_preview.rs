@@ -224,6 +224,20 @@ impl LeftoverPreview {
         self.items.iter().find(|item| item.key() == key)
     }
 
+    /// Keep only the items whose target key is present in `retained_keys`.
+    pub fn retain_keys(&self, retained_keys: &BTreeSet<String>) -> Self {
+        Self {
+            app_id: self.app_id.clone(),
+            app_name: self.app_name.clone(),
+            items: self
+                .items
+                .iter()
+                .filter(|item| retained_keys.contains(&item.key()))
+                .cloned()
+                .collect(),
+        }
+    }
+
     pub fn items_in(&self, class: LeftoverClass) -> impl Iterator<Item = &LeftoverPreviewItem> {
         self.items
             .iter()

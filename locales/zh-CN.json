@@ -16,8 +16,9 @@
   "scan_failed_body": "扫描残留失败：{detail}",
   "scan_exact_match_hint": "仅支持完整的程序名称或注册表标识（不区分大小写），不支持部分匹配或模糊匹配。",
   "scan_exact_title": "按完整名称扫描",
+  "scan_exact_toggle_hide": "收起",
   "scan_global_title": "扫描本机（推荐）",
-  "scan_global_hint": "检查允许的程序安装目录、应用数据目录和卸载注册表项，并查找匹配的文件、快捷方式、注册表项、服务、启动项、文件关联、COM 注册和计划任务。所有结果均须确认，默认不选中。",
+  "scan_global_hint": "检查允许的程序安装目录、应用数据目录和卸载注册表项，按不属于任何已安装程序的文件夹名称查找残留，并匹配文件、快捷方式、注册表项、服务、启动项、文件关联、COM 注册和计划任务。所有结果均须确认，默认不选中。",
   "scan_global_cached_hint": "本次运行已保留上次扫描结果，可直接查看；清理前仍会重新扫描。",
   "scan_global_action": "扫描本机",
   "scan_global_rescan": "重新扫描本机",
@@ -269,10 +270,16 @@
   "leftover_cleanup_done": "完成",
   "leftover_cleaning": "正在备份并清理…",
   "leftover_cleanup_error": "无法清理所选残留：{detail}",
+  "leftover_cleanup_error_occupied": "无法清理所选残留：部分项目正在使用，或其占用状态无法确认。已保留当前选择，请查看残留列表并取消勾选相应项目后重试。",
   "leftover_cleanup_failed_title": "无法清理残留",
   "leftover_cleanup_done_title": "残留已清理",
   "leftover_cleanup_done_body": "已移入隔离区并创建备份 {backup}，共 {count} 项（{size}）。",
   "leftover_cleanup_done_body_skipped": "已移入隔离区并创建备份 {backup}，共 {count} 项（{size}）；另有 {skipped} 项在清理前已不存在。",
+  "leftover_cleanup_partial_title": "残留已部分清理",
+  "leftover_cleanup_partial_body": "已移入隔离区并创建备份 {backup}，共清理 {count} 项（{size}）；另有 {blocked} 项因被占用或无法确认而跳过，仍保留在残留列表中。",
+  "leftover_cleanup_partial_body_vanished": "已移入隔离区并创建备份 {backup}，共清理 {count} 项（{size}）；另有 {blocked} 项因被占用或无法确认而跳过，{skipped} 项在清理前已不存在。",
+  "leftover_cleanup_blocked_title": "所选残留暂无法清理",
+  "leftover_cleanup_blocked_body": "没有清理任何项目：{count} 项被占用或无法确认，已跳过。残留列表已保留并标出原因；取消勾选这些项目或关闭占用程序后重试。",
   "leftover_cleanup_nothing_title": "无可清理的残留",
   "leftover_cleanup_nothing_body": "这些残留可能已被卸载程序或其他程序移除。未做任何更改，也未创建备份。",
   "leftover_rescan_title": "正在重新扫描残留…",
@@ -320,6 +327,9 @@
   "leftover_permanent_cleanup_done_title": "残留已永久删除",
   "leftover_permanent_cleanup_done_body": "已永久删除 {count} 项，未创建备份。",
   "leftover_permanent_cleanup_done_body_skipped": "已永久删除 {count} 项，未创建备份；另有 {skipped} 项在清理前已不存在。",
+  "leftover_permanent_partial_title": "残留已部分永久删除",
+  "leftover_permanent_partial_body": "已永久删除 {count} 项，未创建备份；另有 {blocked} 项因被占用或无法确认而跳过，仍保留在残留列表中。",
+  "leftover_permanent_partial_body_vanished": "已永久删除 {count} 项，未创建备份；另有 {blocked} 项因被占用或无法确认而跳过，{skipped} 项在清理前已不存在。",
   "backups": "备份",
   "backups_button_count": "备份 {count}",
   "backups_tooltip": "查看隔离区备份并还原",
@@ -368,7 +378,6 @@
   "status_backups_error": "备份：读取失败",
   "leftover_heading": "“{app}”残留预览",
   "leftover_heading_global": "本机残留预览",
-  "leftover_global_notice": "本次扫描依据不属于任何已安装程序的文件夹名称查找残留。所有项目均须确认，默认不选中。",
   "leftover_after_uninstall_notice": "应用卸载程序已退出。请检查为 {app} 找到的残留；unis 仅清理经确认的项目。",
   "leftover_summary": "推荐清理 {recommended} 项 · 待确认 {needs_decision} 项 · 保持原状 {untouched} 项",
   "leftover_snapshot_compared": "与卸载前快照对比：移除 {removed} 项，新增 {added} 项，变更 {changed} 项",
@@ -377,6 +386,9 @@
   "leftover_reset_selection": "恢复默认选择",
   "leftover_reset_selection_tooltip": "选中推荐清理项，取消勾选待确认项目",
   "leftover_clear_selection": "清除选择",
+  "leftover_select_all": "全选",
+  "cleanup_group_select_all": "全选此分组内可清理项",
+  "cleanup_group_clear_selection": "取消选择此分组",
   "leftover_section_recommended": "推荐清理",
   "leftover_section_recommended_hint": "归属依据一致，且清理规则允许处理；默认选中。",
   "leftover_section_needs_decision": "待确认",
@@ -385,9 +397,25 @@
   "leftover_section_untouched_hint": "系统保护或清理规则禁止移除这些项目，无法选中。",
   "leftover_unidentified_app": "无法识别的程序",
   "leftover_app_meta": "{count} 项 · 约 {size}",
+  "leftover_kind_files": "文件",
+  "leftover_kind_registry": "注册表",
   "leftover_evidence_summary": "归属依据：{evidence}",
   "leftover_impact_summary": "可能影响：{impact}",
   "leftover_item_evidence": "归属依据：{evidence} · 可能影响：{impact}",
+  "leftover_occupancy_in_use": "使用中",
+  "leftover_occupancy_in_use_processes": "使用中：{processes}",
+  "leftover_occupancy_directory_in_use": "目录正在被使用，未能识别占用进程",
+  "leftover_occupancy_unknown": "无法确认占用状态：{reason}",
+  "leftover_occupancy_reason_invalid_path": "路径无效",
+  "leftover_occupancy_reason_reparse_point": "路径包含重解析点",
+  "leftover_occupancy_reason_access_denied": "没有访问权限",
+  "leftover_occupancy_reason_io_error": "读取路径时出错",
+  "leftover_occupancy_reason_too_many_entries": "目录条目超过检查上限",
+  "leftover_occupancy_reason_too_deep": "目录层级超过检查上限",
+  "leftover_occupancy_reason_timed_out": "检查超时",
+  "leftover_occupancy_reason_query_failed": "系统查询失败（错误码 {code}）",
+  "leftover_occupancy_reason_not_checked": "未完成检查",
+  "leftover_occupancy_reason_unsupported": "当前环境不支持检查",
   "leftover_evidence_unknown": "归属未知",
   "leftover_evidence_name_match": "名称匹配",
   "leftover_evidence_registered_install_location": "注册表记录的安装目录",
@@ -841,6 +869,17 @@
   ,"cleanup_broken_scan": "开始扫描"
   ,"cleanup_broken_rescan": "重新扫描"
   ,"cleanup_broken_scanning": "正在扫描…"
+  ,"cleanup_broken_scan_title": "正在扫描失效引用"
+  ,"cleanup_broken_phase_user_path": "正在检查用户 PATH"
+  ,"cleanup_broken_phase_shell": "正在检查右键菜单命令"
+  ,"cleanup_broken_phase_url": "正在检查 URL 协议处理程序"
+  ,"cleanup_broken_phase_firewall": "正在检查防火墙规则"
+  ,"cleanup_broken_phase_verifying": "正在汇总扫描结果"
+  ,"cleanup_broken_progress_checked": "已检查引用：{count}"
+  ,"cleanup_broken_progress_found": "已发现失效引用：{count}"
+  ,"cleanup_broken_scan_failed_title": "无法扫描失效引用"
+  ,"cleanup_broken_scan_failed_body": "扫描失效引用失败：{detail}"
+  ,"cleanup_broken_cancelled_body": "失效引用扫描已取消，未保存本次结果。"
   ,"cleanup_broken_firewall": "包含 Windows 防火墙规则"
   ,"cleanup_broken_firewall_hint": "只读检查防火墙规则指向的程序是否还存在。"
   ,"cleanup_broken_skip_offline": "跳过离线、可移动与网络驱动器"
@@ -866,13 +905,16 @@
   ,"cleanup_broken_clear_selection": "清除选择"
   ,"cleanup_broken_select_label": "选择清理 {target}"
   ,"cleanup_broken_delete_item": "清理此项"
+  ,"cleanup_broken_clean_group": "清理此分组"
   ,"cleanup_broken_confirm_title": "确认清理失效引用"
   ,"cleanup_broken_confirm_backup_body": "将先保存所选 {count} 项的清理前快照到隔离区，再移除对应引用。"
   ,"cleanup_broken_confirm_permanent_body": "将不保存备份，直接移除所选 {count} 项失效引用。此操作无法撤销。"
   ,"cleanup_broken_more": "另有 {count} 项"
   ,"cleanup_broken_backup_option": "清理前保存备份快照（推荐）"
+  ,"cleanup_broken_backup_hint": "清理前会创建隔离区快照，可在“备份”中还原被移除的引用。"
   ,"cleanup_broken_permanent_warning_title": "未启用备份"
   ,"cleanup_broken_permanent_warning": "移除后无法通过 unis 的备份功能恢复这些引用。"
+  ,"cleanup_broken_confirm_cancel": "取消"
   ,"cleanup_broken_confirm_backup_action": "备份并清理"
   ,"cleanup_broken_confirm_permanent_action": "不备份并清理"
   ,"cleanup_broken_cleaning_title": "正在清理失效引用…"
@@ -890,6 +932,13 @@
   ,"cleanup_runtimes_scan": "开始分析"
   ,"cleanup_runtimes_rescan": "重新分析"
   ,"cleanup_runtimes_scanning": "正在分析…"
+  ,"cleanup_runtimes_scan_title": "正在分析共享运行库"
+  ,"cleanup_runtimes_progress_apps": "已分析程序：{completed}/{total}"
+  ,"cleanup_runtimes_progress_current": "正在读取：{app}"
+  ,"cleanup_runtimes_progress_files": "已读取文件：{count}"
+  ,"cleanup_runtimes_cancelled_body": "共享运行库分析已取消，未保存本次结果。"
+  ,"cleanup_runtimes_scan_failed_title": "无法分析共享运行库"
+  ,"cleanup_runtimes_scan_failed_body": "分析共享运行库失败：{detail}"
   ,"cleanup_runtimes_summary": "已分析 {total} 个共享运行库：{referenced} 个被已扫描程序引用，{unreferenced} 个未发现静态引用。"
   ,"cleanup_runtimes_empty": "当前已安装程序列表中未检测到常见共享运行库（VC++ / .NET / Java）。"
   ,"cleanup_runtimes_waiting": "正在等待已安装程序列表加载完成…"
@@ -917,6 +966,11 @@
   ,"details_slim_done_title": "缓存已清理"
   ,"details_slim_done_body": "已创建隔离区备份 {backup}（{size}），移入隔离区的项目：{count} 项。"
   ,"details_slim_done_body_skipped": "已创建隔离区备份 {backup}（{size}），移入隔离区的项目：{count} 项。清理前已不存在：{skipped} 项。"
+  ,"details_slim_partial_title": "缓存已部分清理"
+  ,"details_slim_partial_body": "已清理 {count} 项；另有 {blocked} 项因被占用或无法确认而跳过。"
+  ,"details_slim_partial_body_vanished": "已清理 {count} 项；另有 {blocked} 项因被占用或无法确认而跳过，{skipped} 项在清理前已不存在。"
+  ,"details_slim_blocked_title": "无法清理所选缓存"
+  ,"details_slim_blocked_body": "所选 {count} 项均被占用或无法确认，未执行清理。"
   ,"details_slim_permanent_done_title": "缓存已删除"
   ,"details_slim_permanent_done_body": "已删除项目：{count} 项。"
   ,"details_slim_permanent_done_body_skipped": "已删除项目：{count} 项。清理前已不存在：{skipped} 项。"

@@ -85,9 +85,10 @@ pub use m8::{
     uninstaller_executable_path,
 };
 pub use m12::{
-    analyze_shared_runtimes, backup_broken_ref_candidates, backup_broken_refs, clean_broken_refs,
+    AuxScanError, analyze_shared_runtimes, analyze_shared_runtimes_observed,
+    backup_broken_ref_candidates, backup_broken_refs, clean_broken_refs,
     discover_registered_portable_apps, plan_app_slimming, register_portable_root, scan_broken_refs,
-    slimming_session,
+    scan_broken_refs_observed, slimming_session,
 };
 pub use occupancy::{
     check_occupancy, check_occupancy_with, check_selected_occupancy, check_selected_occupancy_with,
@@ -106,8 +107,9 @@ pub use uninstall::{
     execute_uninstall_system, plan_uninstall, resolve_target,
 };
 pub use unis_platform::{
-    EcosystemApp, EcosystemKind, ProcessRiskLevel, ProcessSecurityInfo, RestorePlan,
-    RestorePlanItem, RestoreReport, WindowPickOutcome, WindowPickerCopy,
+    BrokenRefScanObserver, BrokenRefScanPhase, BrokenRefScanProgress, EcosystemApp, EcosystemKind,
+    ProcessRiskLevel, ProcessSecurityInfo, RestorePlan, RestorePlanItem, RestoreReport,
+    RuntimeAnalysisObserver, RuntimeAnalysisProgress, WindowPickOutcome, WindowPickerCopy,
 };
 pub use unis_platform::{
     InstanceGuard, SingleInstanceOutcome, acquire_single_instance, attach_parent_console,

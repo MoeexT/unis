@@ -3,7 +3,10 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use unis_app::{CleanupMode, CleanupProgress, LeftoverScanProgress};
+use unis_app::{
+    BrokenRefScanProgress, CleanupMode, CleanupProgress, LeftoverScanProgress,
+    RuntimeAnalysisProgress,
+};
 use unis_core::{JobState, OwnerObservation, UninstallReceipt};
 
 use crate::actions::UninstallProgress;
@@ -21,6 +24,8 @@ pub enum NoticeTone {
 #[derive(Debug, Clone, PartialEq)]
 pub enum TaskStage {
     Scan(LeftoverScanProgress),
+    BrokenRefScan(BrokenRefScanProgress),
+    RuntimeAnalysis(RuntimeAnalysisProgress),
     Uninstall {
         stage: UninstallProgress,
         pid: Option<u32>,
@@ -65,7 +70,7 @@ pub enum CancelEffect {
 impl TaskStage {
     pub fn cancel_effect(&self) -> CancelEffect {
         match self {
-            Self::Scan(_) => CancelEffect::Scan,
+            Self::Scan(_) | Self::BrokenRefScan(_) | Self::RuntimeAnalysis(_) => CancelEffect::Scan,
             Self::Uninstall { .. } => CancelEffect::UninstallWait,
             Self::Cleanup {
                 mode: CleanupMode::Permanent,
@@ -85,6 +90,8 @@ impl TaskStage {
 pub enum ScanRetry {
     Global,
     Target(String),
+    BrokenRefs,
+    Runtimes,
     Observation {
         observation: Box<OwnerObservation>,
         label: String,
@@ -495,6 +502,14 @@ mod tests {
     #[test]
     fn cancel_effect_matches_the_stage_and_mode() {
         assert_eq!(scan_stage(0).cancel_effect(), CancelEffect::Scan);
+        assert_eq!(
+            TaskStage::BrokenRefScan(BrokenRefScanProgress::default()).cancel_effect(),
+            CancelEffect::Scan
+        );
+        assert_eq!(
+            TaskStage::RuntimeAnalysis(RuntimeAnalysisProgress::default()).cancel_effect(),
+            CancelEffect::Scan
+        );
         let uninstall = TaskStage::Uninstall {
             stage: UninstallProgress::State(JobState::WaitingExit),
             pid: Some(42),

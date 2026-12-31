@@ -16,8 +16,9 @@
   "scan_failed_body": "Scanning for leftovers failed: {detail}",
   "scan_exact_match_hint": "Exact, case-insensitive match on the full app name or registry identifier. Partial and fuzzy matches are not used.",
   "scan_exact_title": "Exact-name scan",
+  "scan_exact_toggle_hide": "Hide",
   "scan_global_title": "Scan this PC (recommended)",
-  "scan_global_hint": "Checks allowed install folders, app data folders, and uninstall registry keys, then matches leftover files, shortcuts, registry entries, services, startup entries, file associations, COM registrations, and scheduled tasks. Every result requires confirmation and is unselected by default.",
+  "scan_global_hint": "Checks allowed install and app-data folders and uninstall registry keys, searches leftover folder names that do not belong to any installed app, then matches files, shortcuts, registry entries, services, startup entries, file associations, COM registrations, and scheduled tasks. Every result requires confirmation and is unselected by default.",
   "scan_global_cached_hint": "The last scan from this session is retained. Open it directly; cleanup will still rescan before making changes.",
   "scan_global_action": "Scan this PC",
   "scan_global_rescan": "Rescan this PC",
@@ -269,10 +270,16 @@
   "leftover_cleanup_done": "Done",
   "leftover_cleaning": "Backing up and cleaning…",
   "leftover_cleanup_error": "Could not clean the selected leftovers: {detail}",
+  "leftover_cleanup_error_occupied": "Could not clean the selected leftovers: some items are in use or their occupancy could not be verified. Your selection was kept; review the list and clear the busy or unverified items, then try again.",
   "leftover_cleanup_failed_title": "Could not clean leftovers",
   "leftover_cleanup_done_title": "Leftovers cleaned",
   "leftover_cleanup_done_body": "Quarantine backup {backup} created ({size}). Items moved to quarantine: {count}.",
   "leftover_cleanup_done_body_skipped": "Quarantine backup {backup} created ({size}). Items moved to quarantine: {count}. No longer present before cleanup: {skipped}.",
+  "leftover_cleanup_partial_title": "Partially cleaned leftovers",
+  "leftover_cleanup_partial_body": "Quarantine backup {backup} created ({size}). Items moved to quarantine: {count}. Skipped {blocked} item(s) that are in use or could not be verified; they remain in the leftover list.",
+  "leftover_cleanup_partial_body_vanished": "Quarantine backup {backup} created ({size}). Items moved to quarantine: {count}. Skipped {blocked} item(s) that are in use or could not be verified; {skipped} item(s) no longer existed before cleanup.",
+  "leftover_cleanup_blocked_title": "Selected leftovers could not be cleaned yet",
+  "leftover_cleanup_blocked_body": "Nothing was cleaned: {count} item(s) are in use or could not be verified and were skipped. The leftover list remains available with the reasons marked; clear those items or close the holding programs, then try again.",
   "leftover_cleanup_nothing_title": "No leftovers to clean",
   "leftover_cleanup_nothing_body": "These items may already have been removed by the uninstaller or another program. No changes were made and no backup was created.",
   "leftover_rescan_title": "Refreshing leftover scan…",
@@ -320,6 +327,9 @@
   "leftover_permanent_cleanup_done_title": "Leftovers permanently deleted",
   "leftover_permanent_cleanup_done_body": "Permanently deleted the selected items ({count} in total). No backup was created.",
   "leftover_permanent_cleanup_done_body_skipped": "Permanently deleted the selected items ({count} in total). No backup was created. No longer present before cleanup: {skipped}.",
+  "leftover_permanent_partial_title": "Some leftovers were permanently deleted",
+  "leftover_permanent_partial_body": "Permanently deleted {count} item(s) without creating a backup. Skipped {blocked} item(s) that are in use or could not be verified; they remain in the leftover list.",
+  "leftover_permanent_partial_body_vanished": "Permanently deleted {count} item(s) without creating a backup. Skipped {blocked} item(s) that are in use or could not be verified; {skipped} item(s) no longer existed before cleanup.",
   "backups": "Backups",
   "backups_button_count": "Backups {count}",
   "backups_tooltip": "View quarantine backups and restore them",
@@ -368,7 +378,6 @@
   "status_backups_error": "Backups: unavailable",
   "leftover_heading": "Leftover preview for {app}",
   "leftover_heading_global": "Leftover preview for this PC",
-  "leftover_global_notice": "This scan looks for leftover folders whose names do not match any installed app. Every item requires confirmation and is unselected by default.",
   "leftover_after_uninstall_notice": "The app uninstaller has exited. Review the leftovers found for {app}; only confirmed items will be cleaned.",
   "leftover_summary": "{recommended} recommended · {needs_decision} need confirmation · {untouched} left untouched",
   "leftover_snapshot_compared": "Compared with the pre-uninstall snapshot: {removed} removed, {added} added, {changed} changed",
@@ -377,6 +386,9 @@
   "leftover_reset_selection": "Reset selection",
   "leftover_reset_selection_tooltip": "Select recommended items and clear items that need confirmation",
   "leftover_clear_selection": "Clear selection",
+  "leftover_select_all": "Select all",
+  "cleanup_group_select_all": "Select all cleanable items in this group",
+  "cleanup_group_clear_selection": "Clear selection in this group",
   "leftover_section_recommended": "Recommended",
   "leftover_section_recommended_hint": "Ownership basis is consistent and cleanup rules allow removal; selected by default.",
   "leftover_section_needs_decision": "Needs confirmation",
@@ -385,9 +397,25 @@
   "leftover_section_untouched_hint": "System protection or cleanup rules forbid removing these items; they cannot be selected.",
   "leftover_unidentified_app": "Unidentified app",
   "leftover_app_meta": "Items: {count} · about {size}",
+  "leftover_kind_files": "Files",
+  "leftover_kind_registry": "Registry",
   "leftover_evidence_summary": "Ownership basis: {evidence}",
   "leftover_impact_summary": "Possible impact: {impact}",
   "leftover_item_evidence": "Ownership basis: {evidence} · Impact: {impact}",
+  "leftover_occupancy_in_use": "In use",
+  "leftover_occupancy_in_use_processes": "In use: {processes}",
+  "leftover_occupancy_directory_in_use": "The directory is in use; the holding process could not be identified",
+  "leftover_occupancy_unknown": "Could not verify occupancy: {reason}",
+  "leftover_occupancy_reason_invalid_path": "Invalid path",
+  "leftover_occupancy_reason_reparse_point": "Path contains a reparse point",
+  "leftover_occupancy_reason_access_denied": "Access denied",
+  "leftover_occupancy_reason_io_error": "Error reading the path",
+  "leftover_occupancy_reason_too_many_entries": "Directory has too many entries",
+  "leftover_occupancy_reason_too_deep": "Directory is nested too deeply",
+  "leftover_occupancy_reason_timed_out": "Check timed out",
+  "leftover_occupancy_reason_query_failed": "System query failed (code {code})",
+  "leftover_occupancy_reason_not_checked": "Check was not completed",
+  "leftover_occupancy_reason_unsupported": "Occupancy checks are not supported here",
   "leftover_evidence_unknown": "ownership unknown",
   "leftover_evidence_name_match": "name match",
   "leftover_evidence_registered_install_location": "registered install folder",
@@ -841,6 +869,17 @@
   ,"cleanup_broken_scan": "Scan"
   ,"cleanup_broken_rescan": "Scan again"
   ,"cleanup_broken_scanning": "Scanning…"
+  ,"cleanup_broken_scan_title": "Scanning broken references"
+  ,"cleanup_broken_phase_user_path": "Checking user PATH"
+  ,"cleanup_broken_phase_shell": "Checking context-menu commands"
+  ,"cleanup_broken_phase_url": "Checking URL protocol handlers"
+  ,"cleanup_broken_phase_firewall": "Checking firewall rules"
+  ,"cleanup_broken_phase_verifying": "Summarizing results"
+  ,"cleanup_broken_progress_checked": "References checked: {count}"
+  ,"cleanup_broken_progress_found": "Broken references found: {count}"
+  ,"cleanup_broken_scan_failed_title": "Could not scan broken references"
+  ,"cleanup_broken_scan_failed_body": "Scanning broken references failed: {detail}"
+  ,"cleanup_broken_cancelled_body": "Broken-reference scan was cancelled. No new results were saved."
   ,"cleanup_broken_firewall": "Include Windows Firewall rules"
   ,"cleanup_broken_firewall_hint": "Checks read-only whether the programs referenced by firewall rules still exist."
   ,"cleanup_broken_skip_offline": "Skip offline, removable, and network drives"
@@ -866,13 +905,16 @@
   ,"cleanup_broken_clear_selection": "Clear selection"
   ,"cleanup_broken_select_label": "Select for cleanup: {target}"
   ,"cleanup_broken_delete_item": "Clean this item"
+  ,"cleanup_broken_clean_group": "Clean this group"
   ,"cleanup_broken_confirm_title": "Confirm broken-reference cleanup"
   ,"cleanup_broken_confirm_backup_body": "A pre-cleanup snapshot of the {count} selected items will be saved to quarantine before their references are removed."
   ,"cleanup_broken_confirm_permanent_body": "The {count} selected broken references will be removed without a backup. This action cannot be undone."
   ,"cleanup_broken_more": "{count} more"
   ,"cleanup_broken_backup_option": "Save a backup snapshot before cleanup (recommended)"
+  ,"cleanup_broken_backup_hint": "A quarantine snapshot is saved before cleanup, so removed references can be restored from Backups."
   ,"cleanup_broken_permanent_warning_title": "Backup disabled"
   ,"cleanup_broken_permanent_warning": "These references cannot be restored with unis backup after removal."
+  ,"cleanup_broken_confirm_cancel": "Cancel"
   ,"cleanup_broken_confirm_backup_action": "Back up and clean"
   ,"cleanup_broken_confirm_permanent_action": "Clean without backup"
   ,"cleanup_broken_cleaning_title": "Cleaning broken references…"
@@ -890,6 +932,13 @@
   ,"cleanup_runtimes_scan": "Analyze"
   ,"cleanup_runtimes_rescan": "Analyze again"
   ,"cleanup_runtimes_scanning": "Analyzing…"
+  ,"cleanup_runtimes_scan_title": "Analyzing shared runtimes"
+  ,"cleanup_runtimes_progress_apps": "Apps analyzed: {completed}/{total}"
+  ,"cleanup_runtimes_progress_current": "Reading: {app}"
+  ,"cleanup_runtimes_progress_files": "Files scanned: {count}"
+  ,"cleanup_runtimes_cancelled_body": "Shared-runtime analysis was cancelled. No new results were saved."
+  ,"cleanup_runtimes_scan_failed_title": "Could not analyze shared runtimes"
+  ,"cleanup_runtimes_scan_failed_body": "Analyzing shared runtimes failed: {detail}"
   ,"cleanup_runtimes_summary": "Shared runtimes analyzed: {total}. Referenced by scanned apps: {referenced}. No static reference found: {unreferenced}."
   ,"cleanup_runtimes_empty": "No common shared runtimes (VC++ / .NET / Java) were detected in the installed apps."
   ,"cleanup_runtimes_waiting": "Waiting for the installed-app list to finish loading…"
@@ -917,6 +966,11 @@
   ,"details_slim_done_title": "Cache cleaned"
   ,"details_slim_done_body": "Quarantine backup {backup} created ({size}). Items moved to quarantine: {count}."
   ,"details_slim_done_body_skipped": "Quarantine backup {backup} created ({size}). Items moved to quarantine: {count}. No longer present before cleanup: {skipped}."
+  ,"details_slim_partial_title": "Cache partially cleaned"
+  ,"details_slim_partial_body": "Cleaned {count} item(s). Skipped {blocked} item(s) that are in use or could not be verified."
+  ,"details_slim_partial_body_vanished": "Cleaned {count} item(s). Skipped {blocked} item(s) that are in use or could not be verified; {skipped} item(s) no longer existed before cleanup."
+  ,"details_slim_blocked_title": "Could not clean the selected cache items"
+  ,"details_slim_blocked_body": "All {count} selected item(s) are in use or could not be verified. Nothing was cleaned."
   ,"details_slim_permanent_done_title": "Cache deleted"
   ,"details_slim_permanent_done_body": "Items deleted: {count}."
   ,"details_slim_permanent_done_body_skipped": "Items deleted: {count}. No longer present before cleanup: {skipped}."

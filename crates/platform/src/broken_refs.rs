@@ -8,12 +8,60 @@ use std::path::{Path, PathBuf};
 use unis_core::{
     BrokenRefBackupSnapshot, BrokenRefCandidate, BrokenRefKind, BrokenRefObservation,
     BrokenRefSweepReport, VolumeDisposition, evaluate_broken_ref_candidates,
-    expand_environment_variables, extract_command_executable, parse_firewall_rule_app_path,
+    expand_environment_variables, extract_command_executable, has_unresolved_environment_reference,
+    parse_firewall_rule_app_path,
 };
 
 use crate::{PlatformError, unix_now};
 
 const DRIVE_FIXED: u32 = 3;
+
+/// Stage reported while a broken-reference sweep runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrokenRefScanPhase {
+    UserPath,
+    ShellVerbs,
+    UrlProtocols,
+    FirewallRules,
+    Verifying,
+}
+
+/// Progress reported while a broken-reference sweep runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrokenRefScanProgress {
+    pub phase: BrokenRefScanPhase,
+    pub phase_index: usize,
+    pub phase_count: usize,
+    pub entries_checked: usize,
+    pub candidates_found: usize,
+}
+
+impl Default for BrokenRefScanProgress {
+    fn default() -> Self {
+        Self {
+            phase: BrokenRefScanPhase::UserPath,
+            phase_index: 0,
+            phase_count: 1,
+            entries_checked: 0,
+            candidates_found: 0,
+        }
+    }
+}
+
+/// Observer polled and notified while a broken-reference sweep runs.
+pub trait BrokenRefScanObserver {
+    fn progress(&mut self, _progress: BrokenRefScanProgress) {}
+
+    fn should_cancel(&self) -> bool {
+        false
+    }
+}
+
+/// Observer used by callers that do not need progress or cancellation.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoopBrokenRefScanObserver;
+
+impl BrokenRefScanObserver for NoopBrokenRefScanObserver {}
 
 /// Classify whether `path` resides on a fixed local drive (`DRIVE_FIXED`) or a
 /// removable/network/UNC/offline volume.
@@ -54,20 +102,139 @@ pub fn scan_broken_references(
     include_firewall: bool,
     skip_offline_drives: bool,
 ) -> BrokenRefSweepReport {
+    scan_broken_references_observed(
+        include_firewall,
+        skip_offline_drives,
+        &mut NoopBrokenRefScanObserver,
+    )
+    .unwrap_or_default()
+}
+
+/// Scan the current PC read-only while reporting phases and accepting cancellation.
+pub fn scan_broken_references_observed(
+    include_firewall: bool,
+    skip_offline_drives: bool,
+    observer: &mut dyn BrokenRefScanObserver,
+) -> Result<BrokenRefSweepReport, PlatformError> {
     #[cfg(windows)]
     {
+        let phase_count = if include_firewall { 5 } else { 4 };
         let mut observations = Vec::new();
-        collect_user_path_observations(&mut observations);
-        collect_shell_and_url_observations(&mut observations);
+        let mut reporter = BrokenRefScanReporter::new(observer, phase_count);
+
+        reporter.enter(BrokenRefScanPhase::UserPath, 0)?;
+        collect_user_path_observations(&mut observations, &mut reporter)?;
+        reporter.finish_phase(BrokenRefScanPhase::UserPath, 0);
+
+        reporter.enter(BrokenRefScanPhase::ShellVerbs, 1)?;
+        collect_shell_verb_observations(&mut observations, &mut reporter)?;
+        reporter.finish_phase(BrokenRefScanPhase::ShellVerbs, 1);
+
+        reporter.enter(BrokenRefScanPhase::UrlProtocols, 2)?;
+        collect_url_protocol_observations(&mut observations, &mut reporter)?;
+        reporter.finish_phase(BrokenRefScanPhase::UrlProtocols, 2);
+
         if include_firewall {
-            collect_firewall_observations(&mut observations);
+            reporter.enter(BrokenRefScanPhase::FirewallRules, 3)?;
+            collect_firewall_observations(&mut observations, &mut reporter)?;
+            reporter.finish_phase(BrokenRefScanPhase::FirewallRules, 3);
         }
-        evaluate_broken_ref_candidates(&observations, skip_offline_drives)
+
+        let verifying_index = phase_count - 1;
+        reporter.enter(BrokenRefScanPhase::Verifying, verifying_index)?;
+        let report = evaluate_broken_ref_candidates(&observations, skip_offline_drives);
+        reporter
+            .set_candidates_found(report.broken.len() + report.skipped_offline_or_removable.len());
+        reporter.finish_phase(BrokenRefScanPhase::Verifying, verifying_index);
+        if reporter.should_cancel() {
+            return Err(PlatformError::ScanCancelled);
+        }
+        Ok(report)
     }
     #[cfg(not(windows))]
     {
-        let _ = (include_firewall, skip_offline_drives);
-        BrokenRefSweepReport::default()
+        let _ = (include_firewall, skip_offline_drives, observer);
+        Ok(BrokenRefSweepReport::default())
+    }
+}
+
+struct BrokenRefScanReporter<'a> {
+    observer: &'a mut dyn BrokenRefScanObserver,
+    phase_count: usize,
+    entries_checked: usize,
+    candidates_found: usize,
+    last_reported: usize,
+}
+
+impl<'a> BrokenRefScanReporter<'a> {
+    fn new(observer: &'a mut dyn BrokenRefScanObserver, phase_count: usize) -> Self {
+        Self {
+            observer,
+            phase_count,
+            entries_checked: 0,
+            candidates_found: 0,
+            last_reported: 0,
+        }
+    }
+
+    fn report(&mut self, phase: BrokenRefScanPhase, phase_index: usize) {
+        self.last_reported = self.entries_checked;
+        self.observer.progress(BrokenRefScanProgress {
+            phase,
+            phase_index,
+            phase_count: self.phase_count,
+            entries_checked: self.entries_checked,
+            candidates_found: self.candidates_found,
+        });
+    }
+
+    fn enter(
+        &mut self,
+        phase: BrokenRefScanPhase,
+        phase_index: usize,
+    ) -> Result<(), PlatformError> {
+        if self.observer.should_cancel() {
+            return Err(PlatformError::ScanCancelled);
+        }
+        self.report(phase, phase_index);
+        Ok(())
+    }
+
+    fn finish_phase(&mut self, phase: BrokenRefScanPhase, phase_index: usize) {
+        self.report(phase, phase_index);
+    }
+
+    fn check_cancel(&self) -> Result<(), PlatformError> {
+        if self.observer.should_cancel() {
+            Err(PlatformError::ScanCancelled)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn record(
+        &mut self,
+        phase: BrokenRefScanPhase,
+        phase_index: usize,
+        missing: bool,
+    ) -> Result<(), PlatformError> {
+        self.entries_checked += 1;
+        if missing {
+            self.candidates_found += 1;
+        }
+        self.check_cancel()?;
+        if self.entries_checked - self.last_reported >= 16 {
+            self.report(phase, phase_index);
+        }
+        Ok(())
+    }
+
+    fn set_candidates_found(&mut self, found: usize) {
+        self.candidates_found = found;
+    }
+
+    fn should_cancel(&self) -> bool {
+        self.observer.should_cancel()
     }
 }
 
@@ -102,11 +269,15 @@ pub fn load_broken_ref_backup(
 }
 
 #[cfg(windows)]
-fn collect_user_path_observations(out: &mut Vec<BrokenRefObservation>) {
+fn collect_user_path_observations(
+    out: &mut Vec<BrokenRefObservation>,
+    reporter: &mut BrokenRefScanReporter<'_>,
+) -> Result<(), PlatformError> {
     use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 
     if let Some(raw_path) = read_reg_string(HKEY_CURRENT_USER, "Environment", "Path") {
         for (idx, entry) in raw_path.split(';').enumerate() {
+            reporter.check_cancel()?;
             let trimmed = entry.trim();
             if trimmed.is_empty() {
                 continue;
@@ -117,6 +288,7 @@ fn collect_user_path_observations(out: &mut Vec<BrokenRefObservation>) {
             }
             let expanded = expand_env(cleaned);
             let exists = Path::new(&expanded).exists();
+            let missing = !exists && !has_unresolved_environment_reference(&expanded);
             out.push(BrokenRefObservation {
                 id: format!("path:{idx}"),
                 kind: BrokenRefKind::UserPathEntry,
@@ -126,8 +298,10 @@ fn collect_user_path_observations(out: &mut Vec<BrokenRefObservation>) {
                 target_exists: exists,
                 volume: classify_volume_disposition(&expanded),
             });
+            reporter.record(BrokenRefScanPhase::UserPath, 0, missing)?;
         }
     }
+    Ok(())
 }
 
 /// Strip matching quotes some installers write around a PATH entry.
@@ -141,35 +315,51 @@ fn trim_path_entry(entry: &str) -> &str {
 }
 
 #[cfg(windows)]
-fn collect_shell_and_url_observations(out: &mut Vec<BrokenRefObservation>) {
+fn collect_shell_verb_observations(
+    out: &mut Vec<BrokenRefObservation>,
+    reporter: &mut BrokenRefScanReporter<'_>,
+) -> Result<(), PlatformError> {
     use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 
-    // 1. User Shell context-menu verbs (`HKCU\Software\Classes\*\shell\<verb>\command` etc.)
     for base in [
         r"Software\Classes\*\shell",
         r"Software\Classes\Directory\shell",
         r"Software\Classes\Directory\Background\shell",
     ] {
         for verb in enum_subkeys(HKEY_CURRENT_USER, base, 256) {
+            reporter.check_cancel()?;
             let cmd_subkey = format!(r"{base}\{verb}\command");
             if let Some(cmd) = read_reg_string(HKEY_CURRENT_USER, &cmd_subkey, "")
                 && let Some(expanded) = extract_command_executable(&expand_env(&cmd))
             {
+                let exists = Path::new(&expanded).exists();
+                let missing = !exists && !has_unresolved_environment_reference(&expanded);
                 out.push(BrokenRefObservation {
                     id: format!("shell:{base}:{verb}"),
                     kind: BrokenRefKind::ShellContextVerb,
                     source_location: format!(r"HKCU\{cmd_subkey}"),
                     raw_value: cmd,
                     target_path: expanded.clone(),
-                    target_exists: Path::new(&expanded).exists(),
+                    target_exists: exists,
                     volume: classify_volume_disposition(&expanded),
                 });
+                reporter.record(BrokenRefScanPhase::ShellVerbs, 1, missing)?;
             }
         }
     }
+    Ok(())
+}
 
-    // 2. Custom URL protocol handlers (`HKCU\Software\Classes\<scheme>` with `URL Protocol` value)
+#[cfg(windows)]
+fn collect_url_protocol_observations(
+    out: &mut Vec<BrokenRefObservation>,
+    reporter: &mut BrokenRefScanReporter<'_>,
+) -> Result<(), PlatformError> {
+    use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+
+    // Custom URL protocol handlers (`HKCU\Software\Classes\<scheme>` with `URL Protocol` value)
     for scheme in enum_subkeys(HKEY_CURRENT_USER, r"Software\Classes", 512) {
+        reporter.check_cancel()?;
         if scheme.starts_with('.') || scheme == "*" || scheme.eq_ignore_ascii_case("Directory") {
             continue;
         }
@@ -181,39 +371,51 @@ fn collect_shell_and_url_observations(out: &mut Vec<BrokenRefObservation>) {
         if let Some(cmd) = read_reg_string(HKEY_CURRENT_USER, &cmd_key, "")
             && let Some(expanded) = extract_command_executable(&expand_env(&cmd))
         {
+            let exists = Path::new(&expanded).exists();
+            let missing = !exists && !has_unresolved_environment_reference(&expanded);
             out.push(BrokenRefObservation {
                 id: format!("url:{scheme}"),
                 kind: BrokenRefKind::UrlProtocolHandler,
                 source_location: format!(r"HKCU\{cmd_key}"),
                 raw_value: cmd,
                 target_path: expanded.clone(),
-                target_exists: Path::new(&expanded).exists(),
+                target_exists: exists,
                 volume: classify_volume_disposition(&expanded),
             });
+            reporter.record(BrokenRefScanPhase::UrlProtocols, 2, missing)?;
         }
     }
+    Ok(())
 }
 
 #[cfg(windows)]
-fn collect_firewall_observations(out: &mut Vec<BrokenRefObservation>) {
+fn collect_firewall_observations(
+    out: &mut Vec<BrokenRefObservation>,
+    reporter: &mut BrokenRefScanReporter<'_>,
+) -> Result<(), PlatformError> {
     use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
 
     let fw_key =
         r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules";
     for (name, val) in enum_string_values(HKEY_LOCAL_MACHINE, fw_key, 1024) {
+        reporter.check_cancel()?;
         if let Some(app_path) = parse_firewall_rule_app_path(&val) {
             let expanded = expand_env(&app_path);
+            let exists = Path::new(&expanded).exists();
+            let missing = !exists && !has_unresolved_environment_reference(&expanded);
             out.push(BrokenRefObservation {
                 id: format!("fw:{name}"),
                 kind: BrokenRefKind::FirewallRule,
                 source_location: format!(r"HKLM\{fw_key}\{name}"),
                 raw_value: val,
                 target_path: expanded.clone(),
-                target_exists: Path::new(&expanded).exists(),
+                target_exists: exists,
                 volume: classify_volume_disposition(&expanded),
             });
+            reporter.record(BrokenRefScanPhase::FirewallRules, 3, missing)?;
         }
     }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -611,5 +813,58 @@ mod tests {
             r#""C:\Tools\Contoso"#
         );
         assert_eq!(trim_path_entry(r#""""#), "");
+    }
+
+    #[derive(Default)]
+    struct RecordingBrokenRefObserver {
+        progress: Vec<BrokenRefScanProgress>,
+        cancel: bool,
+    }
+
+    impl BrokenRefScanObserver for RecordingBrokenRefObserver {
+        fn progress(&mut self, progress: BrokenRefScanProgress) {
+            self.progress.push(progress);
+        }
+
+        fn should_cancel(&self) -> bool {
+            self.cancel
+        }
+    }
+
+    #[test]
+    fn broken_ref_reporter_throttles_progress_and_honors_cancellation() {
+        let mut observer = RecordingBrokenRefObserver::default();
+        {
+            let mut reporter = BrokenRefScanReporter::new(&mut observer, 5);
+            reporter
+                .enter(BrokenRefScanPhase::UserPath, 0)
+                .expect("enter phase");
+            for index in 0..20 {
+                reporter
+                    .record(BrokenRefScanPhase::UserPath, 0, index % 2 == 0)
+                    .expect("record reference");
+            }
+            reporter.finish_phase(BrokenRefScanPhase::UserPath, 0);
+        }
+        let last = observer.progress.last().expect("progress");
+        assert_eq!(last.phase, BrokenRefScanPhase::UserPath);
+        assert_eq!(last.phase_count, 5);
+        assert_eq!(last.entries_checked, 20);
+        assert_eq!(last.candidates_found, 10);
+        assert!(
+            observer.progress.len() < 20,
+            "progress reports are throttled"
+        );
+
+        let mut cancelled = RecordingBrokenRefObserver {
+            cancel: true,
+            ..Default::default()
+        };
+        let mut reporter = BrokenRefScanReporter::new(&mut cancelled, 4);
+        assert!(matches!(
+            reporter.enter(BrokenRefScanPhase::UserPath, 0),
+            Err(PlatformError::ScanCancelled)
+        ));
+        assert!(cancelled.progress.is_empty());
     }
 }

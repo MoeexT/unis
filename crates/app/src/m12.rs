@@ -17,20 +17,43 @@ use unis_core::{
     build_slimming_plan, normalize_backup_targets, validate_portable_root_registration,
 };
 use unis_platform::{
-    BackupRequest, BackupRunOutcome, BackupStore, CleanupElevationBroker, DirectDeleteOutcome,
-    DirectDeleteStore, SizeLimits, WindowsBackupStore, WindowsCleanupElevationBroker,
-    analyze_installed_runtimes, calculate_directory_size, default_backup_root,
+    BackupRequest, BackupRunOutcome, BackupStore, BrokenRefScanObserver, CleanupElevationBroker,
+    DirectDeleteOutcome, DirectDeleteStore, RuntimeAnalysisObserver, SizeLimits,
+    WindowsBackupStore, WindowsCleanupElevationBroker, analyze_installed_runtimes,
+    analyze_installed_runtimes_observed, calculate_directory_size, default_backup_root,
     discover_portable_apps as platform_discover_portable_apps, read_broken_user_path,
     remove_dir_from_path_value, save_broken_ref_backup, scan_broken_references,
-    write_broken_user_path,
+    scan_broken_references_observed, write_broken_user_path,
 };
 
 use crate::AppError;
 use crate::leftover::LeftoverPreviewSession;
 
+/// Outcome of a cancellable read-only auxiliary scan.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AuxScanError {
+    #[error("scan cancelled")]
+    Cancelled,
+    #[error("{0}")]
+    Failed(String),
+}
+
 /// Scan the PC read-only for dead `PATH`, Shell verb, URL protocol, and optional Firewall refs.
 pub fn scan_broken_refs(include_firewall: bool, skip_offline_drives: bool) -> BrokenRefSweepReport {
     scan_broken_references(include_firewall, skip_offline_drives)
+}
+
+/// Scan broken references while reporting phases and accepting cancellation.
+pub fn scan_broken_refs_observed(
+    include_firewall: bool,
+    skip_offline_drives: bool,
+    observer: &mut dyn BrokenRefScanObserver,
+) -> Result<BrokenRefSweepReport, AuxScanError> {
+    match scan_broken_references_observed(include_firewall, skip_offline_drives, observer) {
+        Ok(report) => Ok(report),
+        Err(unis_platform::PlatformError::ScanCancelled) => Err(AuxScanError::Cancelled),
+        Err(error) => Err(AuxScanError::Failed(error.to_string())),
+    }
 }
 
 /// Create a quarantine backup snapshot of actionable broken references before sweeping.
@@ -728,6 +751,18 @@ pub fn register_portable_root(settings: &mut UiSettings, raw_root: &str) -> Resu
 /// Run the on-demand static shared-runtime advisor across `apps`.
 pub fn analyze_shared_runtimes(apps: &[InstalledApp]) -> Vec<RuntimeAdvisory> {
     analyze_installed_runtimes(apps)
+}
+
+/// Run the shared-runtime advisor while reporting progress and accepting cancellation.
+pub fn analyze_shared_runtimes_observed(
+    apps: &[InstalledApp],
+    observer: &mut dyn RuntimeAnalysisObserver,
+) -> Result<Vec<RuntimeAdvisory>, AuxScanError> {
+    match analyze_installed_runtimes_observed(apps, observer) {
+        Ok(advisories) => Ok(advisories),
+        Err(unis_platform::PlatformError::ScanCancelled) => Err(AuxScanError::Cancelled),
+        Err(error) => Err(AuxScanError::Failed(error.to_string())),
+    }
 }
 
 #[cfg(test)]

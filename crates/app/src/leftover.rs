@@ -161,6 +161,25 @@ impl LeftoverPreviewSession {
         self.selection.selected_targets(&self.preview)
     }
 
+    /// Return a session without the removed targets, preserving choices for the rest.
+    pub fn without_targets(&self, removed_keys: &std::collections::BTreeSet<String>) -> Self {
+        let retained: std::collections::BTreeSet<String> = self
+            .preview
+            .items
+            .iter()
+            .map(|item| item.key())
+            .filter(|key| !removed_keys.contains(key))
+            .collect();
+        let preview = self.preview.retain_keys(&retained);
+        let mut selection = LeftoverSelection::for_preview(&preview);
+        selection.preserve_from(&preview, &self.preview, &self.selection);
+        Self {
+            preview,
+            selection,
+            diff: self.diff.clone(),
+        }
+    }
+
     /// Re-apply the user's choices to a refreshed scan. Items that are gone keep
     /// nothing selected; items new to the refreshed scan keep their defaults.
     pub fn preserve_selection_from(&mut self, previous: &Self) {
